@@ -1,0 +1,574 @@
+import Foundation
+
+public enum FilmKind: String, Codable, Sendable {
+    case colorNegative
+    case bwNegative
+}
+
+public enum FilmGauge: String, Codable, Sendable, CaseIterable {
+    case halfFrame = "half"
+    case fullFrame35mm = "35mm"
+    case mediumFormat120 = "120"
+    case largeFormat4x5 = "4x5"
+
+    /// Long-edge physical frame dimension in millimeters.
+    public var longEdgeMm: Float {
+        switch self {
+        case .halfFrame: return 24.0
+        case .fullFrame35mm: return 36.0
+        case .mediumFormat120: return 56.0
+        case .largeFormat4x5: return 120.0
+        }
+    }
+}
+
+public enum ReadoutMode: Hashable, Sendable, Codable {
+    case scanner
+    case print(paperID: String)
+    case lut(id: String)
+    case negative
+
+    public static let print2383 = ReadoutMode.print(paperID: "kodak_2383")
+    public static let printRA4 = ReadoutMode.print(paperID: "ra4_endura")
+
+    public var rawValue: String {
+        switch self {
+        case .scanner:
+            return "scanner"
+        case .negative:
+            return "negative"
+        case let .print(paperID):
+            if paperID == "kodak_2383" { return "print2383" }
+            if paperID == "ra4_endura" { return "print_ra4" }
+            return "print:\(paperID)"
+        case let .lut(id):
+            return "lut:\(id)"
+        }
+    }
+
+    public init?(rawValue: String) {
+        switch rawValue {
+        case "scanner":
+            self = .scanner
+        case "negative":
+            self = .negative
+        case "print2383":
+            self = .print2383
+        case "print_ra4":
+            self = .printRA4
+        default:
+            if rawValue.hasPrefix("print:") {
+                let id = String(rawValue.dropFirst("print:".count))
+                guard !id.isEmpty else { return nil }
+                self = .print(paperID: id)
+            } else if rawValue.hasPrefix("lut:") {
+                let id = String(rawValue.dropFirst("lut:".count))
+                guard !id.isEmpty else { return nil }
+                self = .lut(id: id)
+            } else {
+                return nil
+            }
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let mode = ReadoutMode(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid readout mode '\(raw)'")
+        }
+        self = mode
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    public var isScannerLike: Bool {
+        switch self {
+        case .scanner, .lut: return true
+        case .print, .negative: return false
+        }
+    }
+}
+
+public struct EmulsionOptics: Codable, Sendable {
+    public var mtfCoreSigmaMm: Float
+    public var mtfScatterWeight: Float
+    /// Multi-bounce halation intensity per [R, G, B] layer.
+    public var halationStrength: [Float]
+    public var halationRadiusMm: Float
+    public var halationBounceDecay: Float
+}
+
+public struct DIRCouplers: Codable, Sendable {
+    /// 3x3 inhibition matrix (row = affected layer, col = donor layer).
+    public var matrix: [[Float]]
+    public var diffusionSigmaMm: Float
+}
+
+public struct GrainProfile: Codable, Sendable {
+    /// Target manufacturer 48-micron circular aperture RMS granularity (1000 * sigma_D).
+    public var targetRMS48: Float
+    /// Maximum density fraction contributed by [Fast, Mid, Slow] emulsion sublayers (sums to 1.0).
+    public var sublayerWeights: [Float]
+    /// Relative photographic speed multipliers for [Fast, Mid, Slow] sublayers.
+    public var sublayerSpeeds: [Float]
+    /// Physical silver-halide crystal densities (crystals / um^2) per channel for [Fast, Mid, Slow].
+    public var crystalsPerSqUm: [Float]
+    /// Mean grain / dye-cloud characteristic radius (um) for [Fast, Mid, Slow].
+    /// For color negatives this is the Jarvis exponential constant k; for B&W, the silver disk radius.
+    public var cloudRadiusUm: [Float]
+    /// Coupler-pool saturation ratio relative to sublayer D_max (color negatives; 0 = metallic silver / no coupler pool).
+    public var couplerPoolRatio: Float
+    /// Log-normal size spread sigma for natural grain polymorphism.
+    public var sizeSpread: Float
+}
+
+public struct FilmStockProfile: Codable, Sendable {
+    public var schemaVersion: Int?
+    public var id: String
+    public var name: String
+    public var author: String?
+    public var description: String?
+    public var license: String?
+    public var kind: FilmKind
+    public var iso: Int
+    public var balancedKelvin: Float
+    public var midGrayLogE: Float
+    /// Optional explicit backing hint for the 3D cutaway (if nil, inferred from `kind` and red halation).
+    public var hasRemjet: Bool?
+    /// Linear spectral sensitivities [3][81] (R, G, B; identical for B&W).
+    public var sensitivity: [[Float]]
+    /// Characteristic curve log10(E) knots [3][N].
+    public var hdLogE: [[Float]]
+    /// Characteristic curve optical density knots [3][N].
+    public var hdDensity: [[Float]]
+    /// Base + orange mask spectral density [81].
+    public var baseDensity: [Float]
+    /// Unit dye spectral density [3][81] (C, M, Y; [silver, 0, 0] for B&W).
+    public var dyeDensity: [[Float]]
+    public var optics: EmulsionOptics
+    public var dirCouplers: DIRCouplers
+    public var grain: GrainProfile
+
+    public func validate() throws {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AddonError.invalidProfile("Stock 'id' must not be empty.")
+        }
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AddonError.invalidProfile("Stock 'name' must not be empty.")
+        }
+        guard iso > 0 else {
+            throw AddonError.invalidProfile("Stock '\(id)' iso must be > 0.")
+        }
+        guard balancedKelvin.isFinite && balancedKelvin >= 1000 && balancedKelvin <= 25000 else {
+            throw AddonError.invalidProfile("Stock '\(id)' balancedKelvin must be in 1000...25000.")
+        }
+        guard midGrayLogE.isFinite else {
+            throw AddonError.invalidProfile("Stock '\(id)' midGrayLogE must be finite.")
+        }
+        guard sensitivity.count == 3 else {
+            throw AddonError.invalidProfile("Stock '\(id)' sensitivity must have 3 channels.")
+        }
+        for ch in 0..<3 {
+            guard sensitivity[ch].count == Spectral.bandCount else {
+                throw AddonError.invalidProfile("Stock '\(id)' sensitivity[\(ch)] must have \(Spectral.bandCount) bands.")
+            }
+            guard sensitivity[ch].allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' sensitivity[\(ch)] must be finite and >= 0.")
+            }
+        }
+        guard baseDensity.count == Spectral.bandCount, baseDensity.allSatisfy({ $0.isFinite }) else {
+            throw AddonError.invalidProfile("Stock '\(id)' baseDensity must have \(Spectral.bandCount) finite bands.")
+        }
+        guard dyeDensity.count == 3 else {
+            throw AddonError.invalidProfile("Stock '\(id)' dyeDensity must have 3 channels.")
+        }
+        for ch in 0..<3 {
+            guard dyeDensity[ch].count == Spectral.bandCount, dyeDensity[ch].allSatisfy({ $0.isFinite }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' dyeDensity[\(ch)] must have \(Spectral.bandCount) finite bands.")
+            }
+        }
+        try FilmStockProfile.validateHDCurves(id: id, logE: hdLogE, density: hdDensity)
+
+        guard optics.mtfCoreSigmaMm.isFinite && optics.mtfCoreSigmaMm >= 0,
+              optics.mtfScatterWeight.isFinite && optics.mtfScatterWeight >= 0 && optics.mtfScatterWeight <= 1,
+              optics.halationStrength.count == 3 && optics.halationStrength.allSatisfy({ $0.isFinite && $0 >= 0 }),
+              optics.halationRadiusMm.isFinite && optics.halationRadiusMm >= 0,
+              optics.halationBounceDecay.isFinite && optics.halationBounceDecay >= 0 && optics.halationBounceDecay < 1 else {
+            throw AddonError.invalidProfile("Stock '\(id)' has invalid optics parameters.")
+        }
+        guard dirCouplers.matrix.count == 3,
+              dirCouplers.matrix.allSatisfy({ $0.count == 3 && $0.allSatisfy({ $0.isFinite }) }),
+              dirCouplers.diffusionSigmaMm.isFinite && dirCouplers.diffusionSigmaMm >= 0 else {
+            throw AddonError.invalidProfile("Stock '\(id)' has invalid dirCouplers parameters.")
+        }
+        let rawHD = FilmStockLibrary.bakeHD(logE: hdLogE, density: hdDensity, resolution: 64)
+        let dirShifted = FilmStockLibrary.computeDIRShiftedKnots(rawTable: rawHD, dirMatrix: dirCouplers.matrix)
+        for ch in 0..<3 {
+            guard dirShifted.xs[ch].count >= 2 else {
+                throw AddonError.invalidProfile("Stock '\(id)' dirCouplers.matrix collapses channel \(ch) H&D precompensation below 2 monotonic knots.")
+            }
+        }
+        guard grain.targetRMS48.isFinite && grain.targetRMS48 >= 0,
+              grain.sublayerWeights.count == 3 && grain.sublayerWeights.allSatisfy({ $0.isFinite && $0 >= 0 }) && grain.sublayerWeights.reduce(0, +) > 0,
+              grain.sublayerSpeeds.count == 3 && grain.sublayerSpeeds.allSatisfy({ $0.isFinite && $0 > 0 }),
+              grain.crystalsPerSqUm.count == 3 && grain.crystalsPerSqUm.allSatisfy({ $0.isFinite && $0 >= 0 }),
+              grain.cloudRadiusUm.count == 3 && grain.cloudRadiusUm.allSatisfy({ $0.isFinite && $0 > 0 }),
+              grain.couplerPoolRatio.isFinite && grain.couplerPoolRatio >= 0,
+              grain.sizeSpread.isFinite && grain.sizeSpread >= 0 else {
+            throw AddonError.invalidProfile("Stock '\(id)' has invalid grain parameters.")
+        }
+    }
+
+    static func validateHDCurves(id: String, logE: [[Float]], density: [[Float]]) throws {
+        guard logE.count == 3 && density.count == 3 else {
+            throw AddonError.invalidProfile("Profile '\(id)' H&D curves must have 3 channels.")
+        }
+        for ch in 0..<3 {
+            let xs = logE[ch]
+            let ys = density[ch]
+            guard xs.count >= 2 && xs.count == ys.count else {
+                throw AddonError.invalidProfile("Profile '\(id)' hdLogE[\(ch)] and hdDensity[\(ch)] must have matching length >= 2.")
+            }
+            guard xs.allSatisfy({ $0.isFinite }) && ys.allSatisfy({ $0.isFinite }) else {
+                throw AddonError.invalidProfile("Profile '\(id)' H&D knots[\(ch)] must be finite.")
+            }
+            for i in 1..<xs.count where xs[i] <= xs[i - 1] {
+                throw AddonError.invalidProfile("Profile '\(id)' hdLogE[\(ch)] must be strictly increasing.")
+            }
+        }
+    }
+}
+
+public struct PrintPaperProfile: Codable, Sendable {
+    public var schemaVersion: Int?
+    public var id: String
+    public var name: String
+    public var author: String?
+    public var description: String?
+    public var license: String?
+    public var enlargerKelvin: Float
+    public var viewingKelvin: Float
+    /// Target log10(E) on the print medium for neutral mid-gray [R, G, B].
+    public var midGrayLogE: [Float]
+    public var sensitivity: [[Float]]
+    public var hdLogE: [[Float]]
+    public var hdDensity: [[Float]]
+    public var baseDensity: [Float]
+    public var dyeDensity: [[Float]]
+
+    public func validate() throws {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AddonError.invalidProfile("Print paper 'id' must not be empty.")
+        }
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AddonError.invalidProfile("Print paper 'name' must not be empty.")
+        }
+        guard enlargerKelvin.isFinite && enlargerKelvin >= 1000 && enlargerKelvin <= 25000,
+              viewingKelvin.isFinite && viewingKelvin >= 1000 && viewingKelvin <= 25000 else {
+            throw AddonError.invalidProfile("Print paper '\(id)' Kelvin values must be in 1000...25000.")
+        }
+        guard midGrayLogE.count == 3 && midGrayLogE.allSatisfy({ $0.isFinite }) else {
+            throw AddonError.invalidProfile("Print paper '\(id)' midGrayLogE must have 3 finite values.")
+        }
+        guard sensitivity.count == 3 else {
+            throw AddonError.invalidProfile("Print paper '\(id)' sensitivity must have 3 channels.")
+        }
+        for ch in 0..<3 {
+            guard sensitivity[ch].count == Spectral.bandCount,
+                  sensitivity[ch].allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                throw AddonError.invalidProfile("Print paper '\(id)' sensitivity[\(ch)] must have \(Spectral.bandCount) non-negative finite bands.")
+            }
+        }
+        guard baseDensity.count == Spectral.bandCount && baseDensity.allSatisfy({ $0.isFinite }) else {
+            throw AddonError.invalidProfile("Print paper '\(id)' baseDensity must have \(Spectral.bandCount) finite bands.")
+        }
+        guard dyeDensity.count == 3 else {
+            throw AddonError.invalidProfile("Print paper '\(id)' dyeDensity must have 3 channels.")
+        }
+        for ch in 0..<3 {
+            guard dyeDensity[ch].count == Spectral.bandCount && dyeDensity[ch].allSatisfy({ $0.isFinite }) else {
+                throw AddonError.invalidProfile("Print paper '\(id)' dyeDensity[\(ch)] must have \(Spectral.bandCount) finite bands.")
+            }
+        }
+        try FilmStockProfile.validateHDCurves(id: id, logE: hdLogE, density: hdDensity)
+    }
+
+    static let neutralPlaceholder = PrintPaperProfile(
+        id: "_placeholder",
+        name: "Placeholder",
+        enlargerKelvin: 3200,
+        viewingKelvin: 6500,
+        midGrayLogE: [0, 0, 0],
+        sensitivity: Array(repeating: [Float](repeating: 0, count: Spectral.bandCount), count: 3),
+        hdLogE: Array(repeating: [-1, 1], count: 3),
+        hdDensity: Array(repeating: [0, 2], count: 3),
+        baseDensity: [Float](repeating: 0, count: Spectral.bandCount),
+        dyeDensity: Array(repeating: [Float](repeating: 0, count: Spectral.bandCount), count: 3)
+    )
+}
+
+public enum FilmStockError: Error, LocalizedError {
+    case unknownStock(String)
+    case unknownPrintPaper(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .unknownStock(id):
+            return "Unknown film stock '\(id)'. Available: \(FilmStockLibrary.availableStockIDs.joined(separator: ", "))"
+        case let .unknownPrintPaper(id):
+            return "Unknown print paper '\(id)'"
+        }
+    }
+}
+
+/// Uniformly sampled 1D H&D curve lookup table for fast GPU evaluation.
+public struct BakedHDTable: Sendable {
+    public let resolution: Int
+    public let minLogE: Float
+    public let maxLogE: Float
+    /// Flattened [channel * resolution + idx] gross density values.
+    public let values: [Float]
+    /// D_min per channel [R, G, B].
+    public let dMin: [Float]
+    /// D_max per channel [R, G, B].
+    public let dMax: [Float]
+
+    public func sample(channel: Int, logE: Float) -> Float {
+        let base = channel * resolution
+        guard logE.isFinite else {
+            return (logE.isInfinite && logE > 0) ? values[base + resolution - 1] : values[base]
+        }
+        let t = (logE - minLogE) / max(maxLogE - minLogE, 1e-6)
+        let clamped = min(max(t, 0.0), 1.0) * Float(resolution - 1)
+        let i0 = Int(clamped)
+        let i1 = min(i0 + 1, resolution - 1)
+        let frac = clamped - Float(i0)
+        return values[base + i0] * (1.0 - frac) + values[base + i1] * frac
+    }
+}
+
+public enum FilmStockLibrary {
+    public static var availableStockIDs: [String] {
+        AddonLibrary.shared.availableStockIDs
+    }
+
+    public static var availablePrintPaperIDs: [String] {
+        AddonLibrary.shared.availablePrintPaperIDs
+    }
+
+    public static func loadStock(id: String) throws -> FilmStockProfile {
+        try AddonLibrary.shared.stock(id: id)
+    }
+
+    public static func loadPrintPaper(id: String) throws -> PrintPaperProfile {
+        try AddonLibrary.shared.printPaper(id: id)
+    }
+
+    /// Bakes a 3-channel H&D table using monotone cubic (Fritsch-Carlson PCHIP) interpolation.
+    public static func bakeHD(
+        logE: [[Float]],
+        density: [[Float]],
+        resolution: Int = 512
+    ) -> BakedHDTable {
+        let minX = logE.compactMap { $0.first }.min() ?? -4.0
+        let maxX = logE.compactMap { $0.last }.max() ?? 1.0
+
+        var values = [Float](repeating: 0.0, count: 3 * resolution)
+        var dMin = [Float](repeating: 0.0, count: 3)
+        var dMax = [Float](repeating: 0.0, count: 3)
+
+        for ch in 0..<3 {
+            let xs = logE[ch]
+            let ys = density[ch]
+            dMin[ch] = ys.first ?? 0.0
+            dMax[ch] = ys.last ?? 2.5
+            let interp = PCHIP1D(xs: xs, ys: ys)
+            for i in 0..<resolution {
+                let x = minX + (maxX - minX) * Float(i) / Float(resolution - 1)
+                values[ch * resolution + i] = interp.evaluate(x)
+            }
+        }
+        return BakedHDTable(resolution: resolution, minLogE: minX, maxLogE: maxX, values: values, dMin: dMin, dMax: dMax)
+    }
+
+    static func computeDIRShiftedKnots(
+        rawTable: BakedHDTable,
+        dirMatrix: [[Float]]
+    ) -> (xs: [[Float]], ys: [[Float]]) {
+        let sampleCount = 256
+        var shiftedXs: [[Float]] = Array(repeating: [], count: 3)
+        var targetYs: [[Float]] = Array(repeating: [], count: 3)
+
+        for i in 0..<sampleCount {
+            let x = rawTable.minLogE + (rawTable.maxLogE - rawTable.minLogE) * Float(i) / Float(sampleCount - 1)
+            let dNet: [Float] = (0..<3).map { ch in
+                max(0.0, rawTable.sample(channel: ch, logE: x) - rawTable.dMin[ch])
+            }
+            for ch in 0..<3 {
+                let inhib =
+                    dirMatrix[ch][0] * dNet[0] +
+                    dirMatrix[ch][1] * dNet[1] +
+                    dirMatrix[ch][2] * dNet[2]
+                let u = x - inhib
+                guard u.isFinite else { continue }
+                // Enforce strictly increasing u for safe inversion
+                if let prev = shiftedXs[ch].last, u <= prev + 1e-5 {
+                    continue
+                }
+                shiftedXs[ch].append(u)
+                targetYs[ch].append(rawTable.sample(channel: ch, logE: x))
+            }
+        }
+        return (shiftedXs, targetYs)
+    }
+
+    /// Computes a DIR-precompensated H&D table so that evaluating `HD_precomp(logE - M_DIR * d_neutral)`
+    /// recovers the exact datasheet neutral H&D curve on uniform gray patches while preserving
+    /// DIR interlayer color purity and edge acutance.
+    public static func bakeDIRPrecompensatedHD(
+        rawTable: BakedHDTable,
+        dirMatrix: [[Float]]
+    ) -> BakedHDTable {
+        let shifted = computeDIRShiftedKnots(rawTable: rawTable, dirMatrix: dirMatrix)
+        guard shifted.xs.allSatisfy({ $0.count >= 2 }) else {
+            return rawTable
+        }
+        return bakeHD(logE: shifted.xs, density: shifted.ys, resolution: rawTable.resolution)
+    }
+
+    /// Bakes a 256-entry lookup table mapping normalized net density `q in [0, 1]` to exact
+    /// 4-photon Poisson latent-image development probabilities `(p_fast, p_mid, p_slow)`
+    /// such that `w0*p0 + w1*p1 + w2*p2 == q` identically across all tones.
+    public static func bakeSublayerProbLUT(grain: GrainProfile, resolution: Int = 256) -> [SIMD4<Float>] {
+        let w0 = Double(grain.sublayerWeights[0])
+        let w1 = Double(grain.sublayerWeights[1])
+        let w2 = Double(grain.sublayerWeights[2])
+        let wSum = max(w0 + w1 + w2, 1e-9)
+        let wn0 = w0 / wSum, wn1 = w1 / wSum, wn2 = w2 / wSum
+
+        let a0 = Double(grain.sublayerSpeeds[0])
+        let a1 = Double(grain.sublayerSpeeds[1])
+        let a2 = Double(grain.sublayerSpeeds[2])
+
+        // Exact probability of >= 4 absorbed photons: P(Poisson(mu) >= 4).
+        @inline(__always)
+        func poissonGE4(_ mu: Double) -> Double {
+            if mu <= 0.0 { return 0.0 }
+            if mu > 60.0 { return 1.0 }
+            let e = exp(-mu)
+            let poly = 1.0 + mu + 0.5 * mu * mu + (1.0 / 6.0) * mu * mu * mu
+            return max(0.0, min(1.0, 1.0 - e * poly))
+        }
+
+        var lut = [SIMD4<Float>](repeating: .zero, count: resolution)
+        for i in 0..<resolution {
+            let q = Double(i) / Double(resolution - 1)
+            if q <= 0.0 {
+                lut[i] = SIMD4<Float>(0, 0, 0, 0)
+                continue
+            }
+            if q >= 1.0 {
+                lut[i] = SIMD4<Float>(1, 1, 1, 0)
+                continue
+            }
+
+            // Monotone bisection for latent exposure parameter mu ensuring all sublayers reach saturation.
+            let minSpeed = min(a0, min(a1, a2))
+            var lo = 0.0
+            var hi = max(200.0, 65.0 / max(minSpeed, 1e-6))
+            for _ in 0..<64 {
+                let mid = 0.5 * (lo + hi)
+                let f = wn0 * poissonGE4(mid * a0) + wn1 * poissonGE4(mid * a1) + wn2 * poissonGE4(mid * a2)
+                if f < q {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            let mu = 0.5 * (lo + hi)
+            lut[i] = SIMD4<Float>(
+                Float(poissonGE4(mu * a0)),
+                Float(poissonGE4(mu * a1)),
+                Float(poissonGE4(mu * a2)),
+                0.0
+            )
+        }
+        return lut
+    }
+}
+
+/// Monotone Fritsch-Carlson piecewise cubic Hermite interpolator (PCHIP).
+struct PCHIP1D {
+    let xs: [Float]
+    let ys: [Float]
+    let slopes: [Float]
+
+    init(xs: [Float], ys: [Float]) {
+        precondition(xs.count == ys.count && xs.count >= 2)
+        self.xs = xs
+        self.ys = ys
+        let n = xs.count
+        var h = [Float](repeating: 0.0, count: n - 1)
+        var delta = [Float](repeating: 0.0, count: n - 1)
+        for i in 0..<(n - 1) {
+            h[i] = max(xs[i + 1] - xs[i], 1e-6)
+            delta[i] = (ys[i + 1] - ys[i]) / h[i]
+        }
+
+        var m = [Float](repeating: 0.0, count: n)
+        if n == 2 {
+            m[0] = delta[0]
+            m[1] = delta[0]
+        } else {
+            for i in 1..<(n - 1) {
+                if delta[i - 1] * delta[i] <= 0.0 {
+                    m[i] = 0.0
+                } else {
+                    let w1 = 2.0 * h[i] + h[i - 1]
+                    let w2 = h[i] + 2.0 * h[i - 1]
+                    m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+                }
+            }
+            m[0] = PCHIP1D.endpointSlope(h0: h[0], h1: h[1], d0: delta[0], d1: delta[1])
+            m[n - 1] = PCHIP1D.endpointSlope(h0: h[n - 2], h1: h[n - 3], d0: delta[n - 2], d1: delta[n - 3])
+        }
+        self.slopes = m
+    }
+
+    private static func endpointSlope(h0: Float, h1: Float, d0: Float, d1: Float) -> Float {
+        var d = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if d * d0 <= 0.0 {
+            d = 0.0
+        } else if d0 * d1 <= 0.0 && abs(d) > abs(3.0 * d0) {
+            d = 3.0 * d0
+        }
+        return d
+    }
+
+    func evaluate(_ x: Float) -> Float {
+        if x <= xs[0] { return ys[0] }
+        if x >= xs[xs.count - 1] { return ys[ys.count - 1] }
+
+        // Binary search interval
+        var lo = 0
+        var hi = xs.count - 1
+        while hi - lo > 1 {
+            let mid = (lo + hi) >> 1
+            if xs[mid] <= x { lo = mid } else { hi = mid }
+        }
+
+        let h = xs[hi] - xs[lo]
+        let t = (x - xs[lo]) / h
+        let t2 = t * t
+        let t3 = t2 * t
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        let h10 = t3 - 2.0 * t2 + t
+        let h01 = -2.0 * t3 + 3.0 * t2
+        let h11 = t3 - t2
+        return h00 * ys[lo] + h10 * h * slopes[lo] + h01 * ys[hi] + h11 * h * slopes[hi]
+    }
+}

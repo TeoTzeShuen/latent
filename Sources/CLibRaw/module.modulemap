@@ -1,0 +1,5 @@
+module CLibRaw [system] {
+    header "shim.h"
+    link "raw"
+    export *
+}

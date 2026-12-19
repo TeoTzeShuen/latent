@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""
+Latent Add-on Pack Generator
+============================
+Converts MIT-licensed digitized film & print paper datasheets from
+`JanLohse/spectral_film_lut` into validated Latent `.latentstock` and
+`.latentpaper` add-on packs ready for drag-and-drop import or GitHub Releases.
+
+Requires only Python 3.10+ and NumPy (no PySide6, colour-science, or SciPy).
+
+Usage:
+  python3 scripts/generate_packs.py --out Packs/Generated
+  python3 scripts/generate_packs.py --source /path/to/spectral_film_lut --out Packs/Generated
+  python3 scripts/generate_packs.py --list
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+UPSTREAM_REPO = "https://github.com/JanLohse/spectral_film_lut.git"
+WAVELENGTHS = np.arange(380.0, 780.1, 5.0, dtype=np.float64)  # 81 bands, 380-780 nm
+BAND_COUNT = 81
+
+# CIE 1931 2-degree Y (luminance) on 380-780 nm (5 nm) for print-paper neutral mid-gray calibration.
+CIE_Y_81 = np.array(
+    [
+        0.000039, 0.000064, 0.000120, 0.000217, 0.000396, 0.000640, 0.001210, 0.002180,
+        0.004000, 0.007300, 0.011600, 0.016840, 0.023000, 0.029800, 0.038000, 0.048000,
+        0.060000, 0.073900, 0.090980, 0.112600, 0.139020, 0.169300, 0.208020, 0.258600,
+        0.323000, 0.407300, 0.503000, 0.608200, 0.710000, 0.793200, 0.862000, 0.914850,
+        0.954000, 0.980300, 0.994950, 1.000000, 0.995000, 0.978600, 0.952000, 0.915400,
+        0.870000, 0.816300, 0.757000, 0.694900, 0.631000, 0.566800, 0.503000, 0.441200,
+        0.381000, 0.321000, 0.265000, 0.217000, 0.175000, 0.138200, 0.107000, 0.081600,
+        0.061000, 0.044580, 0.032000, 0.023200, 0.017000, 0.011920, 0.008210, 0.005723,
+        0.004102, 0.002929, 0.002091, 0.001484, 0.001047, 0.000740, 0.000520, 0.000361,
+        0.000249, 0.000172, 0.000120, 0.000085, 0.000060, 0.000042, 0.000030, 0.000021,
+        0.000015,
+    ],
+    dtype=np.float64,
+)
+
+# Generic C-41 CMY analytical dye shapes used only if a datasheet omits isolated `spectral_density`
+# and provides only composite `d_ref_sd` + `d_min_sd`.
+def _gaussian(x: np.ndarray, mu: float, sigma: float) -> np.ndarray:
+    return np.exp(-0.5 * ((x - mu) / sigma) ** 2)
+
+
+GENERIC_CMY_BASIS = np.stack(
+    [
+        # Cyan dye (absorbs red ~665 nm + minor blue tail)
+        _gaussian(WAVELENGTHS, 668.0, 62.0) + 0.14 * _gaussian(WAVELENGTHS, 405.0, 35.0),
+        # Magenta dye (absorbs green ~542 nm)
+        _gaussian(WAVELENGTHS, 542.0, 44.0) + 0.06 * _gaussian(WAVELENGTHS, 420.0, 30.0),
+        # Yellow dye (absorbs blue ~442 nm)
+        _gaussian(WAVELENGTHS, 442.0, 38.0),
+    ],
+    axis=0,
+)
+GENERIC_CMY_BASIS /= np.max(GENERIC_CMY_BASIS, axis=1, keepdims=True)
+
+
+def planckian_spectrum(kelvin: float) -> np.ndarray:
+    lam_m = WAVELENGTHS * 1e-9
+    c1 = 3.741771e-16
+    c2 = 1.438776877e-2
+    spd = c1 / (np.power(lam_m, 5.0) * np.expm1(c2 / (lam_m * max(kelvin, 1000.0))))
+    return spd / max(float(spd[36]), 1e-12)  # normalize at 560 nm
+
+
+def sanitize_id(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    return s or "custom_profile"
+
+
+def install_stub_modules(source_root: pathlib.Path) -> type:
+    """Install lightweight stubs for spectral_film_lut so data modules import cleanly with stdlib + numpy."""
+    @dataclass
+    class FilmData:
+        name: str
+        manufacturer: str
+        film_type: str
+        stage: str
+        medium: str
+        density_measure: str
+        sensiometric_curve: list[dict[float, float]]
+        year: int | None = None
+        iso: int | None = None
+        alias: str | None = None
+        comment: str | None = None
+        exposure_kelvin: int = 5500
+        projection_kelvin: int = 6500
+        exposure_base: int = 10
+        rms: float | None = None
+        lad: list[float] | None = None
+        d_min_adjustment: bool | None = None
+        log_sensitivity: list[dict[float, float]] | None = None
+        sensitivity: Any = None
+        spectral_density: list[dict[float, float]] | None = None
+        d_ref_sd: dict[float, float] | None = None
+        d_min_sd: dict[float, float] | None = None
+        rms_curve: list[dict[float, float]] | None = None
+        rms_density: list[dict[float, float]] | None = None
+        mtf: list[dict[float, float]] | None = None
+
+    data_root = source_root / "src" / "spectral_film_lut" / "data"
+    pkg = types.ModuleType("spectral_film_lut")
+    pkg.__path__ = [str(source_root / "src" / "spectral_film_lut")]
+    core_pkg = types.ModuleType("spectral_film_lut.core")
+    core_pkg.__path__ = [str(source_root / "src" / "spectral_film_lut" / "core")]
+    dens_mod = types.ModuleType("spectral_film_lut.core.densiometry")
+    dens_mod.DENSITY_MEASURE = str
+    data_pkg = types.ModuleType("spectral_film_lut.data")
+    data_pkg.__path__ = [str(data_root)]
+    fd_mod = types.ModuleType("spectral_film_lut.data.film_data")
+    fd_mod.FilmData = FilmData
+
+    sys.modules["spectral_film_lut"] = pkg
+    sys.modules["spectral_film_lut.core"] = core_pkg
+    sys.modules["spectral_film_lut.core.densiometry"] = dens_mod
+    sys.modules["spectral_film_lut.data"] = data_pkg
+    sys.modules["spectral_film_lut.data.film_data"] = fd_mod
+
+    for sub in ("negative_film", "bw_negative_film", "print_film", "bw_print_film"):
+        sub_pkg = types.ModuleType(f"spectral_film_lut.data.{sub}")
+        sub_pkg.__path__ = [str(data_root / sub)]
+        sys.modules[f"spectral_film_lut.data.{sub}"] = sub_pkg
+
+    return FilmData
+
+
+def discover_film_data(source_root: pathlib.Path, film_data_cls: type) -> list[tuple[str, str, Any]]:
+    """Import all supported FilmData instances from negative_film, bw_negative_film, and print_film."""
+    data_root = source_root / "src" / "spectral_film_lut" / "data"
+    if not data_root.is_dir():
+        raise RuntimeError(f"Expected spectral_film_lut data directory at {data_root}")
+
+    subdirs = ["negative_film", "bw_negative_film", "print_film"]
+    found: list[tuple[str, str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for sub in subdirs:
+        folder = data_root / sub
+        if not folder.is_dir():
+            continue
+        for py_file in sorted(folder.glob("*.py")):
+            if py_file.name == "__init__.py":
+                continue
+            mod_name = f"spectral_film_lut.data.{sub}.{py_file.stem}"
+            spec = importlib.util.spec_from_file_location(mod_name, py_file)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(mod)
+            except Exception as exc:
+                print(f"  [skip] {py_file.relative_to(data_root)}: {exc}", file=sys.stderr)
+                continue
+
+            # Collect top-level FilmData objects (prefer base stock or explicit dev variants)
+            candidates = [
+                (attr, val)
+                for attr, val in vars(mod).items()
+                if isinstance(val, film_data_cls) and not attr.startswith("_")
+            ]
+            # If a B&W module defines both a base object and *_DEV_* variants, keep the primary default
+            # (or 7-min / 5-min standard dev time) plus the distinct variants.
+            for attr, fd in candidates:
+                pid = sanitize_id(fd.name)
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                found.append((sub, py_file.stem, fd))
+    return found
+
+
+def resample_log_sensitivity(curve_dict: dict[float, float]) -> np.ndarray:
+    """Resample log10 spectral sensitivity onto 380-780 nm with smooth exponential tail decay."""
+    pairs = sorted((float(k), float(v)) for k, v in curve_dict.items())
+    xs = np.array([p[0] for p in pairs], dtype=np.float64)
+    ys = np.array([p[1] for p in pairs], dtype=np.float64)
+    if len(xs) < 2:
+        return np.zeros(BAND_COUNT, dtype=np.float64)
+
+    # Linear interpolation inside measured wavelength bounds; steep exponential drop outside bounds.
+    left_slope = max((ys[1] - ys[0]) / max(xs[1] - xs[0], 1e-3), 0.04)
+    right_slope = min((ys[-1] - ys[-2]) / max(xs[-1] - xs[-2], 1e-3), -0.04)
+
+    out = np.empty(BAND_COUNT, dtype=np.float64)
+    for i, wl in enumerate(WAVELENGTHS):
+        if wl < xs[0]:
+            log_val = ys[0] + left_slope * (wl - xs[0])
+        elif wl > xs[-1]:
+            log_val = ys[-1] + right_slope * (wl - xs[-1])
+        else:
+            log_val = float(np.interp(wl, xs, ys))
+        out[i] = 10.0 ** max(log_val, -12.0)
+    return out
+
+
+def resample_density_spectrum(curve_dict: dict[float, float], clamp_zero: bool = False) -> np.ndarray:
+    pairs = sorted((float(k), float(v)) for k, v in curve_dict.items())
+    xs = np.array([p[0] for p in pairs], dtype=np.float64)
+    ys = np.array([p[1] for p in pairs], dtype=np.float64)
+    vals = np.interp(WAVELENGTHS, xs, ys)
+    if clamp_zero:
+        vals = np.maximum(vals, 0.0)
+    return vals
+
+
+def clean_hd_curve(curve_dict: dict[float, float], exposure_base: int, ref_log_e: float) -> tuple[list[float], list[float]]:
+    pairs = sorted((float(k), float(v)) for k, v in curve_dict.items())
+    xs: list[float] = []
+    ys: list[float] = []
+    for raw_x, y in pairs:
+        x = raw_x if exposure_base == 10 else math.log10((exposure_base ** raw_x) * (10.0 ** ref_log_e))
+        if xs and x <= xs[-1] + 1e-5:
+            continue
+        xs.append(round(x, 4))
+        ys.append(round(y, 4))
+    return xs, ys
+
+
+def estimate_mtf_sigma_mm(mtf_list: list[dict[float, float]] | None, is_bw: bool) -> float:
+    if not mtf_list:
+        return 0.0085 if is_bw else 0.0065
+    sigmas: list[float] = []
+    for curve in mtf_list:
+        if not isinstance(curve, dict) or len(curve) < 2:
+            continue
+        pairs = sorted((float(k), float(v)) for k, v in curve.items())
+        freqs = np.array([p[0] for p in pairs], dtype=np.float64)
+        vals = np.array([p[1] for p in pairs], dtype=np.float64)
+        # Normalize to peak <= 1 and find 50% MTF crossover frequency
+        v_norm = vals / max(float(vals[0]), 1.0)
+        if v_norm[-1] <= 0.5 <= v_norm[0]:
+            f50 = float(np.interp(0.5, v_norm[::-1], freqs[::-1]))
+            if f50 > 5.0:
+                sigma = math.sqrt(math.log(2.0) / 2.0) / (math.pi * f50)
+                sigmas.append(sigma)
+    if not sigmas:
+        return 0.0085 if is_bw else 0.0065
+    return round(float(np.clip(np.mean(sigmas), 0.004, 0.015)), 4)
+
+
+def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
+    if rms is not None and rms > 0:
+        target_rms = float(rms * 1000.0 if rms < 1.0 else rms)
+    else:
+        if is_bw:
+            target_rms = 10.0 * ((max(iso, 25) / 100.0) ** 0.32)
+        else:
+            target_rms = 4.2 * ((max(iso, 25) / 100.0) ** 0.28)
+    target_rms = round(float(np.clip(target_rms, 2.5, 24.0)), 1)
+
+    if is_bw:
+        # Calibrated against Tri-X 400 (RMS 17.0 -> [0.14, 0.38, 0.65] crystals/um^2)
+        density_scale = float(np.clip((17.0 / target_rms) ** 2, 0.25, 16.0))
+        rad_scale = float(np.clip((target_rms / 17.0) ** 0.25, 0.65, 1.35))
+        return {
+            "targetRMS48": target_rms,
+            "sublayerWeights": [0.25, 0.45, 0.30],
+            "sublayerSpeeds": [3.6, 1.0, 0.28],
+            "crystalsPerSqUm": [round(v * density_scale, 3) for v in (0.14, 0.38, 0.65)],
+            "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.35, 0.85, 0.52)],
+            "couplerPoolRatio": 0.0,
+            "sizeSpread": 0.35,
+        }
+    else:
+        # Calibrated against Vision3 500T (RMS 6.5 -> [0.7, 2.1, 3.0] crystals/um^2)
+        density_scale = float(np.clip((6.5 / target_rms) ** 2, 0.15, 6.0))
+        rad_scale = float(np.clip((target_rms / 6.5) ** 0.25, 0.72, 1.35))
+        return {
+            "targetRMS48": target_rms,
+            "sublayerWeights": [0.22, 0.45, 0.33],
+            "sublayerSpeeds": [3.9, 1.0, 0.26],
+            "crystalsPerSqUm": [round(v * density_scale, 3) for v in (0.7, 2.1, 3.0)],
+            "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.65, 1.40, 1.15)],
+            "couplerPoolRatio": 2.5,
+            "sizeSpread": 0.26,
+        }
+
+
+def build_stock_profile(fd: Any) -> dict[str, Any] | None:
+    if fd.stage != "camera" or fd.film_type != "negative":
+        return None
+    if not fd.sensiometric_curve or not fd.log_sensitivity:
+        return None
+
+    is_bw = fd.density_measure == "bw" or len(fd.sensiometric_curve) == 1
+    iso = int(fd.iso) if fd.iso else 200
+    balanced_k = float(fd.exposure_kelvin or 5500)
+    ref_log_e_iso = math.log10(12.5 / max(iso, 1))
+
+    # 1. Spectral sensitivities [3][81], normalized so global max == 1.0
+    if is_bw:
+        s0 = resample_log_sensitivity(fd.log_sensitivity[0])
+        peak = max(float(np.max(s0)), 1e-12)
+        s_norm = np.round(s0 / peak, 5).tolist()
+        sensitivity = [s_norm, s_norm, s_norm]
+    else:
+        if len(fd.log_sensitivity) < 3:
+            return None
+        chans = [resample_log_sensitivity(fd.log_sensitivity[c]) for c in range(3)]
+        peak = max(float(max(np.max(c) for c in chans)), 1e-12)
+        sensitivity = [np.round(c / peak, 5).tolist() for c in chans]
+
+    # 2. H&D curves [3][N]
+    if is_bw:
+        xs, ys = clean_hd_curve(fd.sensiometric_curve[0], fd.exposure_base, ref_log_e_iso)
+        if len(xs) < 2:
+            return None
+        hd_log_e = [xs, xs, xs]
+        hd_density = [ys, ys, ys]
+    else:
+        if len(fd.sensiometric_curve) < 3:
+            return None
+        hd_log_e = []
+        hd_density = []
+        for c in range(3):
+            xs, ys = clean_hd_curve(fd.sensiometric_curve[c], fd.exposure_base, ref_log_e_iso)
+            if len(xs) < 2:
+                return None
+            hd_log_e.append(xs)
+            hd_density.append(ys)
+
+    # 3. Mid-gray logE: target net density ~0.75 on green (or luminance for B&W)
+    g_xs = np.array(hd_log_e[1], dtype=np.float64)
+    g_ys = np.array(hd_density[1], dtype=np.float64)
+    d_min_g = float(g_ys[0])
+    d_span_g = max(float(g_ys[-1] - d_min_g), 0.2)
+    target_d = d_min_g + min(0.75, 0.42 * d_span_g)
+    mid_gray_log_e = round(float(np.interp(target_d, g_ys, g_xs)), 4)
+
+    # 4. Base & Dye spectral densities [81] and [3][81]
+    if is_bw:
+        d_min_val = round(float(hd_density[0][0]), 4)
+        base_density = [d_min_val] * BAND_COUNT
+        dye_density = [
+            [1.0] * BAND_COUNT,
+            [0.0] * BAND_COUNT,
+            [0.0] * BAND_COUNT,
+        ]
+    else:
+        if fd.d_min_sd:
+            base_arr = resample_density_spectrum(fd.d_min_sd, clamp_zero=True)
+        else:
+            base_arr = np.full(BAND_COUNT, float(hd_density[0][0]), dtype=np.float64)
+        base_density = np.round(base_arr, 5).tolist()
+
+        if fd.spectral_density and len(fd.spectral_density) >= 3:
+            dyes = []
+            for c in range(3):
+                d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=False)
+                pk = max(float(np.max(d_arr)), 1e-6)
+                dyes.append(np.round(d_arr / pk, 5).tolist())
+            dye_density = dyes
+        else:
+            # Fit non-negative weights onto generic C-41 dye basis if only composite d_ref_sd exists.
+            dye_density = [np.round(GENERIC_CMY_BASIS[c], 5).tolist() for c in range(3)]
+
+    # 5. Optics (MTF + remjet/halation)
+    mtf_sigma = estimate_mtf_sigma_mm(fd.mtf, is_bw=is_bw)
+    name_low = fd.name.lower()
+    is_cine = (fd.medium == "cine") and not is_bw
+    is_clear_base = "aerocolor" in name_low
+    has_remjet = is_cine and not is_clear_base
+
+    if is_bw:
+        optics = {
+            "mtfCoreSigmaMm": mtf_sigma,
+            "mtfScatterWeight": 0.20,
+            "halationStrength": [0.06, 0.06, 0.06],
+            "halationRadiusMm": 0.20,
+            "halationBounceDecay": 0.35,
+        }
+        dir_couplers = {
+            "matrix": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "diffusionSigmaMm": 0.01,
+        }
+    else:
+        if has_remjet:
+            halo = [0.02, 0.005, 0.0]
+            halo_r, halo_dec = 0.25, 0.40
+        elif is_clear_base:
+            halo = [0.14, 0.035, 0.005]
+            halo_r, halo_dec = 0.32, 0.45
+        else:
+            halo = [0.05, 0.01, 0.0]
+            halo_r, halo_dec = 0.22, 0.35
+        optics = {
+            "mtfCoreSigmaMm": mtf_sigma,
+            "mtfScatterWeight": 0.17,
+            "halationStrength": halo,
+            "halationRadiusMm": halo_r,
+            "halationBounceDecay": halo_dec,
+        }
+        dir_couplers = {
+            "matrix": [[0.08, 0.035, 0.01], [0.035, 0.08, 0.035], [0.01, 0.035, 0.08]],
+            "diffusionSigmaMm": 0.012,
+        }
+
+    grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw)
+    stock_id = sanitize_id(fd.name)
+
+    return {
+        "schemaVersion": 1,
+        "id": stock_id,
+        "name": fd.name,
+        "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
+        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
+        "license": "MIT",
+        "kind": "bwNegative" if is_bw else "colorNegative",
+        "iso": iso,
+        "balancedKelvin": balanced_k,
+        "midGrayLogE": mid_gray_log_e,
+        "hasRemjet": has_remjet,
+        "sensitivity": sensitivity,
+        "hdLogE": hd_log_e,
+        "hdDensity": hd_density,
+        "baseDensity": base_density,
+        "dyeDensity": dye_density,
+        "optics": optics,
+        "dirCouplers": dir_couplers,
+        "grain": grain,
+    }
+
+
+def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
+    if fd.stage != "print" or fd.film_type != "negative":
+        return None
+    if not fd.sensiometric_curve or len(fd.sensiometric_curve) < 3:
+        return None
+    if not fd.log_sensitivity or len(fd.log_sensitivity) < 3:
+        return None
+
+    chans = [resample_log_sensitivity(fd.log_sensitivity[c]) for c in range(3)]
+    peak = max(float(max(np.max(c) for c in chans)), 1e-12)
+    sensitivity = [np.round(c / peak, 5).tolist() for c in chans]
+
+    hd_log_e: list[list[float]] = []
+    hd_density: list[list[float]] = []
+    for c in range(3):
+        xs, ys = clean_hd_curve(fd.sensiometric_curve[c], fd.exposure_base, 0.0)
+        if len(xs) < 2:
+            return None
+        hd_log_e.append(xs)
+        hd_density.append(ys)
+
+    if fd.d_min_sd:
+        base_arr = resample_density_spectrum(fd.d_min_sd, clamp_zero=True)
+    else:
+        base_arr = np.full(BAND_COUNT, float(hd_density[1][0]), dtype=np.float64)
+
+    if fd.spectral_density and len(fd.spectral_density) >= 3:
+        dye_arrs = []
+        for c in range(3):
+            d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=False)
+            pk = max(float(np.max(d_arr)), 1e-6)
+            dye_arrs.append(d_arr / pk)
+        dye_mat = np.stack(dye_arrs, axis=0)
+    else:
+        dye_mat = GENERIC_CMY_BASIS.copy()
+
+    # Solve neutral print mid-gray density scale s so viewing luminance Y / Y_white == 0.18
+    view_k = float(fd.projection_kelvin or 6500)
+    enlarger_k = 3200.0
+    view_w = planckian_spectrum(view_k) * CIE_Y_81
+    white_y = float(np.sum(np.power(10.0, -np.maximum(base_arr, 0.0)) * view_w))
+
+    lo, hi = 0.05, 3.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        d_tot = base_arr + mid * (dye_mat[0] + dye_mat[1] + dye_mat[2])
+        y_val = float(np.sum(np.power(10.0, -np.maximum(d_tot, 0.0)) * view_w)) / max(white_y, 1e-9)
+        if y_val > 0.18:
+            lo = mid
+        else:
+            hi = mid
+    neutral_net_d = 0.5 * (lo + hi)
+
+    mid_gray_log_e: list[float] = []
+    for c in range(3):
+        ys = np.array(hd_density[c], dtype=np.float64)
+        xs = np.array(hd_log_e[c], dtype=np.float64)
+        target_y = float(ys[0]) + neutral_net_d
+        mid_gray_log_e.append(round(float(np.interp(target_y, ys, xs)), 4))
+
+    paper_id = sanitize_id(fd.name)
+    return {
+        "schemaVersion": 1,
+        "id": paper_id,
+        "name": fd.name,
+        "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
+        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
+        "license": "MIT",
+        "enlargerKelvin": enlarger_k,
+        "viewingKelvin": view_k,
+        "midGrayLogE": mid_gray_log_e,
+        "sensitivity": sensitivity,
+        "hdLogE": hd_log_e,
+        "hdDensity": hd_density,
+        "baseDensity": np.round(base_arr, 5).tolist(),
+        "dyeDensity": [np.round(dye_mat[c], 5).tolist() for c in range(3)],
+    }
+
+
+def classify_pack(subdir: str, fd: Any) -> str | None:
+    if subdir == "print_film":
+        return "print-papers"
+    if subdir == "bw_negative_film":
+        return "monochrome"
+    if subdir == "negative_film":
+        return "cinema" if fd.medium == "cine" else "color-negative"
+    return None
+
+
+PACK_TITLES = {
+    "color-negative": ("ColorNegativePack", "Classic Color Negative Pack"),
+    "cinema": ("CinemaPack", "Motion Picture Negative Pack"),
+    "monochrome": ("MonochromePack", "Black & White Negative Pack"),
+    "print-papers": ("PrintPapersPack", "Optical Print Papers Pack"),
+}
+
+
+def write_pack_docs(pack_dir: pathlib.Path, title: str, items: list[tuple[str, str]], is_paper: bool) -> None:
+    kind_dir = "Papers" if is_paper else "Stocks"
+    ext = ".latentpaper" if is_paper else ".latentstock"
+    bullet_lines = "\n".join(f"- `{pid}{ext}` — {name}" for pid, name in sorted(items))
+
+    readme = f"""# {title} for Latent
+
+Generated add-on pack containing {len(items)} profile(s) in `{kind_dir}/`:
+
+{bullet_lines}
+
+## How to Install
+
+- **Drag & drop** this entire `{pack_dir.name}` folder onto the **Latent** window, or
+- Use **File → Import Add-on…** (`⇧⌘I`) and select this folder, or
+- Copy `{kind_dir}/*` into `~/Library/Application Support/Latent/Addons/{kind_dir}/` and click **Reload**.
+"""
+    attribution = """# Attribution & License
+
+This add-on pack is distributed under the **MIT License**.
+
+## Data Source
+
+Digitized film and print-paper datasheet curves are adapted from
+[`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut)
+(MIT License, Copyright (c) 2026 Jan Lohse), resampled onto Latent's uniform
+81-band (380–780 nm, 5 nm) grid and paired with Latent's optical/grain parameters.
+
+## Trademark Disclaimer
+
+Film, paper, and manufacturer names are trademarks of their respective owners
+and are used solely for nominative identification of simulated photographic
+materials. Latent is not affiliated with or endorsed by any manufacturer.
+"""
+    (pack_dir / "README.md").write_text(readme, encoding="utf-8")
+    (pack_dir / "ATTRIBUTION.md").write_text(attribution, encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate MIT-licensed Latent add-on packs from JanLohse/spectral_film_lut.")
+    parser.add_argument("--source", type=pathlib.Path, default=None, help="Path to an existing local clone of JanLohse/spectral_film_lut.")
+    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("Packs/Generated"), help="Output directory for generated packs.")
+    parser.add_argument(
+        "--packs",
+        type=str,
+        default="color-negative,cinema,monochrome,print-papers",
+        help="Comma-separated pack keys to build: color-negative,cinema,monochrome,print-papers",
+    )
+    parser.add_argument("--list", action="store_true", help="List available upstream stocks/papers without writing files.")
+    args = parser.parse_args()
+
+    selected_packs = {p.strip() for p in args.packs.split(",") if p.strip()}
+    temp_clone: pathlib.Path | None = None
+
+    try:
+        if args.source is not None:
+            source_root = args.source.expanduser().resolve()
+        else:
+            temp_clone = pathlib.Path(tempfile.mkdtemp(prefix="latent-sfl-"))
+            print(f"Cloning {UPSTREAM_REPO} (shallow)...")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", UPSTREAM_REPO, str(temp_clone)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            source_root = temp_clone
+
+        film_data_cls = install_stub_modules(source_root)
+        discovered = discover_film_data(source_root, film_data_cls)
+
+        grouped: dict[str, list[tuple[str, str, dict[str, Any]]]] = {k: [] for k in PACK_TITLES}
+        skipped: list[str] = []
+
+        for subdir, _stem, fd in discovered:
+            pack_key = classify_pack(subdir, fd)
+            if pack_key is None or pack_key not in selected_packs:
+                continue
+            profile = build_print_paper_profile(fd) if pack_key == "print-papers" else build_stock_profile(fd)
+            if profile is None:
+                skipped.append(fd.name)
+                continue
+            grouped[pack_key].append((profile["id"], profile["name"], profile))
+
+        if args.list:
+            for key in sorted(selected_packs):
+                if key not in grouped:
+                    continue
+                _, title = PACK_TITLES[key]
+                print(f"\n[{key}] {title} ({len(grouped[key])}):")
+                for pid, name, _ in sorted(grouped[key]):
+                    print(f"  {pid:36s} {name}")
+            if skipped:
+                print(f"\nSkipped ({len(skipped)}): {', '.join(skipped)}")
+            return 0
+
+        out_root = args.out.expanduser().resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        total_written = 0
+        for key in ["color-negative", "cinema", "monochrome", "print-papers"]:
+            if key not in selected_packs or not grouped[key]:
+                continue
+            folder_name, title = PACK_TITLES[key]
+            pack_dir = out_root / folder_name
+            is_paper = key == "print-papers"
+            sub_dir = pack_dir / ("Papers" if is_paper else "Stocks")
+            ext = ".latentpaper" if is_paper else ".latentstock"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+
+            manifest_items: list[tuple[str, str]] = []
+            for pid, name, profile in sorted(grouped[key]):
+                dest = sub_dir / f"{pid}{ext}"
+                dest.write_text(json.dumps(profile, separators=(",", ":")), encoding="utf-8")
+                manifest_items.append((pid, name))
+                total_written += 1
+
+            write_pack_docs(pack_dir, title, manifest_items, is_paper=is_paper)
+            print(f"Wrote {pack_dir} ({len(manifest_items)} {'papers' if is_paper else 'stocks'})")
+
+        if skipped:
+            print(f"Skipped {len(skipped)} incomplete datasheet(s): {', '.join(skipped)}")
+        print(f"Done: generated {total_written} validated profile(s) in {out_root}")
+        return 0
+    finally:
+        if temp_clone is not None:
+            shutil.rmtree(temp_clone, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

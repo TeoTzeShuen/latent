@@ -1,0 +1,1327 @@
+import AppKit
+import FilmSimCore
+import Foundation
+import Metal
+import Observation
+import UniformTypeIdentifiers
+import os
+import simd
+
+final class AtomicCancelFlag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: false)
+
+    func cancel() {
+        lock.withLock { $0 = true }
+    }
+
+    var isCancelled: Bool {
+        lock.withLock { $0 }
+    }
+}
+
+struct RollFrame: Identifiable, Sendable {
+    let id: UUID
+    let name: String
+    let sourceURL: URL?
+    var fullWidth: Int
+    var fullHeight: Int
+    var isDeveloped: Bool = false
+    var developedCrystals: UInt64 = 0
+}
+
+private struct LoadedFramePayload: Sendable {
+    let fullWidth: Int
+    let fullHeight: Int
+    let proxyWidth: Int
+    let proxyHeight: Int
+    let beforeTex: SendableTexture
+    let afterTex: SendableTexture
+    let metrics: RenderMetrics
+}
+
+private struct ProxyRenderPayload: Sendable {
+    let afterTex: SendableTexture
+    let beforeTex: SendableTexture
+    let metrics: RenderMetrics
+}
+
+private struct MicroscopeRenderPayload: Sendable {
+    let texture: SendableTexture
+    let metrics: RenderMetrics
+}
+
+private struct FullDevelopPayload: Sendable {
+    let afterTex: SendableTexture
+    let beforeTex: SendableTexture
+    let metrics: RenderMetrics
+}
+
+/// Dedicated background actor owning Metal sessions and heavy LibRaw / crystal-simulation work
+/// so the SwiftUI main thread stays 100% responsive.
+private actor RenderWorker {
+    let context: MetalContext
+    let pipeline: FilmPipeline
+
+    private var activeFrameID: UUID?
+    private var latestLoadGeneration: UInt64 = 0
+    private var fullImage: LinearImage?
+    private var proxySession: FilmRenderSession?
+    private var fullSession: FilmRenderSession?
+
+    private var cachedDevelopedImage: LinearImage?
+    private var cachedDevelopedOptions: RenderOptions?
+    private var cachedDevelopedFrameID: UUID?
+    private var cachedDevelopedAddonsRevision: UInt64?
+
+    init() throws {
+        self.context = try MetalContext()
+        self.pipeline = try FilmPipeline(context: context)
+    }
+
+    func gpuInfo() -> GPUInfo {
+        context.info
+    }
+
+    func loadFrame(
+        frameID: UUID,
+        generation: UInt64,
+        url: URL?,
+        proxyMaxEdge: Int,
+        initialOptions: RenderOptions
+    ) throws -> LoadedFramePayload? {
+        guard generation >= latestLoadGeneration else { return nil }
+        latestLoadGeneration = generation
+
+        let img: LinearImage
+        if let url {
+            img = try RawLoader.load(url: url, colorSpace: .linearDisplayP3, useCameraWB: true)
+        } else {
+            img = RawLoader.makeSyntheticChart(width: 1440, height: 960, colorSpace: .linearDisplayP3)
+        }
+
+        let proxy = img.downsampled(maxLongEdge: proxyMaxEdge)
+        let session = try FilmRenderSession(pipeline: pipeline, image: proxy)
+        let (afterTex, metrics) = try session.renderTexture(options: initialOptions)
+
+        self.activeFrameID = frameID
+        self.fullImage = img
+        self.proxySession = session
+        self.fullSession = nil
+        self.cachedDevelopedImage = nil
+        self.cachedDevelopedOptions = nil
+        self.cachedDevelopedFrameID = nil
+        self.cachedDevelopedAddonsRevision = nil
+
+        return LoadedFramePayload(
+            fullWidth: img.width,
+            fullHeight: img.height,
+            proxyWidth: proxy.width,
+            proxyHeight: proxy.height,
+            beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
+            afterTex: SendableTexture(texture: afterTex),
+            metrics: metrics
+        )
+    }
+
+    func renderProxy(frameID: UUID, options: RenderOptions) throws -> ProxyRenderPayload? {
+        guard activeFrameID == frameID, let session = proxySession else { return nil }
+        let (afterTex, metrics) = try session.renderTexture(options: options)
+        return ProxyRenderPayload(
+            afterTex: SendableTexture(texture: afterTex),
+            beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
+            metrics: metrics
+        )
+    }
+
+    func renderMicroscope(
+        frameID: UUID,
+        options: RenderOptions,
+        centerX: Float,
+        centerY: Float,
+        fovMm: Float,
+        outputSize: Int
+    ) throws -> MicroscopeRenderPayload? {
+        guard activeFrameID == frameID, let session = proxySession else { return nil }
+        let (tex, metrics) = try session.renderMicroscopeTexture(
+            options: options,
+            centerNormX: centerX,
+            centerNormY: centerY,
+            fovMm: fovMm,
+            outputSize: outputSize
+        )
+        return MicroscopeRenderPayload(texture: SendableTexture(texture: tex), metrics: metrics)
+    }
+
+    func extractMicroscope3D(
+        frameID: UUID,
+        options: RenderOptions,
+        centerX: Float,
+        centerY: Float,
+        fovUm: Float
+    ) throws -> Microscope3DData? {
+        guard activeFrameID == frameID, let session = proxySession else { return nil }
+        return try session.extractMicroscope3D(
+            options: options,
+            centerNormX: centerX,
+            centerNormY: centerY,
+            fovUm: fovUm
+        )
+    }
+
+    func developFullRes(
+        frameID: UUID,
+        options: RenderOptions,
+        cancelFlag: AtomicCancelFlag,
+        onProgress: @escaping @Sendable (Float) -> Void
+    ) throws -> FullDevelopPayload {
+        guard activeFrameID == frameID, let img = fullImage else {
+            throw FilmPipelineError.cancelled
+        }
+        let addonsRev = pipeline.addons.revision
+        let session: FilmRenderSession
+        if let existing = fullSession {
+            session = existing
+        } else {
+            let created = try FilmRenderSession(pipeline: pipeline, image: img)
+            self.fullSession = created
+            session = created
+        }
+
+        let (developedImage, displayTex, metrics) = try session.renderImageAndDisplayTexture(
+            options: options,
+            progress: onProgress,
+            isCancelled: { cancelFlag.isCancelled }
+        )
+
+        self.cachedDevelopedImage = developedImage
+        self.cachedDevelopedOptions = options
+        self.cachedDevelopedFrameID = frameID
+        self.cachedDevelopedAddonsRevision = addonsRev
+
+        return FullDevelopPayload(
+            afterTex: SendableTexture(texture: displayTex),
+            beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
+            metrics: metrics
+        )
+    }
+
+    func exportImage(
+        frameID: UUID,
+        to url: URL,
+        format: ExportFormat,
+        options: RenderOptions,
+        cancelFlag: AtomicCancelFlag,
+        onProgress: @escaping @Sendable (Float) -> Void
+    ) throws -> RenderMetrics? {
+        if cachedDevelopedFrameID == frameID,
+           cachedDevelopedOptions == options,
+           cachedDevelopedAddonsRevision == pipeline.addons.revision,
+           let cached = cachedDevelopedImage {
+            onProgress(1.0)
+            try ImageExporter.export(cached, to: url, format: format)
+            return nil
+        }
+
+        let payload = try developFullRes(
+            frameID: frameID,
+            options: options,
+            cancelFlag: cancelFlag,
+            onProgress: onProgress
+        )
+        guard let img = cachedDevelopedImage else {
+            throw FilmPipelineError.cancelled
+        }
+        try ImageExporter.export(img, to: url, format: format)
+        return payload.metrics
+    }
+}
+
+@MainActor
+@Observable
+final class DarkroomViewModel {
+    static let supportedRawExtensions: Set<String> = [
+        "dng", "arw", "cr3", "cr2", "nef", "nrw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff", "raw"
+    ]
+
+    // Metal / catalog
+    var metalContext: MetalContext?
+    var gpuInfo: GPUInfo?
+    var loadedStocks: [LoadedStock] = []
+    var loadedPapers: [LoadedPrintPaper] = []
+    var loadedLUTs: [LoadedLUT] = []
+    var loadedRecipes: [LoadedRecipe] = []
+    var addonWarnings: [AddonLoadWarning] = []
+
+    var stocks: [FilmStockProfile] {
+        loadedStocks.map(\.profile)
+    }
+
+    // Film roll & active frame
+    var frames: [RollFrame] = []
+    var activeFrameID: UUID?
+    var isLoadingFrame: Bool = false
+    var errorMessage: String?
+    var statusNotice: String?
+
+    // Displayed textures
+    var displayedAfterTexture: SendableTexture?
+    var displayedBeforeTexture: SendableTexture?
+    var showingFullRes: Bool = false
+    var lastMetrics: RenderMetrics?
+    var activeProxySize: (width: Int, height: Int) = (0, 0)
+    var activeFullSize: (width: Int, height: Int) = (0, 0)
+
+    // Viewport state
+    var showRollSidebar: Bool = true
+    var isDropTargeted: Bool = false
+    var transform: ViewportTransform = ViewportTransform()
+    var viewportSize: CGSize = CGSize(width: 900, height: 650)
+    var compareMode: CompareMode = .after
+    var splitX: Float = 0.5
+
+    // Grain Microscope state
+    var microscopeEnabled: Bool = false {
+        didSet {
+            if !microscopeEnabled && is3DMicroscopeOpen {
+                close3DMicroscope()
+            }
+        }
+    }
+    var microscopeCenter: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
+    var microscopeFovMm: Float = 0.35 {
+        didSet {
+            if microscopeEnabled { scheduleMicroscopeRender() }
+        }
+    }
+    var microscopeTexture: SendableTexture?
+    var microscopeMetrics: RenderMetrics?
+    var isRenderingMicroscope: Bool = false
+
+    // 3D Emulsion Cutaway Window state
+    var is3DMicroscopeOpen: Bool = false
+    var microscope3DFovUm: Float = 35.0 {
+        didSet {
+            if is3DMicroscopeOpen { scheduleMicroscope3DExtract() }
+        }
+    }
+    var microscope3DStage: Microscope3DStage = .crystalsAndDye
+    var microscope3DExplode: Float = 0.0
+    var microscope3DShowRays: Bool = true
+    var microscope3DShowUndeveloped: Bool = true
+    var microscope3DShowLabels: Bool = true
+    var microscope3DCameraPreset: Microscope3DCameraPreset = .isometric
+    var microscope3DCameraPresetNonce: Int = 0
+    var microscope3DData: Microscope3DData?
+    var isRenderingMicroscope3D: Bool = false
+
+    // Develop / Export progress state
+    var isDeveloping: Bool = false
+    var developProgress: Float = 0.0
+    var developBannerText: String = ""
+
+    // Darkroom parameters
+    var stockID: String = "liminal_640t" {
+        didSet {
+            if useNativeWB, let s = activeStock {
+                manualKelvin = s.balancedKelvin
+            }
+            onParameterChanged()
+        }
+    }
+    var readout: ReadoutMode = .scanner { didSet { onParameterChanged() } }
+    var gauge: FilmGauge = .fullFrame35mm { didSet { onParameterChanged() } }
+    var exposureEV: Float = 0.0 { didSet { onParameterChanged() } }
+    var useNativeWB: Bool = true {
+        didSet {
+            if useNativeWB, let s = activeStock {
+                manualKelvin = s.balancedKelvin
+            }
+            onParameterChanged()
+        }
+    }
+    var manualKelvin: Float = 3200.0 {
+        didSet {
+            if !useNativeWB { onParameterChanged() }
+        }
+    }
+    var scanContrast: Float = 1.0 { didSet { onParameterChanged() } }
+    var halationScale: Float = 1.0 { didSet { onParameterChanged() } }
+    var enableDIR: Bool = true { didSet { onParameterChanged() } }
+    var previewGrainMode: GrainMode = .fast { didSet { onParameterChanged() } }
+    var grainScale: Float = 1.0 { didSet { onParameterChanged() } }
+    var seed: UInt32 = 42 { didSet { onParameterChanged() } }
+
+    // Internal worker & single-flight coalescing
+    private var worker: RenderWorker?
+    private var pendingLaunchURLs: [URL] = []
+    private var suppressParameterRender: Bool = false
+    private var isLoadingLoopActive: Bool = false
+    private var pendingLoadFrameID: UUID?
+    private var loadGeneration: UInt64 = 0
+    private var isRenderingProxy: Bool = false
+    private var pendingProxyRender: Bool = false
+    private var isMicroscopeInFlight: Bool = false
+    private var pendingMicroscopeRender: Bool = false
+    private var isMicroscope3DInFlight: Bool = false
+    private var pendingMicroscope3DExtract: Bool = false
+    private var microscope3DWindowController: Microscope3DWindowController?
+    private var activeCancelFlag: AtomicCancelFlag?
+    private var activeJobToken: UUID?
+
+    init() {
+        reloadAddons(triggerRender: false)
+        if let initial = stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first {
+            self.stockID = initial.id
+            self.manualKelvin = initial.balancedKelvin
+        }
+
+        Task {
+            await bootstrapEngine()
+        }
+    }
+
+    func reloadAddons(triggerRender: Bool = true) {
+        AddonLibrary.shared.reload()
+        self.loadedStocks = AddonLibrary.shared.loadedStocks
+        self.loadedPapers = AddonLibrary.shared.loadedPrintPapers
+        self.loadedLUTs = AddonLibrary.shared.loadedLUTs
+        self.loadedRecipes = AddonLibrary.shared.loadedRecipes
+        self.addonWarnings = AddonLibrary.shared.loadWarnings
+
+        suppressParameterRender = true
+        if !stocks.contains(where: { $0.id == stockID }), let fallback = stocks.first {
+            stockID = fallback.id
+            if useNativeWB {
+                manualKelvin = fallback.balancedKelvin
+            }
+        }
+        switch readout {
+        case let .print(paperID):
+            if !loadedPapers.contains(where: { $0.profile.id == paperID }) {
+                readout = .scanner
+            }
+        case let .lut(lutID):
+            if !loadedLUTs.contains(where: { $0.lut.id == lutID }) {
+                readout = .scanner
+            }
+        case .scanner, .negative:
+            break
+        }
+        suppressParameterRender = false
+
+        if triggerRender, activeFrameID != nil {
+            onParameterChanged()
+        }
+    }
+
+    func presentImportAddonPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Latent Add-on or Pack Folder"
+        panel.message = "Select a pack folder or add-on files (.latentstock, .latentpaper, .cube, .latentrecipe, .json)."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        let types = AddonLibrary.supportedAddonExtensions.compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty {
+            panel.allowedContentTypes = types + [.folder]
+        }
+        if panel.runModal() == .OK {
+            importAddons(urls: panel.urls)
+        }
+    }
+
+    func importAddons(urls: [URL]) {
+        let expanded = AddonLibrary.expandAddonFiles(from: urls)
+        guard !expanded.isEmpty else {
+            statusNotice = "No supported add-on files found (.latentstock, .latentpaper, .cube, .latentrecipe)."
+            return
+        }
+
+        var stockCount = 0
+        var paperCount = 0
+        var lutCount = 0
+        var recipeCount = 0
+        var lastSingleDescription: String?
+        var firstError: String?
+        var stockToSelect: String?
+        var readoutToSelect: ReadoutMode?
+        var recipeToApply: DarkroomRecipe?
+
+        for url in expanded {
+            do {
+                let imported = try AddonLibrary.shared.importAddon(from: url)
+                switch imported {
+                case let .stock(profile, _):
+                    stockCount += 1
+                    lastSingleDescription = "Stock '\(profile.name)'"
+                    stockToSelect = profile.id
+                case let .paper(profile, _):
+                    paperCount += 1
+                    lastSingleDescription = "Paper '\(profile.name)'"
+                    readoutToSelect = .print(paperID: profile.id)
+                case let .lut(lut, _):
+                    lutCount += 1
+                    lastSingleDescription = "LUT '\(lut.title)'"
+                    readoutToSelect = .lut(id: lut.id)
+                case let .recipe(recipe, _):
+                    recipeCount += 1
+                    lastSingleDescription = "Recipe '\(recipe.name)'"
+                    recipeToApply = recipe
+                }
+            } catch {
+                if firstError == nil {
+                    firstError = "\(url.lastPathComponent): \(error.localizedDescription)"
+                }
+            }
+        }
+
+        reloadAddons(triggerRender: false)
+
+        if let recipe = recipeToApply, expanded.count == 1 {
+            applyRecipe(recipe)
+        } else {
+            suppressParameterRender = true
+            if let sid = stockToSelect {
+                stockID = sid
+                if useNativeWB, let s = activeStock {
+                    manualKelvin = s.balancedKelvin
+                }
+            }
+            if let r = readoutToSelect {
+                readout = r
+            }
+            suppressParameterRender = false
+            if activeFrameID != nil && (stockToSelect != nil || readoutToSelect != nil) {
+                onParameterChanged()
+            }
+        }
+
+        if let err = firstError {
+            errorMessage = "Add-on import warning — \(err)"
+        }
+        let total = stockCount + paperCount + lutCount + recipeCount
+        if total == 1, let desc = lastSingleDescription {
+            statusNotice = "Imported \(desc)."
+        } else if total > 1 {
+            var parts: [String] = []
+            if stockCount > 0 { parts.append("\(stockCount) stock(s)") }
+            if paperCount > 0 { parts.append("\(paperCount) paper(s)") }
+            if lutCount > 0 { parts.append("\(lutCount) LUT(s)") }
+            if recipeCount > 0 { parts.append("\(recipeCount) recipe(s)") }
+            statusNotice = "Imported \(parts.joined(separator: ", "))."
+        }
+    }
+
+    func openAddonsFolder() {
+        do {
+            try AddonLibrary.shared.ensureDirectoriesExist()
+            NSWorkspace.shared.open(AddonLibrary.shared.userAddonsRoot)
+        } catch {
+            errorMessage = "Could not open Add-ons folder: \(error.localizedDescription)"
+        }
+    }
+
+    func applyRecipe(_ recipe: DarkroomRecipe) {
+        guard stocks.contains(where: { $0.id == recipe.stockID }) else {
+            errorMessage = "Recipe '\(recipe.name)' requires stock '\(recipe.stockID)', which is not installed."
+            return
+        }
+        switch recipe.readout {
+        case let .print(paperID) where !loadedPapers.contains(where: { $0.profile.id == paperID }):
+            errorMessage = "Recipe '\(recipe.name)' requires print paper '\(paperID)', which is not installed."
+            return
+        case let .lut(lutID) where !loadedLUTs.contains(where: { $0.lut.id == lutID }):
+            errorMessage = "Recipe '\(recipe.name)' requires 3D LUT '\(lutID)', which is not installed."
+            return
+        default:
+            break
+        }
+
+        suppressParameterRender = true
+        stockID = recipe.stockID
+        readout = recipe.readout
+        gauge = recipe.gauge
+        exposureEV = recipe.exposureEV
+        if let wb = recipe.whiteBalanceKelvin {
+            useNativeWB = false
+            manualKelvin = wb
+        } else {
+            useNativeWB = true
+            if let s = activeStock {
+                manualKelvin = s.balancedKelvin
+            }
+        }
+        scanContrast = recipe.scanContrast
+        halationScale = recipe.halationScale
+        enableDIR = recipe.enableDIR
+        grainScale = recipe.grainScale
+        if let s = recipe.seed {
+            seed = s
+        }
+        suppressParameterRender = false
+
+        errorMessage = nil
+        statusNotice = "Applied recipe '\(recipe.name)'."
+        onParameterChanged()
+    }
+
+    func presentSaveRecipePanel() {
+        do {
+            try AddonLibrary.shared.ensureDirectoriesExist()
+        } catch {
+            errorMessage = "Could not prepare Recipes folder: \(error.localizedDescription)"
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = "Save Darkroom Recipe"
+        panel.directoryURL = AddonLibrary.shared.recipesDirectory
+        let baseName = "\(stockID)_recipe"
+        panel.nameFieldStringValue = "\(baseName).latentrecipe"
+        if let type = UTType(filenameExtension: "latentrecipe") {
+            panel.allowedContentTypes = [type]
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let recipeID = stem.lowercased().replacingOccurrences(of: " ", with: "_")
+        let recipe = DarkroomRecipe(
+            schemaVersion: 1,
+            id: recipeID.isEmpty ? "custom_recipe" : recipeID,
+            name: stem.isEmpty ? "Custom Recipe" : stem,
+            author: NSFullUserName(),
+            stockID: stockID,
+            readout: readout,
+            gauge: gauge,
+            exposureEV: exposureEV,
+            whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
+            scanContrast: scanContrast,
+            halationScale: halationScale,
+            enableDIR: enableDIR,
+            grainScale: grainScale,
+            seed: seed
+        )
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(recipe)
+            try data.write(to: url, options: .atomic)
+            reloadAddons(triggerRender: false)
+            statusNotice = "Saved recipe '\(recipe.name)'."
+        } catch {
+            errorMessage = "Failed to save recipe: \(error.localizedDescription)"
+        }
+    }
+
+    func exportStockTemplate(stockID: String) {
+        let panel = NSSavePanel()
+        panel.title = "Export Film Stock Template"
+        panel.nameFieldStringValue = "\(stockID)_custom.latentstock"
+        if let type = UTType(filenameExtension: "latentstock") {
+            panel.allowedContentTypes = [type]
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try AddonLibrary.shared.exportStockTemplate(from: stockID, to: url)
+            statusNotice = "Exported stock template to \(url.lastPathComponent)."
+        } catch {
+            errorMessage = "Failed to export stock template: \(error.localizedDescription)"
+        }
+    }
+
+    func removeUserAddon(at url: URL) {
+        do {
+            try AddonLibrary.shared.removeUserAddon(at: url)
+            reloadAddons(triggerRender: true)
+            statusNotice = "Removed \(url.lastPathComponent)."
+        } catch {
+            errorMessage = "Could not remove add-on: \(error.localizedDescription)"
+        }
+    }
+
+    var activeStock: FilmStockProfile? {
+        stocks.first(where: { $0.id == stockID })
+    }
+
+    var activeStockName: String {
+        activeStock?.name ?? stockID
+    }
+
+    var activeFrame: RollFrame? {
+        frames.first(where: { $0.id == activeFrameID })
+    }
+
+    var currentPreviewOptions: RenderOptions {
+        RenderOptions(
+            stockID: stockID,
+            readout: readout,
+            exposureEV: exposureEV,
+            whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
+            halationScale: halationScale,
+            gauge: gauge,
+            enableDIR: enableDIR,
+            scanContrast: scanContrast,
+            grainMode: previewGrainMode == .crystal ? .fast : previewGrainMode,
+            grainScale: grainScale,
+            seed: seed
+        )
+    }
+
+    /// Full-resolution develop options upgrade `fast` preview grain to full `crystal` simulation.
+    var currentDevelopOptions: RenderOptions {
+        var opts = currentPreviewOptions
+        if opts.grainMode == .fast {
+            opts.grainMode = .crystal
+        }
+        return opts
+    }
+
+    var beforeGain: Float {
+        powf(2.0, exposureEV)
+    }
+
+    var microscopeFovFraction: SIMD2<Float> {
+        let w = Float(max(activeFullSize.width, 1))
+        let h = Float(max(activeFullSize.height, 1))
+        let longPx = max(w, h)
+        let filmW = (w / longPx) * gauge.longEdgeMm
+        let filmH = (h / longPx) * gauge.longEdgeMm
+        return SIMD2<Float>(
+            min(1.0, microscopeFovMm / max(filmW, 0.01)),
+            min(1.0, microscopeFovMm / max(filmH, 0.01))
+        )
+    }
+
+    /// Normalized `[0, 1]` rect of the 3D cutaway patch inside the 2D Grain Microscope viewport,
+    /// matching the exact edge-clamped physical µm origins of both GPU kernels.
+    var microscope3DRectIn2D: CGRect {
+        let w = Float(max(activeFullSize.width, 1))
+        let h = Float(max(activeFullSize.height, 1))
+        let longPx = max(w, h)
+        let filmWidthUm = (w / longPx) * gauge.longEdgeMm * 1000.0
+        let filmHeightUm = (h / longPx) * gauge.longEdgeMm * 1000.0
+
+        let fov2DUm = max(50.0, microscopeFovMm * 1000.0)
+        let fov3DUm = min(max(microscope3DFovUm, 12.0), 120.0)
+
+        let cxUm = min(max(microscopeCenter.x, 0.0), 1.0) * filmWidthUm
+        let cyUm = min(max(microscopeCenter.y, 0.0), 1.0) * filmHeightUm
+
+        let orig2DX = min(max(cxUm - 0.5 * fov2DUm, 0.0), max(0.0, filmWidthUm - fov2DUm))
+        let orig2DY = min(max(cyUm - 0.5 * fov2DUm, 0.0), max(0.0, filmHeightUm - fov2DUm))
+        let orig3DX = min(max(cxUm - 0.5 * fov3DUm, 0.0), max(0.0, filmWidthUm - fov3DUm))
+        let orig3DY = min(max(cyUm - 0.5 * fov3DUm, 0.0), max(0.0, filmHeightUm - fov3DUm))
+
+        let relX = CGFloat((orig3DX - orig2DX) / fov2DUm)
+        let relY = CGFloat((orig3DY - orig2DY) / fov2DUm)
+        let relS = CGFloat(min(1.0, fov3DUm / fov2DUm))
+        return CGRect(x: relX, y: relY, width: relS, height: relS)
+    }
+
+    private func bootstrapEngine() async {
+        do {
+            let w = try RenderWorker()
+            let ctx = w.context
+            let info = await w.gpuInfo()
+            self.worker = w
+            self.metalContext = ctx
+            self.gpuInfo = info
+
+            if !pendingLaunchURLs.isEmpty {
+                let queued = pendingLaunchURLs
+                pendingLaunchURLs.removeAll()
+                importFiles(urls: queued)
+                if activeFrameID == nil {
+                    loadSyntheticChart()
+                }
+            } else if activeFrameID == nil {
+                loadSyntheticChart()
+            }
+        } catch {
+            self.errorMessage = "Metal initialization failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Frame Import & Selection
+
+    func loadSyntheticChart() {
+        if let existing = frames.first(where: { $0.sourceURL == nil }) {
+            selectFrame(existing.id)
+            return
+        }
+        let frame = RollFrame(
+            id: UUID(),
+            name: "HDR Calibration Chart",
+            sourceURL: nil,
+            fullWidth: 1440,
+            fullHeight: 960
+        )
+        frames.insert(frame, at: 0)
+        selectFrame(frame.id)
+    }
+
+    func importFiles(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if worker == nil {
+            pendingLaunchURLs.append(contentsOf: urls)
+            return
+        }
+        let fm = FileManager.default
+        let addonOrFolderURLs = urls.filter { url in
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                return true
+            }
+            return AddonLibrary.supportedAddonExtensions.contains(url.pathExtension.lowercased())
+        }
+        let rawURLs = urls.filter { Self.supportedRawExtensions.contains($0.pathExtension.lowercased()) }
+
+        if !addonOrFolderURLs.isEmpty {
+            importAddons(urls: addonOrFolderURLs)
+        }
+
+        guard !rawURLs.isEmpty else {
+            if addonOrFolderURLs.isEmpty {
+                statusNotice = "Drop a camera RAW file, a pack folder, or a Latent add-on (.latentstock, .latentpaper, .cube, .latentrecipe)."
+            }
+            return
+        }
+
+        var firstAddedID: UUID?
+        for url in rawURLs {
+            if let existing = frames.first(where: { $0.sourceURL == url }) {
+                if firstAddedID == nil { firstAddedID = existing.id }
+                continue
+            }
+            let frame = RollFrame(
+                id: UUID(),
+                name: url.lastPathComponent,
+                sourceURL: url,
+                fullWidth: 0,
+                fullHeight: 0
+            )
+            frames.append(frame)
+            if firstAddedID == nil { firstAddedID = frame.id }
+        }
+        if let targetID = firstAddedID {
+            selectFrame(targetID)
+        }
+    }
+
+    func selectFrame(_ frameID: UUID) {
+        guard worker != nil, frames.contains(where: { $0.id == frameID }) else { return }
+        cancelDevelop()
+        activeFrameID = frameID
+        showingFullRes = false
+        isLoadingFrame = true
+        errorMessage = nil
+        statusNotice = nil
+        resetZoom()
+
+        loadGeneration &+= 1
+        pendingLoadFrameID = frameID
+        guard !isLoadingLoopActive else { return }
+        isLoadingLoopActive = true
+
+        Task {
+            await runFrameLoadLoop()
+        }
+    }
+
+    private func runFrameLoadLoop() async {
+        defer { isLoadingLoopActive = false }
+        guard let worker else {
+            isLoadingFrame = false
+            return
+        }
+
+        while let frameID = pendingLoadFrameID {
+            pendingLoadFrameID = nil
+            guard let idx = frames.firstIndex(where: { $0.id == frameID }) else {
+                if activeFrameID == frameID { isLoadingFrame = false }
+                continue
+            }
+
+            let url = frames[idx].sourceURL
+            let opts = currentPreviewOptions
+            let gen = loadGeneration
+            do {
+                guard let payload = try await worker.loadFrame(
+                    frameID: frameID,
+                    generation: gen,
+                    url: url,
+                    proxyMaxEdge: 1400,
+                    initialOptions: opts
+                ) else {
+                    continue
+                }
+                guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
+                    continue
+                }
+                if let i = self.frames.firstIndex(where: { $0.id == frameID }) {
+                    self.frames[i].fullWidth = payload.fullWidth
+                    self.frames[i].fullHeight = payload.fullHeight
+                    self.frames[i].isDeveloped = false
+                }
+                self.activeFullSize = (payload.fullWidth, payload.fullHeight)
+                self.activeProxySize = (payload.proxyWidth, payload.proxyHeight)
+                self.displayedBeforeTexture = payload.beforeTex
+                self.displayedAfterTexture = payload.afterTex
+                self.lastMetrics = payload.metrics
+                self.isLoadingFrame = false
+
+                if self.currentPreviewOptions != opts {
+                    self.scheduleProxyRender()
+                }
+                if self.microscopeEnabled {
+                    self.scheduleMicroscopeRender()
+                }
+                if self.is3DMicroscopeOpen {
+                    self.scheduleMicroscope3DExtract()
+                }
+            } catch {
+                guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
+                    continue
+                }
+                self.isLoadingFrame = false
+                self.errorMessage = "Failed to load frame: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func presentOpenPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Camera RAW"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        let types = Self.supportedRawExtensions.compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty {
+            panel.allowedContentTypes = types
+        }
+        if panel.runModal() == .OK {
+            importFiles(urls: panel.urls)
+        }
+    }
+
+    // MARK: - Live Coalesced Proxy & Microscope Rendering
+
+    private func onParameterChanged() {
+        guard !suppressParameterRender else { return }
+        showingFullRes = false
+        statusNotice = nil
+        scheduleProxyRender()
+        if microscopeEnabled {
+            scheduleMicroscopeRender()
+        }
+        if is3DMicroscopeOpen {
+            scheduleMicroscope3DExtract()
+        }
+    }
+
+    func scheduleProxyRender() {
+        guard worker != nil, activeFrameID != nil, !isLoadingFrame else { return }
+        pendingProxyRender = true
+        guard !isRenderingProxy else { return }
+        isRenderingProxy = true
+
+        Task {
+            await runProxyRenderLoop()
+        }
+    }
+
+    private func runProxyRenderLoop() async {
+        defer { isRenderingProxy = false }
+        guard let worker else { return }
+
+        while pendingProxyRender {
+            pendingProxyRender = false
+            guard let frameAtStart = activeFrameID else { continue }
+            let opts = currentPreviewOptions
+            do {
+                if let payload = try await worker.renderProxy(frameID: frameAtStart, options: opts) {
+                    guard activeFrameID == frameAtStart else { continue }
+                    if !showingFullRes {
+                        self.displayedAfterTexture = payload.afterTex
+                        self.displayedBeforeTexture = payload.beforeTex
+                        self.lastMetrics = payload.metrics
+                    }
+                }
+            } catch {
+                guard activeFrameID == frameAtStart else { continue }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func toggleMicroscope() {
+        microscopeEnabled.toggle()
+        if microscopeEnabled {
+            scheduleMicroscopeRender()
+        }
+    }
+
+    func setMicroscopePoint(normX: Float, normY: Float) {
+        microscopeCenter = SIMD2<Float>(min(max(normX, 0.0), 1.0), min(max(normY, 0.0), 1.0))
+        if microscopeEnabled {
+            scheduleMicroscopeRender()
+        }
+        if is3DMicroscopeOpen {
+            scheduleMicroscope3DExtract()
+        }
+    }
+
+    func scheduleMicroscopeRender() {
+        guard worker != nil, activeFrameID != nil, !isLoadingFrame else { return }
+        pendingMicroscopeRender = true
+        guard !isMicroscopeInFlight else { return }
+        isMicroscopeInFlight = true
+        isRenderingMicroscope = true
+
+        Task {
+            await runMicroscopeLoop()
+        }
+    }
+
+    private func runMicroscopeLoop() async {
+        defer {
+            isMicroscopeInFlight = false
+            isRenderingMicroscope = false
+        }
+        guard let worker else { return }
+
+        while pendingMicroscopeRender {
+            pendingMicroscopeRender = false
+            guard let frameAtStart = activeFrameID else { continue }
+            let opts = currentPreviewOptions
+            let cx = microscopeCenter.x
+            let cy = microscopeCenter.y
+            let fov = microscopeFovMm
+            do {
+                if let payload = try await worker.renderMicroscope(
+                    frameID: frameAtStart,
+                    options: opts,
+                    centerX: cx,
+                    centerY: cy,
+                    fovMm: fov,
+                    outputSize: 512
+                ) {
+                    guard activeFrameID == frameAtStart else { continue }
+                    self.microscopeTexture = payload.texture
+                    self.microscopeMetrics = payload.metrics
+                }
+            } catch {
+                guard activeFrameID == frameAtStart else { continue }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - 3D Emulsion Cutaway Window
+
+    func open3DMicroscope() {
+        if microscope3DWindowController == nil {
+            microscope3DWindowController = Microscope3DWindowController { [weak self] in
+                self?.is3DMicroscopeOpen = false
+                self?.microscope3DData = nil
+            }
+        }
+        is3DMicroscopeOpen = true
+        microscope3DWindowController?.show(model: self)
+        scheduleMicroscope3DExtract()
+    }
+
+    func close3DMicroscope() {
+        is3DMicroscopeOpen = false
+        microscope3DData = nil
+        microscope3DWindowController?.close()
+    }
+
+    func set3DCameraPreset(_ preset: Microscope3DCameraPreset) {
+        microscope3DCameraPreset = preset
+        microscope3DCameraPresetNonce &+= 1
+    }
+
+    func scheduleMicroscope3DExtract() {
+        guard is3DMicroscopeOpen, worker != nil, activeFrameID != nil, !isLoadingFrame else { return }
+        pendingMicroscope3DExtract = true
+        guard !isMicroscope3DInFlight else { return }
+        isMicroscope3DInFlight = true
+        isRenderingMicroscope3D = true
+
+        Task {
+            await runMicroscope3DLoop()
+        }
+    }
+
+    private func runMicroscope3DLoop() async {
+        defer {
+            isMicroscope3DInFlight = false
+            isRenderingMicroscope3D = false
+        }
+        guard let worker else { return }
+
+        while pendingMicroscope3DExtract && is3DMicroscopeOpen {
+            pendingMicroscope3DExtract = false
+            guard let frameAtStart = activeFrameID else { continue }
+            let opts = currentPreviewOptions
+            let cx = microscopeCenter.x
+            let cy = microscopeCenter.y
+            let fovUm = microscope3DFovUm
+            do {
+                if let data = try await worker.extractMicroscope3D(
+                    frameID: frameAtStart,
+                    options: opts,
+                    centerX: cx,
+                    centerY: cy,
+                    fovUm: fovUm
+                ) {
+                    guard activeFrameID == frameAtStart, self.is3DMicroscopeOpen else { continue }
+                    self.microscope3DData = data
+                }
+            } catch {
+                guard activeFrameID == frameAtStart else { continue }
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Full-Resolution Crystal Develop & Export
+
+    func developFullResolution() {
+        guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        let cancelFlag = AtomicCancelFlag()
+        let jobToken = UUID()
+        activeCancelFlag = cancelFlag
+        activeJobToken = jobToken
+        isDeveloping = true
+        developProgress = 0.0
+        developBannerText = "Developing silver halide crystals…"
+        errorMessage = nil
+        statusNotice = nil
+
+        let opts = currentDevelopOptions
+
+        Task {
+            do {
+                let payload = try await worker.developFullRes(
+                    frameID: frameID,
+                    options: opts,
+                    cancelFlag: cancelFlag,
+                    onProgress: { progress in
+                        Task { @MainActor in
+                            if self.activeJobToken == jobToken {
+                                self.developProgress = progress
+                            }
+                        }
+                    }
+                )
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                guard self.activeFrameID == frameID else { return }
+
+                self.displayedAfterTexture = payload.afterTex
+                self.displayedBeforeTexture = payload.beforeTex
+                self.lastMetrics = payload.metrics
+                self.showingFullRes = true
+                self.developProgress = 1.0
+                if let i = self.frames.firstIndex(where: { $0.id == frameID }) {
+                    self.frames[i].isDeveloped = true
+                    self.frames[i].developedCrystals = payload.metrics.simulatedCrystals
+                }
+                self.statusNotice = "Developed \(payload.metrics.width)×\(payload.metrics.height) (\(Self.formatCrystals(payload.metrics.simulatedCrystals))) in \(Self.formatMs(payload.metrics.totalMilliseconds))"
+            } catch FilmPipelineError.cancelled {
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                self.statusNotice = "Development cancelled"
+            } catch {
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                self.errorMessage = "Develop failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func cancelDevelop() {
+        activeCancelFlag?.cancel()
+        activeCancelFlag = nil
+    }
+
+    @MainActor
+    private final class SavePanelFormatSync: NSObject {
+        weak var panel: NSSavePanel?
+        weak var popup: NSPopUpButton?
+
+        init(panel: NSSavePanel, popup: NSPopUpButton) {
+            self.panel = panel
+            self.popup = popup
+        }
+
+        @objc func formatChanged(_ sender: NSPopUpButton) {
+            guard let panel else { return }
+            let isPNG = (sender.indexOfSelectedItem == 2)
+            let targetExt = isPNG ? "png" : "tiff"
+            panel.allowedContentTypes = [isPNG ? .png : .tiff]
+
+            let currentName = panel.nameFieldStringValue
+            let stem = (currentName as NSString).deletingPathExtension
+            let updated = stem.isEmpty ? "export.\(targetExt)" : "\(stem).\(targetExt)"
+            panel.nameFieldStringValue = updated
+        }
+    }
+
+    func presentExportPanel() {
+        guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export Developed Image"
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.tiff]
+
+        let baseName: String
+        if let url = activeFrame?.sourceURL {
+            baseName = url.deletingPathExtension().lastPathComponent
+        } else {
+            baseName = "latent_chart"
+        }
+        panel.nameFieldStringValue = "\(baseName)_\(stockID).tiff"
+
+        // Format picker accessory view (live-syncs NSSavePanel extension & UTType so overwrite confirmation matches final file)
+        let formatPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 250, height: 26), pullsDown: false)
+        formatPopup.addItems(withTitles: [
+            "TIFF 16-bit (Display P3)",
+            "TIFF 32-bit Float (Linear P3)",
+            "PNG 16-bit (Display P3)"
+        ])
+        let formatSync = SavePanelFormatSync(panel: panel, popup: formatPopup)
+        formatPopup.target = formatSync
+        formatPopup.action = #selector(SavePanelFormatSync.formatChanged(_:))
+
+        let label = NSTextField(labelWithString: "Format:")
+        let stack = NSStackView(views: [label, formatPopup])
+        stack.orientation = .horizontal
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        panel.accessoryView = stack
+
+        let response = withExtendedLifetime(formatSync) {
+            panel.runModal()
+        }
+        guard response == .OK, let outURL = panel.url else { return }
+        guard !isDeveloping, !isLoadingFrame, activeFrameID == frameID else { return }
+
+        let format: ExportFormat
+        switch formatPopup.indexOfSelectedItem {
+        case 1:
+            format = .tiff32
+        case 2:
+            format = .png16
+        default:
+            format = .tiff16
+        }
+
+        let cancelFlag = AtomicCancelFlag()
+        let jobToken = UUID()
+        activeCancelFlag = cancelFlag
+        activeJobToken = jobToken
+        isDeveloping = true
+        developProgress = 0.0
+        developBannerText = "Exporting \(format.rawValue.uppercased())…"
+        errorMessage = nil
+
+        let opts = currentDevelopOptions
+
+        Task {
+            do {
+                _ = try await worker.exportImage(
+                    frameID: frameID,
+                    to: outURL,
+                    format: format,
+                    options: opts,
+                    cancelFlag: cancelFlag,
+                    onProgress: { progress in
+                        Task { @MainActor in
+                            if self.activeJobToken == jobToken {
+                                self.developProgress = progress
+                            }
+                        }
+                    }
+                )
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                self.statusNotice = "Exported \(outURL.lastPathComponent)"
+            } catch FilmPipelineError.cancelled {
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                self.statusNotice = "Export cancelled"
+            } catch {
+                guard self.activeJobToken == jobToken else { return }
+                self.isDeveloping = false
+                self.activeCancelFlag = nil
+                self.activeJobToken = nil
+                self.errorMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Viewport Controls
+
+    func toggleBeforeAfter() {
+        compareMode = (compareMode == .before) ? .after : .before
+    }
+
+    func resetZoom() {
+        transform = ViewportTransform(zoom: 1.0, pan: .zero)
+    }
+
+    func setZoom(_ factor: Float, actualPixels: Bool) {
+        guard actualPixels, let tex = displayedAfterTexture?.texture,
+              viewportSize.width > 10, viewportSize.height > 10 else {
+            transform = ViewportTransform(zoom: max(1.0, factor), pan: .zero)
+            return
+        }
+        let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
+        let vpW = Float(viewportSize.width) * scale
+        let vpH = Float(viewportSize.height) * scale
+        let fitW = min(vpW, vpH * Float(tex.width) / Float(max(tex.height, 1)))
+        let oneToOneZoom = Float(tex.width) / max(fitW, 1.0)
+        let target = max(1.0, min(12.0, oneToOneZoom * factor))
+        transform = ViewportTransform(zoom: target, pan: transform.pan)
+    }
+
+    func randomizeSeed() {
+        seed = UInt32.random(in: 1...999_999)
+    }
+
+    // MARK: - Formatting Helpers
+
+    static func formatCrystals(_ count: UInt64) -> String {
+        if count == 0 { return "0 crystals" }
+        let d = Double(count)
+        if d >= 1e9 {
+            return String(format: "%.2fB crystals", d / 1e9)
+        } else if d >= 1e6 {
+            return String(format: "%.2fM crystals", d / 1e6)
+        } else if d >= 1e3 {
+            return String(format: "%.0fK crystals", d / 1e3)
+        }
+        return "\(count) crystals"
+    }
+
+    static func formatMs(_ ms: Double) -> String {
+        if ms >= 1000.0 {
+            return String(format: "%.2f s", ms / 1000.0)
+        }
+        return String(format: "%.1f ms", ms)
+    }
+}
