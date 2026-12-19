@@ -68,10 +68,7 @@ private actor RenderWorker {
     private var proxySession: FilmRenderSession?
     private var fullSession: FilmRenderSession?
 
-    private var cachedDevelopedImage: LinearImage?
-    private var cachedDevelopedOptions: RenderOptions?
-    private var cachedDevelopedFrameID: UUID?
-    private var cachedDevelopedAddonsRevision: UInt64?
+    private var developedCache = DevelopedExportCache()
 
     init() throws {
         self.context = try MetalContext()
@@ -107,10 +104,7 @@ private actor RenderWorker {
         self.fullImage = img
         self.proxySession = session
         self.fullSession = nil
-        self.cachedDevelopedImage = nil
-        self.cachedDevelopedOptions = nil
-        self.cachedDevelopedFrameID = nil
-        self.cachedDevelopedAddonsRevision = nil
+        self.developedCache.clear()
 
         return LoadedFramePayload(
             fullWidth: img.width,
@@ -127,12 +121,7 @@ private actor RenderWorker {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
         // The full-res developed image is only reused by an export with identical options; once the proxy
         // moves to other options, free it (up to ~680 MB) rather than hold it for a possible revert.
-        if cachedDevelopedOptions != options {
-            cachedDevelopedImage = nil
-            cachedDevelopedOptions = nil
-            cachedDevelopedFrameID = nil
-            cachedDevelopedAddonsRevision = nil
-        }
+        developedCache.invalidateIfOptionsDiffer(from: options)
         let (afterTex, metrics) = try session.renderTexture(options: options)
         return ProxyRenderPayload(
             afterTex: SendableTexture(texture: afterTex),
@@ -201,10 +190,12 @@ private actor RenderWorker {
             isCancelled: { cancelFlag.isCancelled }
         )
 
-        self.cachedDevelopedImage = developedImage
-        self.cachedDevelopedOptions = options
-        self.cachedDevelopedFrameID = frameID
-        self.cachedDevelopedAddonsRevision = addonsRev
+        self.developedCache.store(
+            image: developedImage,
+            frameID: frameID,
+            options: options,
+            addonsRevision: addonsRev
+        )
 
         return FullDevelopPayload(
             afterTex: SendableTexture(texture: displayTex),
@@ -221,10 +212,11 @@ private actor RenderWorker {
         cancelFlag: AtomicCancelFlag,
         onProgress: @escaping @Sendable (Float) -> Void
     ) throws -> RenderMetrics? {
-        if cachedDevelopedFrameID == frameID,
-           cachedDevelopedOptions == options,
-           cachedDevelopedAddonsRevision == pipeline.addons.revision,
-           let cached = cachedDevelopedImage {
+        if let cached = developedCache.cachedImage(
+            frameID: frameID,
+            options: options,
+            addonsRevision: pipeline.addons.revision
+        ) {
             onProgress(1.0)
             try ImageExporter.export(cached, to: url, format: format)
             return nil
@@ -236,7 +228,7 @@ private actor RenderWorker {
             cancelFlag: cancelFlag,
             onProgress: onProgress
         )
-        guard let img = cachedDevelopedImage else {
+        guard let img = developedCache.image else {
             throw FilmPipelineError.cancelled
         }
         try ImageExporter.export(img, to: url, format: format)

@@ -49,7 +49,20 @@ public final class MetalContext: @unchecked Sendable {
     private let archiveLock = NSLock()
     private var archiveDirty: Bool = false
 
-    public init(shaderNames: [String] = ["Passthrough", "FilmMacro", "SilverHalide", "DisplayBlit", "Microscope3D"], cacheDirectory: URL? = nil) throws {
+    /// Shared MSL utility fragments always prepended ahead of feature shaders so kernels in
+    /// `SilverHalide.metal` and `Microscope3D.metal` are independent of feature shader load order.
+    public static let sharedShaderNames: [String] = ["CrystalCommon"]
+
+    /// Default feature shader modules compiled into the runtime Metal library.
+    public static let defaultShaderNames: [String] = [
+        "Passthrough",
+        "FilmMacro",
+        "SilverHalide",
+        "DisplayBlit",
+        "Microscope3D"
+    ]
+
+    public init(shaderNames: [String] = MetalContext.defaultShaderNames, cacheDirectory: URL? = nil) throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw MetalContextError.noMetalDevice
         }
@@ -57,9 +70,11 @@ public final class MetalContext: @unchecked Sendable {
             throw MetalContextError.cannotCreateCommandQueue
         }
 
-        // Concatenate bundled `.metal` shader sources for runtime compilation via macOS MTLCompilerService.
+        // Prepend shared MSL helpers before feature shaders so individual shader modules never
+        // depend on implicit concatenation order.
+        let orderedNames = Self.sharedShaderNames + shaderNames.filter { !Self.sharedShaderNames.contains($0) }
         var combinedSource = ""
-        for name in shaderNames {
+        for name in orderedNames {
             guard let url = Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Shaders") else {
                 throw MetalContextError.missingShaderResource(name)
             }

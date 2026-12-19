@@ -29,113 +29,11 @@ enum Microscope3DCameraPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct CrystalMeshVertex {
-    var pos: SIMD4<Float>
-    var normal: SIMD4<Float>
-}
-
-private struct SlabVertex {
-    var pos: SIMD4<Float>
-    var normal: SIMD4<Float>
-    var color: SIMD4<Float>
-}
-
-private struct LineVertex {
-    var posAndPhase: SIMD4<Float>
-    var color: SIMD4<Float>
-}
-
-private struct Scene3DUniforms {
-    var viewProj: simd_float4x4
-    var cameraPos: SIMD4<Float>
-    var cameraRight: SIMD4<Float>
-    var cameraUp: SIMD4<Float>
-    var layerMinY: SIMD4<Float>
-    var layerMaxY: SIMD4<Float>
-    var backingY: SIMD4<Float>
-    var halation: SIMD4<Float>
-    var fovUm: Float
-    var crystalScale: Float
-    var cloudOpacity: Float
-    var isBW: UInt32
-    var stage: UInt32
-    var showUndeveloped: UInt32
-    var hasRemjet: UInt32
-    var rayGridRes: UInt32
-}
-
-private struct LayerStackLayout {
-    var backMinY: Float
-    var backMaxY: Float
-    var baseMinY: Float
-    var baseMaxY: Float
-    var redMinY: Float      // Also used for single B&W emulsion slab
-    var redMaxY: Float
-    var greenMinY: Float
-    var greenMaxY: Float
-    var yFilterMinY: Float
-    var yFilterMaxY: Float
-    var blueMinY: Float
-    var blueMaxY: Float
-    var totalTopY: Float
-    var totalBottomY: Float
-
-    static func compute(isBW: Bool, explode: Float, fovUm: Float) -> LayerStackLayout {
-        // Keep a tiny 0.08 um physical clearance even at 0% explode so adjacent slab faces
-        // (especially Carbon Remjet top vs Celluloid Base bottom) are never coplanar / Z-fighting.
-        let minSep: Float = 0.08
-        let gap = minSep + explode * max(fovUm * 0.14, 4.2)
-        let backH: Float = 2.0
-        let baseH: Float = 7.4
-
-        if isBW {
-            let emulH: Float = 12.0
-            let backMin: Float = 0.0
-            let backMax = backMin + backH
-            let baseMin = backMax + gap
-            let baseMax = baseMin + baseH
-            let emulMin = baseMax + gap
-            let emulMax = emulMin + emulH
-            let center = 0.5 * (backMin + emulMax)
-
-            return LayerStackLayout(
-                backMinY: backMin - center, backMaxY: backMax - center,
-                baseMinY: baseMin - center, baseMaxY: baseMax - center,
-                redMinY: emulMin - center, redMaxY: emulMax - center,
-                greenMinY: emulMin - center, greenMaxY: emulMax - center,
-                yFilterMinY: emulMax - center, yFilterMaxY: emulMax - center,
-                blueMinY: emulMin - center, blueMaxY: emulMax - center,
-                totalTopY: emulMax - center, totalBottomY: backMin - center
-            )
-        } else {
-            let layerH: Float = 4.6
-            let yFiltH: Float = 0.7
-            let backMin: Float = 0.0
-            let backMax = backMin + backH
-            let baseMin = backMax + gap
-            let baseMax = baseMin + baseH
-            let redMin = baseMax + gap
-            let redMax = redMin + layerH
-            let greenMin = redMax + gap
-            let greenMax = greenMin + layerH
-            let yFiltMin = greenMax + gap * 0.55
-            let yFiltMax = yFiltMin + yFiltH
-            let blueMin = yFiltMax + gap * 0.55
-            let blueMax = blueMin + layerH
-            let center = 0.5 * (backMin + blueMax)
-
-            return LayerStackLayout(
-                backMinY: backMin - center, backMaxY: backMax - center,
-                baseMinY: baseMin - center, baseMaxY: baseMax - center,
-                redMinY: redMin - center, redMaxY: redMax - center,
-                greenMinY: greenMin - center, greenMaxY: greenMax - center,
-                yFilterMinY: yFiltMin - center, yFilterMaxY: yFiltMax - center,
-                blueMinY: blueMin - center, blueMaxY: blueMax - center,
-                totalTopY: blueMax - center, totalBottomY: backMin - center
-            )
-        }
-    }
-}
+private typealias CrystalMeshVertex = Microscope3DCrystalVertex
+private typealias SlabVertex = Microscope3DSlabVertex
+private typealias LineVertex = Microscope3DLineVertex
+private typealias Scene3DUniforms = Microscope3DSceneUniforms
+private typealias LayerStackLayout = Microscope3DLayerLayout
 
 // MARK: - 3D Metal Cutaway NSView
 
@@ -436,80 +334,25 @@ final class Microscope3DNSView: NSView {
     }
 
     private func rebuildAttachments(width: Int, height: Int) {
-        guard let device = metalContext?.device else { return }
-        // The MSAA color is resolved into the drawable and depth is discarded at the end of the pass,
-        // so on Apple GPUs both can live in tile memory only.
-        let transientStorage: MTLStorageMode = device.supportsFamily(.apple1) ? .memoryless : .private
-        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        colorDesc.textureType = .type2DMultisample
-        colorDesc.sampleCount = msaaSampleCount
-        colorDesc.storageMode = transientStorage
-        colorDesc.usage = .renderTarget
-        msaaColorTex = device.makeTexture(descriptor: colorDesc)
-
-        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        depthDesc.textureType = .type2DMultisample
-        depthDesc.sampleCount = msaaSampleCount
-        depthDesc.storageMode = transientStorage
-        depthDesc.usage = .renderTarget
-        depthTex = device.makeTexture(descriptor: depthDesc)
+        guard let device = metalContext?.device,
+              let attachments = Microscope3DGeometry.makeAttachments(
+                device: device,
+                width: width,
+                height: height,
+                sampleCount: msaaSampleCount
+              ) else {
+            msaaColorTex = nil
+            depthTex = nil
+            return
+        }
+        msaaColorTex = attachments.msaaColor
+        depthTex = attachments.depth
     }
 
     // MARK: - Procedural Faceted Hexagonal Tabular Crystal Mesh (AgBr/AgI T-Grain)
 
     private func buildHexCrystalMesh(device: MTLDevice) {
-        var verts: [CrystalMeshVertex] = []
-        let sides = 6
-        let halfH: Float = 0.55
-        let topR: Float = 0.86
-        let midR: Float = 1.0
-
-        func ring(_ r: Float, _ y: Float, _ i: Int) -> SIMD3<Float> {
-            let a = (Float(i % sides) / Float(sides)) * 2.0 * .pi
-            return SIMD3<Float>(cos(a) * r, y, sin(a) * r)
-        }
-
-        func appendTri(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) {
-            let n = simd_normalize(simd_cross(b - a, c - a))
-            let n4 = SIMD4<Float>(n.x, n.y, n.z, 0)
-            verts.append(CrystalMeshVertex(pos: SIMD4<Float>(a.x, a.y, a.z, 1), normal: n4))
-            verts.append(CrystalMeshVertex(pos: SIMD4<Float>(b.x, b.y, b.z, 1), normal: n4))
-            verts.append(CrystalMeshVertex(pos: SIMD4<Float>(c.x, c.y, c.z, 1), normal: n4))
-        }
-
-        let topCenter = SIMD3<Float>(0, halfH, 0)
-        let botCenter = SIMD3<Float>(0, -halfH, 0)
-
-        for i in 0..<sides {
-            let t0 = ring(topR, halfH, i)
-            let t1 = ring(topR, halfH, i + 1)
-            let m0 = ring(midR, 0.0, i)
-            let m1 = ring(midR, 0.0, i + 1)
-            let b0 = ring(topR, -halfH, i)
-            let b1 = ring(topR, -halfH, i + 1)
-
-            // Top cap
-            appendTri(topCenter, t1, t0)
-            // Upper bevel
-            appendTri(t0, t1, m1)
-            appendTri(t0, m1, m0)
-            // Lower bevel
-            appendTri(m0, m1, b1)
-            appendTri(m0, b1, b0)
-            // Bottom cap
-            appendTri(botCenter, b0, b1)
-        }
-
+        let verts = Microscope3DGeometry.buildHexCrystalMesh()
         crystalMeshVertexCount = verts.count
         crystalMeshBuffer = verts.withUnsafeBytes { ptr in
             device.makeBuffer(bytes: ptr.baseAddress!, length: verts.count * MemoryLayout<CrystalMeshVertex>.stride, options: .storageModeShared)
@@ -524,164 +367,14 @@ final class Microscope3DNSView: NSView {
         isBW: Bool,
         hasRemjet: Bool,
         halationR: Float
-    ) -> (opaqueBack: [SlabVertex], translucent: [SlabVertex], edges: [LineVertex]) {
-        var opaqueBack: [SlabVertex] = []
-        var translucent: [SlabVertex] = []
-        var edges: [LineVertex] = []
-
-        func appendBox(
-            minY: Float,
-            maxY: Float,
-            color: SIMD4<Float>,
-            edgeColor: SIMD4<Float>,
-            into target: inout [SlabVertex]
-        ) {
-            let h = halfFov
-            let p000 = SIMD3<Float>(-h, minY, -h)
-            let p100 = SIMD3<Float>( h, minY, -h)
-            let p101 = SIMD3<Float>( h, minY,  h)
-            let p001 = SIMD3<Float>(-h, minY,  h)
-            let p010 = SIMD3<Float>(-h, maxY, -h)
-            let p110 = SIMD3<Float>( h, maxY, -h)
-            let p111 = SIMD3<Float>( h, maxY,  h)
-            let p011 = SIMD3<Float>(-h, maxY,  h)
-
-            func quad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ n: SIMD3<Float>) {
-                let n4 = SIMD4<Float>(n.x, n.y, n.z, 0)
-                target.append(SlabVertex(pos: SIMD4<Float>(a, 1), normal: n4, color: color))
-                target.append(SlabVertex(pos: SIMD4<Float>(b, 1), normal: n4, color: color))
-                target.append(SlabVertex(pos: SIMD4<Float>(c, 1), normal: n4, color: color))
-                target.append(SlabVertex(pos: SIMD4<Float>(a, 1), normal: n4, color: color))
-                target.append(SlabVertex(pos: SIMD4<Float>(c, 1), normal: n4, color: color))
-                target.append(SlabVertex(pos: SIMD4<Float>(d, 1), normal: n4, color: color))
-            }
-
-            quad(p010, p110, p111, p011, SIMD3<Float>(0, 1, 0))   // Top
-            quad(p001, p101, p100, p000, SIMD3<Float>(0, -1, 0))  // Bottom
-            quad(p001, p011, p111, p101, SIMD3<Float>(0, 0, 1))   // Front (+Z)
-            quad(p100, p110, p010, p000, SIMD3<Float>(0, 0, -1))  // Back (-Z)
-            quad(p101, p111, p110, p100, SIMD3<Float>(1, 0, 0))   // Right (+X)
-            quad(p000, p010, p011, p001, SIMD3<Float>(-1, 0, 0))  // Left (-X)
-
-            func seg(_ a: SIMD3<Float>, _ b: SIMD3<Float>) {
-                edges.append(LineVertex(posAndPhase: SIMD4<Float>(a, -1.0), color: edgeColor))
-                edges.append(LineVertex(posAndPhase: SIMD4<Float>(b, -1.0), color: edgeColor))
-            }
-            // Bottom ring
-            seg(p000, p100); seg(p100, p101); seg(p101, p001); seg(p001, p000)
-            // Top ring
-            seg(p010, p110); seg(p110, p111); seg(p111, p011); seg(p011, p010)
-            // Verticals
-            seg(p000, p010); seg(p100, p110); seg(p101, p111); seg(p001, p011)
-        }
-
-        // 1. Back Coat / Remjet / Anti-Halation Backing
-        if hasRemjet {
-            // Opaque matte carbon remjet (Vision3 500T)
-            appendBox(
-                minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.11, 0.115, 0.125, 1.0),
-                edgeColor: SIMD4<Float>(0.42, 0.44, 0.48, 0.72),
-                into: &opaqueBack
-            )
-        } else if !isBW && halationR > 0.12 {
-            // Remjet-removed bare back surface (Liminal 640T) — faint amber outline showing light leaks/reflects
-            appendBox(
-                minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.34, 0.16, 0.12, 0.14),
-                edgeColor: SIMD4<Float>(0.96, 0.42, 0.25, 0.65),
-                into: &translucent
-            )
-        } else {
-            // Standard C-41 / B&W anti-halation protective back coat
-            appendBox(
-                minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.22, 0.20, 0.20, 1.0),
-                edgeColor: SIMD4<Float>(0.50, 0.48, 0.48, 0.65),
-                into: &opaqueBack
-            )
-        }
-
-        // 2. Celluloid / Acetate Base (translucent smoky blue-amber glass)
-        let baseCol = isBW
-            ? SIMD4<Float>(0.36, 0.39, 0.44, 0.20)
-            : SIMD4<Float>(0.44, 0.33, 0.24, 0.20)
-        appendBox(
-            minY: layout.baseMinY, maxY: layout.baseMaxY,
-            color: baseCol,
-            edgeColor: SIMD4<Float>(0.72, 0.74, 0.78, 0.48),
-            into: &translucent
+    ) -> Microscope3DSlabGeometry {
+        Microscope3DGeometry.buildSlabGeometry(
+            halfFov: halfFov,
+            layout: layout,
+            isBW: isBW,
+            hasRemjet: hasRemjet,
+            halationR: halationR
         )
-
-        // 3. Emulsion Gelatin Layers
-        if isBW {
-            appendBox(
-                minY: layout.redMinY, maxY: layout.redMaxY,
-                color: SIMD4<Float>(0.62, 0.65, 0.70, 0.10),
-                edgeColor: SIMD4<Float>(0.85, 0.88, 0.92, 0.52),
-                into: &translucent
-            )
-        } else {
-            // Red-sensitive (bottom emulsion)
-            appendBox(
-                minY: layout.redMinY, maxY: layout.redMaxY,
-                color: SIMD4<Float>(0.85, 0.22, 0.22, 0.08),
-                edgeColor: SIMD4<Float>(0.95, 0.36, 0.32, 0.56),
-                into: &translucent
-            )
-            // Green-sensitive (middle emulsion)
-            appendBox(
-                minY: layout.greenMinY, maxY: layout.greenMaxY,
-                color: SIMD4<Float>(0.22, 0.82, 0.38, 0.08),
-                edgeColor: SIMD4<Float>(0.34, 0.90, 0.48, 0.56),
-                into: &translucent
-            )
-            // Yellow Filter membrane
-            appendBox(
-                minY: layout.yFilterMinY, maxY: layout.yFilterMaxY,
-                color: SIMD4<Float>(0.98, 0.80, 0.16, 0.20),
-                edgeColor: SIMD4<Float>(1.0, 0.84, 0.26, 0.62),
-                into: &translucent
-            )
-            // Blue-sensitive (top emulsion)
-            appendBox(
-                minY: layout.blueMinY, maxY: layout.blueMaxY,
-                color: SIMD4<Float>(0.24, 0.54, 0.98, 0.08),
-                edgeColor: SIMD4<Float>(0.38, 0.68, 1.0, 0.58),
-                into: &translucent
-            )
-        }
-
-        // 4. Photo "Up / North" (-Z) orientation edge highlight & 3D chevron pointer at top of emulsion
-        let yTop = layout.totalTopY
-        let arrowGap = max(halfFov * 0.09, 1.3)
-        let arrowLen = max(halfFov * 0.22, 3.2)
-        let arrowHalfW = arrowLen * 0.56
-        let zBase = -halfFov - arrowGap
-        let zTip = zBase - arrowLen
-
-        let pTip = SIMD3<Float>(0, yTop, zTip)
-        let pLeft = SIMD3<Float>(-arrowHalfW, yTop, zBase)
-        let pRight = SIMD3<Float>(arrowHalfW, yTop, zBase)
-        let amberFill = SIMD4<Float>(0.96, 0.68, 0.25, 0.88)
-        let amberEdge = SIMD4<Float>(1.0, 0.78, 0.34, 0.96)
-        let upN = SIMD4<Float>(0, 1, 0, 0)
-
-        translucent.append(SlabVertex(pos: SIMD4<Float>(pTip, 1), normal: upN, color: amberFill))
-        translucent.append(SlabVertex(pos: SIMD4<Float>(pRight, 1), normal: upN, color: amberFill))
-        translucent.append(SlabVertex(pos: SIMD4<Float>(pLeft, 1), normal: upN, color: amberFill))
-
-        // Chevron wireframe + bright amber highlight along the -Z top edge of the film cutaway
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pTip, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pLeft, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pLeft, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pRight, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pRight, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(pTip, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>(-halfFov, yTop, -halfFov, -1.0), color: amberEdge))
-        edges.append(LineVertex(posAndPhase: SIMD4<Float>( halfFov, yTop, -halfFov, -1.0), color: amberEdge))
-
-        return (opaqueBack, translucent, edges)
     }
 
     private func buildHalationRayRibbons(
@@ -1271,27 +964,11 @@ final class Microscope3DNSView: NSView {
     // MARK: - Matrix Helpers (Metal Z in [0, 1])
 
     private func makeLookAtMatrix(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
-        let z = simd_normalize(eye - target)
-        let x = simd_normalize(simd_cross(up, z))
-        let y = simd_cross(z, x)
-        return simd_float4x4(
-            SIMD4<Float>(x.x, y.x, z.x, 0),
-            SIMD4<Float>(x.y, y.y, z.y, 0),
-            SIMD4<Float>(x.z, y.z, z.z, 0),
-            SIMD4<Float>(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)
-        )
+        Microscope3DGeometry.makeLookAtMatrix(eye: eye, target: target, up: up)
     }
 
     private func makePerspectiveMatrix(fovYRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
-        let ys = 1.0 / tanf(fovYRadians * 0.5)
-        let xs = ys / max(aspect, 0.01)
-        let zs = farZ / (nearZ - farZ)
-        return simd_float4x4(
-            SIMD4<Float>(xs, 0, 0, 0),
-            SIMD4<Float>(0, ys, 0, 0),
-            SIMD4<Float>(0, 0, zs, -1),
-            SIMD4<Float>(0, 0, nearZ * zs, 0)
-        )
+        Microscope3DGeometry.makePerspectiveMatrix(fovYRadians: fovYRadians, aspect: aspect, nearZ: nearZ, farZ: farZ)
     }
 }
 

@@ -186,14 +186,37 @@ private struct MicroscopeUniforms {
 struct ResolvedGrainParams {
     let isBW: Bool
     let isBWFlag: UInt32
+    let channelCount: Int
     let effectiveScale: Float
     let hasCrystals: Bool
+    let pxPerMm: Float
+    let umPerPx: Float
+    let filmWidthUm: Float
+    let filmHeightUm: Float
     let effN: SIMD4<Float>
     let cellSize: SIMD4<Float>
     let subWeights: SIMD4<Float>
     let dSpan: SIMD4<Float>
     let cloudRadiusUm: SIMD4<Float>
+    let maxRadiusScale: Float
+    let rCutMax: SIMD4<Float>
     let totalNPerSqUm: Double
+
+    func patchOrigin(centerNormX: Float, centerNormY: Float, fovUm: Float) -> (originXUm: Float, originYUm: Float) {
+        let cxUm = FilmPipeline.clampFloat(centerNormX, 0.0, 1.0, fallback: 0.5) * filmWidthUm
+        let cyUm = FilmPipeline.clampFloat(centerNormY, 0.0, 1.0, fallback: 0.5) * filmHeightUm
+        let originXUm = FilmPipeline.clampFloat(cxUm - 0.5 * fovUm, 0.0, max(0.0, filmWidthUm - fovUm), fallback: 0.0)
+        let originYUm = FilmPipeline.clampFloat(cyUm - 0.5 * fovUm, 0.0, max(0.0, filmHeightUm - fovUm), fallback: 0.0)
+        return (originXUm, originYUm)
+    }
+
+    func expectedCrystalsDouble(areaSqUm: Double) -> Double {
+        totalNPerSqUm * areaSqUm
+    }
+
+    func expectedCrystals(areaSqUm: Double) -> UInt64 {
+        FilmPipeline.clampToUInt64(expectedCrystalsDouble(areaSqUm: areaSqUm))
+    }
 }
 
 struct PreparedStock {
@@ -544,14 +567,28 @@ public final class FilmPipeline: @unchecked Sendable {
         return prepared.stock.grain.crystalsPerSqUm.reduce(0, +) > 0
     }
 
+    static func pxPerMm(width: Int, height: Int, gauge: FilmGauge) -> Float {
+        Float(max(width, height)) / gauge.longEdgeMm
+    }
+
     static func resolveGrainParams(
         prepared: PreparedStock,
         options: RenderOptions,
+        filmWidth: Int,
+        filmHeight: Int,
         isFast: Bool
     ) -> ResolvedGrainParams {
         let grain = prepared.stock.grain
         let isBW = (prepared.stock.kind == .bwNegative)
         let isBWFlag: UInt32 = isBW ? 1 : 0
+        let channelCount = isBW ? 1 : 3
+
+        let longPx = Float(max(max(filmWidth, filmHeight), 1))
+        let pxPerMm = longPx / options.gauge.longEdgeMm
+        let umPerPx = (options.gauge.longEdgeMm * 1000.0) / longPx
+        let filmWidthUm = (Float(filmWidth) / longPx) * options.gauge.longEdgeMm * 1000.0
+        let filmHeightUm = (Float(filmHeight) / longPx) * options.gauge.longEdgeMm * 1000.0
+
         let rawScale = options.grainScale.isFinite ? options.grainScale : 1.0
         let effScale = max(rawScale, 0.05)
         let scale2 = effScale * effScale
@@ -564,15 +601,10 @@ public final class FilmPipeline: @unchecked Sendable {
         let cellTargetCount: Float = isFast ? 20.0 : 5.5
         let cellMin: Float = isFast ? 1.8 : 1.0
         let cellMax: Float = isFast ? 3.5 : 4.0
-        @inline(__always)
-        func safeClamp(_ v: Float, _ lo: Float, _ hi: Float) -> Float {
-            guard v.isFinite else { return lo }
-            return min(max(v, lo), hi)
-        }
         let cellSize = SIMD4<Float>(
-            safeClamp(sqrtf(cellTargetCount / max(effN.x, 0.04)), cellMin, cellMax),
-            safeClamp(sqrtf(cellTargetCount / max(effN.y, 0.04)), cellMin, cellMax),
-            safeClamp(sqrtf(cellTargetCount / max(effN.z, 0.04)), cellMin, cellMax),
+            clampFloat(sqrtf(cellTargetCount / max(effN.x, 0.04)), cellMin, cellMax, fallback: cellMin),
+            clampFloat(sqrtf(cellTargetCount / max(effN.y, 0.04)), cellMin, cellMax, fallback: cellMin),
+            clampFloat(sqrtf(cellTargetCount / max(effN.z, 0.04)), cellMin, cellMax, fallback: cellMin),
             0.0
         )
         let wSum = max(grain.sublayerWeights[0] + grain.sublayerWeights[1] + grain.sublayerWeights[2], 1e-6)
@@ -594,19 +626,33 @@ public final class FilmPipeline: @unchecked Sendable {
             grain.cloudRadiusUm[2],
             0.0
         )
-        let chCount = isBW ? 1.0 : 3.0
-        let totalNPerSqUm = Double(effN.x + effN.y + effN.z) * chCount
+        let maxRadiusScale = sqrtf(expf(2.8 * grain.sizeSpread - 0.5 * grain.sizeSpread * grain.sizeSpread))
+        let rCutFactor: Float = isBW ? 1.35 : 2.6
+        let rCutMax = SIMD4<Float>(
+            rCutFactor * cloudRadiusUm.x * maxRadiusScale,
+            rCutFactor * cloudRadiusUm.y * maxRadiusScale,
+            rCutFactor * cloudRadiusUm.z * maxRadiusScale,
+            0.0
+        )
+        let totalNPerSqUm = Double(effN.x + effN.y + effN.z) * Double(channelCount)
         let hasCrystals = grain.crystalsPerSqUm.reduce(0, +) > 0
         return ResolvedGrainParams(
             isBW: isBW,
             isBWFlag: isBWFlag,
+            channelCount: channelCount,
             effectiveScale: effScale,
             hasCrystals: hasCrystals,
+            pxPerMm: pxPerMm,
+            umPerPx: umPerPx,
+            filmWidthUm: filmWidthUm,
+            filmHeightUm: filmHeightUm,
             effN: effN,
             cellSize: cellSize,
             subWeights: subW,
             dSpan: dSpan,
             cloudRadiusUm: cloudRadiusUm,
+            maxRadiusScale: maxRadiusScale,
+            rCutMax: rCutMax,
             totalNPerSqUm: totalNPerSqUm
         )
     }
@@ -630,11 +676,17 @@ public final class FilmPipeline: @unchecked Sendable {
         let grainTex = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let grain = prepared.stock.grain
         let isFast = (options.grainMode == .fast)
-        let gp = FilmPipeline.resolveGrainParams(prepared: prepared, options: options, isFast: isFast)
+        let gp = FilmPipeline.resolveGrainParams(
+            prepared: prepared,
+            options: options,
+            filmWidth: w,
+            filmHeight: h,
+            isFast: isFast
+        )
 
-        let pitchUm = (options.gauge.longEdgeMm * 1000.0) / Float(max(w, h))
+        let pitchUm = gp.umPerPx
         let filmAreaSqUm = Double(w) * Double(h) * Double(pitchUm) * Double(pitchUm)
-        let simulatedCrystals = FilmPipeline.clampToUInt64(gp.totalNPerSqUm * filmAreaSqUm)
+        let simulatedCrystals = gp.expectedCrystals(areaSqUm: filmAreaSqUm)
 
         // Choose tile band height (multiple of 16, down to 16 rows) so each MTLCommandBuffer
         // processes at most ~1.2B crystals (<80 ms!). If a 16-row full-width strip still exceeds
@@ -738,19 +790,17 @@ public final class FilmPipeline: @unchecked Sendable {
         fovMm: Float,
         outputSize: Int
     ) throws -> (texture: MTLTexture, gpuMs: Double, crystalsInPatch: UInt64, cmdCount: Int) {
-        let longPx = Float(max(filmWidth, filmHeight))
-        let filmWidthUm = (Float(filmWidth) / longPx) * options.gauge.longEdgeMm * 1000.0
-        let filmHeightUm = (Float(filmHeight) / longPx) * options.gauge.longEdgeMm * 1000.0
+        let grain = prepared.stock.grain
+        let gp = FilmPipeline.resolveGrainParams(
+            prepared: prepared,
+            options: options,
+            filmWidth: filmWidth,
+            filmHeight: filmHeight,
+            isFast: false
+        )
         let fovUm = max(0.05, fovMm.isFinite ? fovMm : 0.4) * 1000.0
         let microPitchUm = fovUm / Float(outputSize)
-
-        let cxUm = clampFloat(centerNormX, 0.0, 1.0) * filmWidthUm
-        let cyUm = clampFloat(centerNormY, 0.0, 1.0) * filmHeightUm
-        let originXUm = clampFloat(cxUm - 0.5 * fovUm, 0.0, max(0.0, filmWidthUm - fovUm))
-        let originYUm = clampFloat(cyUm - 0.5 * fovUm, 0.0, max(0.0, filmHeightUm - fovUm))
-
-        let grain = prepared.stock.grain
-        let gp = FilmPipeline.resolveGrainParams(prepared: prepared, options: options, isFast: false)
+        let (originXUm, originYUm) = gp.patchOrigin(centerNormX: centerNormX, centerNormY: centerNormY, fovUm: fovUm)
 
         let microDensityTex = try makeTexture(
             width: outputSize,
@@ -761,18 +811,15 @@ public final class FilmPipeline: @unchecked Sendable {
         )
 
         // Chunk microscope output into watchdog-safe horizontal bands when crystal density is very high.
-        let chCount = gp.isBW ? 1.0 : 3.0
-        let maxRadiusScale = sqrtf(expf(2.8 * grain.sizeSpread - 0.5 * grain.sizeSpread * grain.sizeSpread))
         var testsPerPixel = 0.0
         for s in 0..<3 {
             let nSub = Double(gp.effN[s])
             if nSub <= 1e-6 { continue }
             let cellUm = Double(gp.cellSize[s])
-            let rCutMax = (gp.isBW ? 1.35 : 2.6) * Double(gp.cloudRadiusUm[s]) * Double(maxRadiusScale)
-            let cellRad = min(Int(ceil(rCutMax / max(cellUm, 1e-4))), 8)
+            let cellRad = min(Int(ceil(Double(gp.rCutMax[s]) / max(cellUm, 1e-4))), 8)
             let cellsVisited = Double((2 * cellRad + 1) * (2 * cellRad + 1))
             let sitesPerCell = nSub * cellUm * cellUm
-            testsPerPixel += chCount * cellsVisited * sitesPerCell
+            testsPerPixel += Double(gp.channelCount) * cellsVisited * sitesPerCell
         }
         let testsPerRow = max(testsPerPixel * Double(outputSize), 1.0)
         let microBudget = 2.0e9
@@ -798,8 +845,8 @@ public final class FilmPipeline: @unchecked Sendable {
                 originXUm: originXUm,
                 originYUm: originYUm,
                 pitchUm: microPitchUm,
-                filmWidthUm: filmWidthUm,
-                filmHeightUm: filmHeightUm,
+                filmWidthUm: gp.filmWidthUm,
+                filmHeightUm: gp.filmHeightUm,
                 couplerPoolRatio: grain.couplerPoolRatio,
                 sizeSpread: grain.sizeSpread,
                 grainScale: gp.effectiveScale,
@@ -827,7 +874,7 @@ public final class FilmPipeline: @unchecked Sendable {
             yOrigin += sliceH
         }
 
-        let crystalsInPatch = FilmPipeline.clampToUInt64(gp.totalNPerSqUm * Double(fovUm) * Double(fovUm))
+        let crystalsInPatch = gp.expectedCrystals(areaSqUm: Double(fovUm) * Double(fovUm))
         return (microDensityTex, totalMicroMs, crystalsInPatch, cmdCount)
     }
 
@@ -1069,7 +1116,7 @@ public final class FilmPipeline: @unchecked Sendable {
         // expRawTex is last read by combine_optics (or as the DIR blur scratch), so the final density reuses it.
         let densityTex = expRawTex
 
-        let pxPerMm = Float(max(w, h)) / options.gauge.longEdgeMm
+        let pxPerMm = FilmPipeline.pxPerMm(width: w, height: h, gauge: options.gauge)
         let mtfSigmaPx = stock.optics.mtfCoreSigmaMm * pxPerMm
         let haloBaseSigmaQPx = (stock.optics.halationRadiusMm * pxPerMm) * 0.25
         let haloStr = SIMD3<Float>(
@@ -1360,8 +1407,8 @@ public final class FilmPipeline: @unchecked Sendable {
     }
 
     @inline(__always)
-    private func clampFloat(_ v: Float, _ lo: Float, _ hi: Float) -> Float {
-        guard v.isFinite else { return lo }
+    static func clampFloat(_ v: Float, _ lo: Float, _ hi: Float, fallback: Float? = nil) -> Float {
+        guard v.isFinite else { return fallback ?? lo }
         return min(max(v, lo), hi)
     }
 }

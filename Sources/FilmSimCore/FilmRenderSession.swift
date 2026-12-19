@@ -1,6 +1,56 @@
 import Foundation
 import Metal
 
+/// Caches a full-resolution developed `LinearImage` keyed by frame ID, render options, and
+/// `AddonLibrary.revision` so exports reuse an up-to-date develop pass and automatically invalidate
+/// whenever options change or user add-ons (stocks, papers, LUTs) are reloaded.
+public struct DevelopedExportCache: Sendable {
+    public private(set) var image: LinearImage?
+    public private(set) var frameID: UUID?
+    public private(set) var options: RenderOptions?
+    public private(set) var addonsRevision: UInt64?
+
+    public init() {}
+
+    public mutating func store(
+        image: LinearImage,
+        frameID: UUID,
+        options: RenderOptions,
+        addonsRevision: UInt64
+    ) {
+        self.image = image
+        self.frameID = frameID
+        self.options = options
+        self.addonsRevision = addonsRevision
+    }
+
+    public func cachedImage(
+        frameID: UUID,
+        options: RenderOptions,
+        addonsRevision: UInt64
+    ) -> LinearImage? {
+        guard self.frameID == frameID,
+              self.options == options,
+              self.addonsRevision == addonsRevision else {
+            return nil
+        }
+        return image
+    }
+
+    public mutating func invalidateIfOptionsDiffer(from options: RenderOptions) {
+        if self.options != options {
+            clear()
+        }
+    }
+
+    public mutating func clear() {
+        image = nil
+        frameID = nil
+        options = nil
+        addonsRevision = nil
+    }
+}
+
 /// GPU-resident rendering session for a loaded `LinearImage`.
 /// Eliminates per-frame CPU->GPU uploads, caches baked stock LUTs and macro density textures across slider
 /// interactions, and renders directly into filterable `.rgba16Float` Metal textures for zero-copy `CAMetalLayer` display.

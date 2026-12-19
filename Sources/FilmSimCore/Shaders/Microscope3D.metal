@@ -3,8 +3,8 @@ using namespace metal;
 
 // ---------------------------------------------------------------------------
 // 3D Emulsion Cutaway Microscope — Compute Extraction + Instanced 3D Shaders
-// Reuses exact PCG32 crystal spatial hash helpers from SilverHalide.metal
-// (concatenated into the same Metal library by MetalContext).
+// Reuses exact PCG32 crystal spatial hash helpers from CrystalCommon.metal
+// (prepended ahead of all feature shaders by MetalContext).
 // All shared CPU/GPU structs use float4 packing for guaranteed 16-byte stride parity.
 // ---------------------------------------------------------------------------
 

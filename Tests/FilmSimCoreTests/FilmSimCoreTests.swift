@@ -1,6 +1,7 @@
 import Foundation
 import ImageIO
 import Metal
+import simd
 import Testing
 @testable import FilmSimCore
 
@@ -540,6 +541,312 @@ import Testing
     #expect(capped.totalCrystalsInPatch > 100_000)
 }
 
+@Test func microscope3DCutawayGeometryBuffersAndOffscreenRenderPass() throws {
+    let ctx = try MetalContext()
+    let pipeline = try makeStarterPackPipeline(context: ctx)
+    let device = ctx.device
+
+    let crystalPSO = try ctx.makeRenderPipeline(
+        vertexFunction: "m3d_crystal_vert",
+        fragmentFunction: "m3d_crystal_frag",
+        colorPixelFormat: .bgra8Unorm,
+        depthPixelFormat: .depth32Float,
+        blendMode: .alpha,
+        sampleCount: 4,
+        serialize: false
+    )
+    let cloudPSO = try ctx.makeRenderPipeline(
+        vertexFunction: "m3d_cloud_vert",
+        fragmentFunction: "m3d_cloud_frag",
+        colorPixelFormat: .bgra8Unorm,
+        depthPixelFormat: .depth32Float,
+        blendMode: .premultipliedAlpha,
+        sampleCount: 4,
+        serialize: false
+    )
+    let slabPSO = try ctx.makeRenderPipeline(
+        vertexFunction: "m3d_slab_vert",
+        fragmentFunction: "m3d_slab_frag",
+        colorPixelFormat: .bgra8Unorm,
+        depthPixelFormat: .depth32Float,
+        blendMode: .alpha,
+        sampleCount: 4,
+        serialize: false
+    )
+    let linePSO = try ctx.makeRenderPipeline(
+        vertexFunction: "m3d_line_vert",
+        fragmentFunction: "m3d_line_frag",
+        colorPixelFormat: .bgra8Unorm,
+        depthPixelFormat: .depth32Float,
+        blendMode: .alpha,
+        sampleCount: 4,
+        serialize: false
+    )
+    _ = try ctx.makeRenderPipeline(
+        vertexFunction: "m3d_line_vert",
+        fragmentFunction: "m3d_line_frag",
+        colorPixelFormat: .bgra8Unorm,
+        depthPixelFormat: .depth32Float,
+        blendMode: .additive,
+        sampleCount: 4,
+        serialize: false
+    )
+    ctx.flushBinaryArchive()
+
+    let dwDesc = MTLDepthStencilDescriptor()
+    dwDesc.depthCompareFunction = .less
+    dwDesc.isDepthWriteEnabled = true
+    let depthWriteState = try #require(device.makeDepthStencilState(descriptor: dwDesc))
+
+    let drDesc = MTLDepthStencilDescriptor()
+    drDesc.depthCompareFunction = .less
+    drDesc.isDepthWriteEnabled = false
+    let depthReadOnlyState = try #require(device.makeDepthStencilState(descriptor: drDesc))
+
+    let hexVerts = Microscope3DGeometry.buildHexCrystalMesh()
+    #expect(!hexVerts.isEmpty)
+    let hexBuf = try #require(hexVerts.withUnsafeBytes { ptr in
+        device.makeBuffer(
+            bytes: ptr.baseAddress!,
+            length: hexVerts.count * MemoryLayout<Microscope3DCrystalVertex>.stride,
+            options: .storageModeShared
+        )
+    })
+
+    let gray = makeUniformImage(width: 128, height: 128, value: 0.18)
+    let session = try FilmRenderSession(pipeline: pipeline, image: gray)
+
+    func makeVertexBuffer<T>(_ verts: [T]) throws -> MTLBuffer? {
+        guard !verts.isEmpty else { return nil }
+        let buf: MTLBuffer? = verts.withUnsafeBytes { ptr in
+            device.makeBuffer(
+                bytes: ptr.baseAddress!,
+                length: verts.count * MemoryLayout<T>.stride,
+                options: .storageModeShared
+            )
+        }
+        let required: MTLBuffer = try #require(buf)
+        return required
+    }
+
+    func renderCutawayOffscreen(data: Microscope3DData, width: Int, height: Int, explode: Float) throws -> (nonClearPixels: Int, msaaW: Int, msaaH: Int) {
+        let layout = Microscope3DLayerLayout.compute(isBW: data.isBW, explode: explode, fovUm: data.fovUm)
+        let slabs = Microscope3DGeometry.buildSlabGeometry(
+            halfFov: 0.5 * data.fovUm,
+            layout: layout,
+            isBW: data.isBW,
+            hasRemjet: data.hasRemjet,
+            halationR: data.halationStrength.x
+        )
+
+        let transBytes = slabs.translucent.count * MemoryLayout<Microscope3DSlabVertex>.stride
+        let edgeBytes = slabs.edges.count * MemoryLayout<Microscope3DLineVertex>.stride
+        if !data.isBW {
+            // Color-stock slab/edge vertex arrays exceed Metal's 4,096 B setVertexBytes limit and must use MTLBuffer.
+            #expect(transBytes > 4096, "Expected color translucent slabs > 4096 B for \(data.stockID), got \(transBytes)")
+            #expect(edgeBytes > 4096, "Expected color wireframe edges > 4096 B for \(data.stockID), got \(edgeBytes)")
+        }
+
+        let opaqueBuf = try makeVertexBuffer(slabs.opaqueBack)
+        let transBuf = try makeVertexBuffer(slabs.translucent)
+        let edgesBuf = try makeVertexBuffer(slabs.edges)
+
+        let attachments = try #require(Microscope3DGeometry.makeAttachments(device: device, width: width, height: height, sampleCount: 4))
+        #expect(attachments.msaaColor.width == width && attachments.msaaColor.height == height)
+        #expect(attachments.depth.width == width && attachments.depth.height == height)
+
+        let resolveDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        resolveDesc.storageMode = .shared
+        resolveDesc.usage = [.renderTarget, .shaderRead]
+        let resolveTex = try #require(device.makeTexture(descriptor: resolveDesc))
+
+        let stackH = layout.totalTopY - layout.totalBottomY
+        let boundingRadius = max(data.fovUm * 0.88, stackH * 0.85)
+        let camDist = boundingRadius * 1.92
+        let yaw: Float = 0.62
+        let pitch: Float = 0.34
+        let eye = SIMD3<Float>(
+            camDist * cos(pitch) * sin(yaw),
+            camDist * sin(pitch),
+            camDist * cos(pitch) * cos(yaw)
+        )
+        let target = SIMD3<Float>(0, 0, 0)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        let forward = simd_normalize(target - eye)
+        let right = simd_normalize(simd_cross(forward, worldUp))
+        let up = simd_normalize(simd_cross(right, forward))
+        let view = Microscope3DGeometry.makeLookAtMatrix(eye: eye, target: target, up: worldUp)
+        let proj = Microscope3DGeometry.makePerspectiveMatrix(
+            fovYRadians: 38.0 * .pi / 180.0,
+            aspect: Float(width) / Float(height),
+            nearZ: 0.5,
+            farZ: camDist * 8.0
+        )
+
+        var uniforms = Microscope3DSceneUniforms(
+            viewProj: proj * view,
+            cameraPos: SIMD4<Float>(eye, 1.0),
+            cameraRight: SIMD4<Float>(right, 0.0),
+            cameraUp: SIMD4<Float>(up, 0.0),
+            layerMinY: SIMD4<Float>(layout.redMinY, layout.greenMinY, layout.blueMinY, layout.baseMinY),
+            layerMaxY: SIMD4<Float>(layout.redMaxY, layout.greenMaxY, layout.blueMaxY, layout.baseMaxY),
+            backingY: SIMD4<Float>(layout.backMinY, layout.backMaxY, layout.yFilterMinY, layout.yFilterMaxY),
+            halation: SIMD4<Float>(data.halationStrength, 0.25),
+            fovUm: data.fovUm,
+            crystalScale: 1.0,
+            cloudOpacity: 0.45,
+            isBW: data.isBW ? 1 : 0,
+            stage: 1,
+            showUndeveloped: 1,
+            hasRemjet: data.hasRemjet ? 1 : 0,
+            rayGridRes: UInt32(data.rayGridRes)
+        )
+
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = attachments.msaaColor
+        rp.colorAttachments[0].resolveTexture = resolveTex
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].storeAction = .multisampleResolve
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
+        rp.depthAttachment.texture = attachments.depth
+        rp.depthAttachment.loadAction = .clear
+        rp.depthAttachment.storeAction = .dontCare
+        rp.depthAttachment.clearDepth = 1.0
+
+        let cmdBuf = try #require(ctx.commandQueue.makeCommandBuffer())
+        let enc = try #require(cmdBuf.makeRenderCommandEncoder(descriptor: rp))
+
+        if let opaqueBuf, !slabs.opaqueBack.isEmpty {
+            enc.setRenderPipelineState(slabPSO)
+            enc.setDepthStencilState(depthWriteState)
+            enc.setVertexBuffer(opaqueBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: slabs.opaqueBack.count)
+        }
+
+        if data.instanceCount > 0 {
+            enc.setRenderPipelineState(crystalPSO)
+            enc.setDepthStencilState(depthWriteState)
+            enc.setVertexBuffer(hexBuf, offset: 0, index: 0)
+            enc.setVertexBuffer(data.instanceBuffer, offset: 0, index: 1)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 2)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 2)
+            if data.developedInstanceCount > 0 {
+                enc.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: hexVerts.count,
+                    instanceCount: data.developedInstanceCount,
+                    baseInstance: 0
+                )
+            }
+            if data.undevelopedInstanceCount > 0 {
+                enc.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: hexVerts.count,
+                    instanceCount: data.undevelopedInstanceCount,
+                    baseInstance: data.undevelopedInstanceStart
+                )
+            }
+        }
+
+        if data.developedInstanceCount > 0 && !data.isBW {
+            enc.setRenderPipelineState(cloudPSO)
+            enc.setDepthStencilState(depthReadOnlyState)
+            enc.setVertexBuffer(data.instanceBuffer, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: 6,
+                instanceCount: data.developedInstanceCount,
+                baseInstance: 0
+            )
+        }
+
+        if let transBuf, !slabs.translucent.isEmpty {
+            enc.setRenderPipelineState(slabPSO)
+            enc.setDepthStencilState(depthReadOnlyState)
+            enc.setVertexBuffer(transBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: slabs.translucent.count)
+        }
+
+        if let edgesBuf, !slabs.edges.isEmpty {
+            enc.setRenderPipelineState(linePSO)
+            enc.setDepthStencilState(depthReadOnlyState)
+            enc.setVertexBuffer(edgesBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: slabs.edges.count)
+        }
+
+        enc.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        #expect(cmdBuf.error == nil, "Offscreen 3D cutaway render error for \(data.stockID): \(String(describing: cmdBuf.error))")
+
+        var bgra = [UInt8](repeating: 0, count: width * height * 4)
+        resolveTex.getBytes(
+            &bgra,
+            bytesPerRow: width * 4,
+            from: MTLRegionMake2D(0, 0, width, height),
+            mipmapLevel: 0
+        )
+        var nonClear = 0
+        for i in stride(from: 0, to: bgra.count, by: 4) {
+            if bgra[i] > 0 || bgra[i + 1] > 0 || bgra[i + 2] > 0 {
+                nonClear += 1
+            }
+        }
+        return (nonClear, attachments.msaaColor.width, attachments.msaaColor.height)
+    }
+
+    // Execute full 3D cutaway pass across color (remjet-free, remjet-backed, C-41) and B&W stocks.
+    for stockID in ["liminal_640t", "vision3_500t", "portra_400", "trix_400"] {
+        let data = try session.extractMicroscope3D(
+            options: RenderOptions(stockID: stockID, seed: 42),
+            centerNormX: 0.5,
+            centerNormY: 0.5,
+            fovUm: 30.0
+        )
+        let first = try renderCutawayOffscreen(data: data, width: 160, height: 120, explode: 0.25)
+        #expect(first.nonClearPixels > 1000, "Expected visible 3D cutaway pixels for \(stockID)")
+        #expect(first.msaaW == 160 && first.msaaH == 120)
+
+        // Resize MSAA/depth attachments and resolve texture to a second dimension and re-render cleanly.
+        if stockID == "liminal_640t" {
+            let resized = try renderCutawayOffscreen(data: data, width: 240, height: 180, explode: 0.75)
+            #expect(resized.nonClearPixels > first.nonClearPixels)
+            #expect(resized.msaaW == 240 && resized.msaaH == 180)
+        }
+    }
+}
+
+@Test func metalShadersCompileIndependentlyOfFeatureOrder() throws {
+    let tempCache = FileManager.default.temporaryDirectory
+        .appendingPathComponent("FilmSimShaderOrder-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempCache) }
+
+    // Microscope3D.metal must compile standalone without SilverHalide.metal (shared RNG lives in CrystalCommon.metal).
+    let m3dOnly = try MetalContext(shaderNames: ["Microscope3D"], cacheDirectory: tempCache)
+    _ = try m3dOnly.makeComputePipeline(functionName: "m3d_extract_crystals", serialize: false)
+    _ = try m3dOnly.makeComputePipeline(functionName: "m3d_sample_ray_grid", serialize: false)
+
+    // Reversed feature shader order must also compile cleanly.
+    let reversed = try MetalContext(shaderNames: ["Microscope3D", "SilverHalide"], cacheDirectory: tempCache)
+    _ = try reversed.makeComputePipeline(functionName: "m3d_extract_crystals", serialize: false)
+    _ = try reversed.makeComputePipeline(functionName: "crystal_tiled_develop", serialize: false)
+}
+
 // MARK: - Tier 1 & Tier 2 Add-on System Tests
 
 @Test func coreBundleShipsOnlyLiminalAndRendersStandalone() throws {
@@ -749,23 +1056,50 @@ import Testing
     try JSONEncoder().encode(zeroStock).write(to: stockFile)
     _ = try addons.importAddon(from: stockFile)
 
+    var lightCrystalStock = try addons.stock(id: "liminal_640t")
+    lightCrystalStock.id = "light_crystal_test"
+    lightCrystalStock.name = "Light Crystal Test"
+    lightCrystalStock.grain.crystalsPerSqUm = [0.0004, 0.0008, 0.0012]
+    try lightCrystalStock.validate()
+    let lightFile = tempAddons.appendingPathComponent("light.latentstock")
+    try JSONEncoder().encode(lightCrystalStock).write(to: lightFile)
+    _ = try addons.importAddon(from: lightFile)
+
     let ctx = try MetalContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
 
-    // Zero-crystal stock must bypass grain instead of blacking out.
+    // Zero-crystal stock must bypass grain instead of blacking out in both .crystal and .fast modes.
     let (macroRef, _) = try pipeline.render(
         gray,
         options: RenderOptions(stockID: "zero_crystal_test", halationScale: 0.0, grainMode: .none)
     )
-    let (zeroCrystalOut, zeroMetrics) = try pipeline.render(
-        gray,
-        options: RenderOptions(stockID: "zero_crystal_test", halationScale: 0.0, grainMode: .crystal, grainScale: 1.0)
-    )
-    #expect(zeroMetrics.simulatedCrystals == 0)
-    #expect(zeroCrystalOut.pixels == macroRef.pixels)
+    for mode in [GrainMode.crystal, .fast] {
+        let (zeroOut, zeroMetrics) = try pipeline.render(
+            gray,
+            options: RenderOptions(stockID: "zero_crystal_test", halationScale: 0.0, grainMode: mode, grainScale: 1.0)
+        )
+        #expect(zeroMetrics.simulatedCrystals == 0)
+        #expect(zeroOut.pixels == macroRef.pixels)
+    }
 
-    // Extreme tiny grainScale (0.001) must floor to 0.05 without UInt64 overflow or watchdog failure.
+    // grainScale == 0.0 must bypass grain cleanly without NaN, blackout, or divide-by-zero.
+    let (liminalMacro, _) = try pipeline.render(
+        gray,
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainMode: .none)
+    )
+    for mode in [GrainMode.fast, .crystal] {
+        let (scaleZeroOut, scaleZeroMetrics) = try pipeline.render(
+            gray,
+            options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainMode: mode, grainScale: 0.0)
+        )
+        #expect(scaleZeroMetrics.simulatedCrystals == 0)
+        #expect(scaleZeroOut.pixels == liminalMacro.pixels)
+        let scaleZeroFinite = scaleZeroOut.pixels.allSatisfy(\.isFinite)
+        #expect(scaleZeroFinite)
+    }
+
+    // Extreme tiny grainScale (0.001) must floor to 0.05 without UInt64 overflow or watchdog failure in fast mode.
     let (tinyFast, tinyMetrics) = try pipeline.render(
         gray,
         options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainMode: .fast, grainScale: 0.001)
@@ -776,8 +1110,70 @@ import Testing
     )
     #expect(tinyMetrics.simulatedCrystals == floorMetrics.simulatedCrystals)
     #expect(tinyFast.pixels == floorFast.pixels)
-    let allTinyFinite = tinyFast.pixels.allSatisfy(\.isFinite)
-    #expect(allTinyFinite)
+    let allTinyFastFinite = tinyFast.pixels.allSatisfy(\.isFinite)
+    #expect(allTinyFastFinite)
+
+    // Also verify the 0.001 -> 0.05 floor in explicit .crystal mode, 2D microscope, and 3D cutaway extraction.
+    let (tinyCrystal, tinyCrystalMetrics) = try pipeline.render(
+        gray,
+        options: RenderOptions(stockID: "light_crystal_test", halationScale: 0.0, gauge: .halfFrame, grainMode: .crystal, grainScale: 0.001, seed: 11)
+    )
+    let (floorCrystal, floorCrystalMetrics) = try pipeline.render(
+        gray,
+        options: RenderOptions(stockID: "light_crystal_test", halationScale: 0.0, gauge: .halfFrame, grainMode: .crystal, grainScale: 0.05, seed: 11)
+    )
+    #expect(tinyCrystalMetrics.simulatedCrystals > 0)
+    #expect(tinyCrystalMetrics.simulatedCrystals == floorCrystalMetrics.simulatedCrystals)
+    #expect(tinyCrystal.pixels == floorCrystal.pixels)
+    let allTinyCrystalFinite = tinyCrystal.pixels.allSatisfy(\.isFinite)
+    #expect(allTinyCrystalFinite)
+
+    let (microTiny, microTinyM) = try pipeline.renderMicroscope(
+        gray,
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainScale: 0.001, seed: 7),
+        fovMm: 0.08,
+        outputSize: 64
+    )
+    let (microFloor, microFloorM) = try pipeline.renderMicroscope(
+        gray,
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainScale: 0.05, seed: 7),
+        fovMm: 0.08,
+        outputSize: 64
+    )
+    #expect(microTinyM.simulatedCrystals == microFloorM.simulatedCrystals)
+    #expect(microTiny.pixels == microFloor.pixels)
+
+    let session = try FilmRenderSession(pipeline: pipeline, image: gray)
+    let m3dTiny = try session.extractMicroscope3D(
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainScale: 0.001, seed: 7),
+        fovUm: 12.0,
+        maxInstances: 4096
+    )
+    let m3dFloor = try session.extractMicroscope3D(
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainScale: 0.05, seed: 7),
+        fovUm: 12.0,
+        maxInstances: 4096
+    )
+    #expect(m3dTiny.totalCrystalsInPatch == m3dFloor.totalCrystalsInPatch)
+    #expect(m3dTiny.developedCrystalsInPatch == m3dFloor.developedCrystalsInPatch)
+
+    // Guard UInt64 clamping on overflow / non-finite crystal counts and shared resolveGrainParams invariants.
+    #expect(FilmPipeline.clampToUInt64(.nan) == 0)
+    #expect(FilmPipeline.clampToUInt64(.infinity) == 0)
+    #expect(FilmPipeline.clampToUInt64(-5.0) == 0)
+    #expect(FilmPipeline.clampToUInt64(1e30) == UInt64.max)
+    let prepared = try pipeline.prepareStock(options: RenderOptions(stockID: "liminal_640t"), colorSpace: .linearDisplayP3)
+    let gpTiny = FilmPipeline.resolveGrainParams(
+        prepared: prepared,
+        options: RenderOptions(stockID: "liminal_640t", grainScale: 0.001),
+        filmWidth: 600,
+        filmHeight: 400,
+        isFast: false
+    )
+    #expect(gpTiny.effectiveScale == 0.05)
+    #expect(abs(gpTiny.pxPerMm - (600.0 / 36.0)) < 1e-5)
+    #expect(abs(gpTiny.umPerPx - 60.0) < 1e-4)
+    #expect(gpTiny.rCutMax.x > gpTiny.cloudRadiusUm.x * 2.6)
 }
 
 @Test func rec2020OETFAndNonFiniteExportSafety() throws {
@@ -785,15 +1181,17 @@ import Testing
         .appendingPathComponent("FilmSimRec2020Test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    // 1. Exact BT.2020 OETF check on shadow (0.01) and mid-gray (0.18) vs sRGB.
+    // 1. Exact BT.2020 OETF check in toe (0.01 < beta) and curve (0.18, 0.50 >= beta) regions vs sRGB.
     let shadowLinear: Float = 0.01
     let midLinear: Float = 0.18
+    let highLinear: Float = 0.50
     let expectedShadow = 4.5 * shadowLinear
     let alpha: Float = 1.09929682680944
     let expectedMid = alpha * powf(midLinear, 0.45) - (alpha - 1.0)
+    let expectedHigh = alpha * powf(highLinear, 0.45) - (alpha - 1.0)
 
     let pixels: [Float] = [
-        shadowLinear, midLinear, 0.5, 1.0,
+        shadowLinear, midLinear, highLinear, 1.0,
         Float.nan, Float.infinity, -Float.infinity, 1.0
     ]
     let img = LinearImage(width: 2, height: 1, colorSpace: .linearRec2020, pixels: pixels)
@@ -805,14 +1203,20 @@ import Testing
         let source = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
         let cg = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         #expect(cg.width == 2 && cg.height == 1 && cg.bitsPerComponent == 16)
+        #expect(cg.colorSpace?.name == CGColorSpace.itur_2020)
 
         let data = try #require(cg.dataProvider?.data as Data?)
         let u16 = data.withUnsafeBytes { Array($0.bindMemory(to: UInt16.self)) }
         let stridePerPixel = cg.bytesPerRow / (2 * MemoryLayout<UInt16>.stride)
         let gotShadow = Float(u16[0]) / 65535.0
         let gotMid = Float(u16[1]) / 65535.0
-        #expect(abs(gotShadow - expectedShadow) < 1e-4, "BT.2020 shadow mismatch in \(ext): got \(gotShadow), expected \(expectedShadow)")
+        let gotHigh = Float(u16[2]) / 65535.0
+        #expect(abs(gotShadow - expectedShadow) < 1e-4, "BT.2020 toe mismatch in \(ext): got \(gotShadow), expected \(expectedShadow)")
         #expect(abs(gotMid - expectedMid) < 1e-4, "BT.2020 mid-gray mismatch in \(ext): got \(gotMid), expected \(expectedMid)")
+        #expect(abs(gotHigh - expectedHigh) < 1e-4, "BT.2020 upper curve mismatch in \(ext): got \(gotHigh), expected \(expectedHigh)")
+        // Must not silently fall back to sRGB OETF (sRGB(0.01) ≈ 0.0998 vs BT.2020 0.0450).
+        #expect(abs(gotShadow - ImageExporter.srgbOETF(shadowLinear)) > 0.04)
+        #expect(abs(gotMid - ImageExporter.srgbOETF(midLinear)) > 0.04)
         // Pixel 1: NaN -> 0, +Inf -> 65535, -Inf -> 0
         #expect(u16[stridePerPixel] == 0)
         #expect(u16[stridePerPixel + 1] == 65535)
@@ -822,23 +1226,53 @@ import Testing
 
 @Test func extremeHDRAndNonFiniteInputsProduceCleanFiniteOutput() throws {
     let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let pipeline = try makeStarterPackPipeline(context: ctx)
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("FilmSimHDRNonFinite-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
 
     var px = [Float](repeating: 0.18, count: 64 * 64 * 4)
     for i in 0..<(64 * 64) { px[i * 4 + 3] = 1.0 }
-    // Inject extreme HDR (1e6), +Inf, -Inf, and NaN pixels in the center.
+    // Inject extreme HDR (>65,504 FP16 max), +Inf, -Inf, and NaN pixels in the center.
     let c0 = (32 * 64 + 30) * 4
     px[c0] = 1e6; px[c0 + 1] = 1e6; px[c0 + 2] = 1e6
     let c1 = (32 * 64 + 32) * 4
     px[c1] = .infinity; px[c1 + 1] = -.infinity; px[c1 + 2] = .nan
 
     let img = LinearImage(width: 64, height: 64, colorSpace: .linearDisplayP3, pixels: px)
-    let (out, _) = try pipeline.render(
-        img,
-        options: RenderOptions(stockID: "liminal_640t", readout: .scanner, exposureEV: 6.0, halationScale: 1.0, grainMode: .none)
-    )
-    let allHDRFinite = out.pixels.allSatisfy(\.isFinite)
-    #expect(allHDRFinite, "Expected all pixels to remain finite under 1e6/+Inf/NaN at +6 EV")
+    let configs: [(String, GrainMode)] = [
+        ("liminal_640t", .none),
+        ("liminal_640t", .fast),
+        ("trix_400", .crystal)
+    ]
+    for (stockID, mode) in configs {
+        let (out, _) = try pipeline.render(
+            img,
+            options: RenderOptions(stockID: stockID, readout: .scanner, exposureEV: 6.0, halationScale: 1.0, gauge: .halfFrame, grainMode: mode)
+        )
+        #expect(out.pixels.allSatisfy { $0.isFinite && $0 >= 0.0 }, "Expected finite non-negative pixels for \(stockID)/\(mode.rawValue)")
+        // Distant corner pixel must stay clean (no NaN/+Inf blur blotch contamination).
+        let cornerIdx = (4 * 64 + 4) * 4
+        #expect(out.pixels[cornerIdx].isFinite && out.pixels[cornerIdx] > 0.05 && out.pixels[cornerIdx] < 10.0)
+
+        // Export rendered pipeline output through all ImageExporter formats cleanly.
+        for (fmt, ext) in [(ExportFormat.tiff16, "tif"), (.png16, "png"), (.tiff32, "tiff")] {
+            let outURL = tempDir.appendingPathComponent("\(stockID)_\(mode.rawValue).\(ext)")
+            try ImageExporter.export(out, to: outURL, format: fmt)
+            let src = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
+            let cg = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            #expect(cg.width == 64 && cg.height == 64)
+        }
+    }
+
+    // Also export the raw image containing NaN/+Inf/-Inf/1e6 directly through ImageExporter without trapping.
+    for (fmt, ext) in [(ExportFormat.tiff16, "tif"), (.png16, "png"), (.tiff32, "tiff")] {
+        let rawURL = tempDir.appendingPathComponent("raw_nonfinite.\(ext)")
+        try ImageExporter.export(img, to: rawURL, format: fmt)
+        let src = try #require(CGImageSourceCreateWithURL(rawURL as CFURL, nil))
+        let cg = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(cg.width == 64 && cg.height == 64)
+    }
 }
 
 @Test func binaryArchiveCachesRenderPSOsAndRecoversFromCorruption() throws {
@@ -880,36 +1314,37 @@ import Testing
 
     let w = 253
     let h = 171
-    // 4x4 bright source occupying quarter-res texel (50, 30) -> exact centroid (202.0, 122.0).
-    let bx = 200
-    let by = 120
-    var px = [Float](repeating: 0.002, count: w * h * 4)
-    for y in 0..<h {
-        for x in 0..<w {
-            let idx = (y * w + x) * 4
-            if x >= bx && x < bx + 4 && y >= by && y < by + 4 {
-                px[idx] = 30.0; px[idx + 1] = 30.0; px[idx + 2] = 30.0
+    // Test bright 4x4 dots near the right/bottom edge (where 4*qW - w == 3 px and 4*qH - h == 1 px).
+    // Probe on the steep Gaussian flank (offset 5-6 px ~ 2*sigma) so any 1-3 px UV shift produces huge asymmetry.
+    for (bx, by, offset) in [(200, 120, 6), (224, 144, 5)] {
+        var px = [Float](repeating: 0.002, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                if x >= bx && x < bx + 4 && y >= by && y < by + 4 {
+                    px[idx] = 30.0; px[idx + 1] = 30.0; px[idx + 2] = 30.0
+                }
+                px[idx + 3] = 1.0
             }
-            px[idx + 3] = 1.0
         }
+        let img = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: px)
+        let (out, _) = try pipeline.render(
+            img,
+            options: RenderOptions(stockID: "liminal_640t", readout: .scanner, halationScale: 1.5, grainMode: .none)
+        )
+
+        let bgR = out.pixels[(4 * w + 4) * 4]
+        let rLeft = out.pixels[((by + 1) * w + (bx - offset)) * 4]
+        let rRight = out.pixels[((by + 1) * w + (bx + 3 + offset)) * 4]
+        let rTop = out.pixels[((by - offset) * w + (bx + 1)) * 4]
+        let rBot = out.pixels[((by + 3 + offset) * w + (bx + 1)) * 4]
+
+        #expect(rLeft > bgR * 2.0 && rTop > bgR * 2.0, "Expected strong halation glow above background (\(bgR)) at (\(bx),\(by)): left=\(rLeft) top=\(rTop)")
+        let horizAsym = abs(rLeft - rRight) / max(rLeft, rRight, 1e-4)
+        let vertAsym = abs(rTop - rBot) / max(rTop, rBot, 1e-4)
+        #expect(horizAsym < 0.03, "Horizontal halation misalignment at (\(bx),\(by)) on 253x171: left=\(rLeft) right=\(rRight)")
+        #expect(vertAsym < 0.03, "Vertical halation misalignment at (\(bx),\(by)) on 253x171: top=\(rTop) bot=\(rBot)")
     }
-    let img = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: px)
-    let (out, _) = try pipeline.render(
-        img,
-        options: RenderOptions(stockID: "liminal_640t", readout: .scanner, halationScale: 1.5, grainMode: .none)
-    )
-
-    // Probe symmetric offsets around centroid (202.0, 122.0): x = 188 vs 215 (both 13.5 px away), y = 108 vs 135.
-    let offset = 12
-    let rLeft = out.pixels[((by + 1) * w + (bx - offset)) * 4]
-    let rRight = out.pixels[((by + 1) * w + (bx + 3 + offset)) * 4]
-    let rTop = out.pixels[((by - offset) * w + (bx + 1)) * 4]
-    let rBot = out.pixels[((by + 3 + offset) * w + (bx + 1)) * 4]
-
-    let horizAsym = abs(rLeft - rRight) / max(rLeft, rRight, 1e-4)
-    let vertAsym = abs(rTop - rBot) / max(rTop, rBot, 1e-4)
-    #expect(horizAsym < 0.03, "Horizontal halation misalignment on 253x171: left=\(rLeft) right=\(rRight)")
-    #expect(vertAsym < 0.03, "Vertical halation misalignment on 253x171: top=\(rTop) bot=\(rBot)")
 }
 
 @Test func extremeDIRValidationAndSlowSublayerProbLUT() throws {
@@ -927,12 +1362,25 @@ import Testing
         try badDIR.validate()
     }
 
-    // Direct bakeDIRPrecompensatedHD call must fall back safely without PCHIP1D precondition trap.
+    // Extreme off-diagonal DIR inhibition must also be rejected cleanly and fall back without trapping.
+    var badOffDiag = badDIR
+    badOffDiag.dirCouplers.matrix = [
+        [0.0, 20.0, 20.0],
+        [20.0, 0.0, 20.0],
+        [20.0, 20.0, 0.0]
+    ]
+    #expect(throws: AddonError.self) {
+        try badOffDiag.validate()
+    }
+
+    // Direct bakeDIRPrecompensatedHD calls must fall back safely without PCHIP1D precondition trap.
     let rawHD = FilmStockLibrary.bakeHD(logE: badDIR.hdLogE, density: badDIR.hdDensity, resolution: 128)
     let fallback = FilmStockLibrary.bakeDIRPrecompensatedHD(rawTable: rawHD, dirMatrix: badDIR.dirCouplers.matrix)
     #expect(fallback.values == rawHD.values)
+    let fallbackOff = FilmStockLibrary.bakeDIRPrecompensatedHD(rawTable: rawHD, dirMatrix: badOffDiag.dirCouplers.matrix)
+    #expect(fallbackOff.values == rawHD.values)
 
-    // Slow sublayer speed (0.05) must still satisfy sum(w_s * p_s) == q up to q = 0.995.
+    // Slow sublayer speed (0.05) must satisfy sum(w_s * p_s) == q across the ramp up to q = 0.995.
     let slowGrain = GrainProfile(
         targetRMS48: 10,
         sublayerWeights: [0.3, 0.4, 0.3],
@@ -943,11 +1391,21 @@ import Testing
         sizeSpread: 0.35
     )
     let lut = FilmStockLibrary.bakeSublayerProbLUT(grain: slowGrain, resolution: 256)
-    let idx995 = Int((0.995 * 255.0).rounded())
-    let p = lut[idx995]
-    let targetQ = Float(idx995) / 255.0
-    let weighted = 0.3 * p.x + 0.4 * p.y + 0.3 * p.z
-    #expect(abs(weighted - targetQ) < 1e-3, "Expected weighted prob \(targetQ) for slow sublayer, got \(weighted)")
+    for i in 0..<lut.count {
+        let p = lut[i]
+        #expect(p.x.isFinite && p.y.isFinite && p.z.isFinite)
+        #expect(p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0)
+        if i > 0 {
+            #expect(p.x >= lut[i - 1].x - 1e-5 && p.y >= lut[i - 1].y - 1e-5 && p.z >= lut[i - 1].z - 1e-5)
+        }
+    }
+    for q in [Float(0.05), 0.25, 0.50, 0.75, 0.90, 0.99, 0.995] {
+        let idx = Int((q * 255.0).rounded())
+        let p = lut[idx]
+        let targetQ = Float(idx) / 255.0
+        let weighted = 0.3 * p.x + 0.4 * p.y + 0.3 * p.z
+        #expect(abs(weighted - targetQ) < 1e-3, "Expected weighted prob \(targetQ) for slow sublayer, got \(weighted)")
+    }
 }
 
 @Test func microscopePortraSharpEdgeHasNoSlicingOrNonFinitePixels() throws {
@@ -1122,15 +1580,16 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         _ = try CubeLUT.parse("LUT_3D_INPUT_RANGE 0\n" + makeCubeText(title: "x", size: 2) { r, g, b in (r, g, b) }, id: "bad")
     }
 
-    // Latin-1 encoded file (0xE9 = "é" is invalid as UTF-8).
+    // Latin-1 encoded file with accented comments and title (0xE9 = "é" is invalid as UTF-8).
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("latent-lut-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let latin = makeCubeText(title: "Caf\u{E9}", size: 2) { r, g, b in (r, g, b) }
+    let latin = "# Cr\u{E9}ated by DaVinci - R\u{E9}f\u{E9}rence\n" + makeCubeText(title: "Caf\u{E9}", size: 2) { r, g, b in (r, g, b) }
     let url = dir.appendingPathComponent("latin.cube")
     try #require(latin.data(using: .isoLatin1)).write(to: url)
     let loaded = try CubeLUT.load(from: url)
     #expect(loaded.title == "Caf\u{E9}")
+    #expect(loaded.size == 2 && loaded.entries.count == 8)
 
     // Values beyond Float16 range clamp to the largest finite half instead of +Inf.
     let huge = makeCubeText(title: "Huge", size: 2) { _, _, _ in (1e6, -1e6, 0.5) }
@@ -1164,6 +1623,15 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     try addons.removeUserAddon(at: inside)
     #expect(!fm.fileExists(atPath: inside.path))
 
+    // A symlink file sitting inside add-ons: deleting it removes only the link and leaves the outside target intact.
+    let outsideTarget = outside.appendingPathComponent("keep_me.latentrecipe")
+    try Data("{}".utf8).write(to: outsideTarget)
+    let innerSymlink = realRoot.appendingPathComponent("Recipes/link.latentrecipe")
+    try fm.createSymbolicLink(at: innerSymlink, withDestinationURL: outsideTarget)
+    try addons.removeUserAddon(at: innerSymlink)
+    #expect(!fm.fileExists(atPath: innerSymlink.path))
+    #expect(fm.fileExists(atPath: outsideTarget.path))
+
     // A symlinked subfolder pointing outside the root must not allow deleting files outside it.
     let victim = outside.appendingPathComponent("victim.latentrecipe")
     try Data("{}".utf8).write(to: victim)
@@ -1185,4 +1653,99 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     for recipe in bad {
         #expect(throws: AddonError.self) { try recipe.validate() }
     }
+}
+
+@Test func addonReloadInvalidatesSessionAndExportCache() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("latent-reload-cache-\(UUID().uuidString)", isDirectory: true)
+    let addonsDir = tempRoot.appendingPathComponent("addons", isDirectory: true)
+    let stagingDir = tempRoot.appendingPathComponent("staging", isDirectory: true)
+    try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let addons = AddonLibrary(userAddonsRoot: addonsDir)
+
+    // Install a custom stock and an identity 3D .cube LUT.
+    var customStock = try addons.stock(id: "liminal_640t")
+    customStock.id = "reload_stock"
+    customStock.name = "Reload Test Stock"
+    let stagedStock = stagingDir.appendingPathComponent("reload_stock.latentstock")
+    try JSONEncoder().encode(customStock).write(to: stagedStock)
+    guard case let .stock(_, installedStockURL) = try addons.importAddon(from: stagedStock) else {
+        Issue.record("Expected imported stock")
+        return
+    }
+
+    let stagedLUT = stagingDir.appendingPathComponent("reload_lut.cube")
+    try makeCubeText(title: "Identity", size: 4) { r, g, b in (r, g, b) }
+        .write(to: stagedLUT, atomically: true, encoding: .utf8)
+    guard case let .lut(_, installedLUTURL) = try addons.importAddon(from: stagedLUT) else {
+        Issue.record("Expected imported LUT")
+        return
+    }
+
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: addons)
+    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+    let session = try FilmRenderSession(pipeline: pipeline, image: gray)
+    let opts = RenderOptions(stockID: "reload_stock", readout: .lut(id: "reload_lut"), halationScale: 0.0, grainMode: .none)
+
+    let frameID = UUID()
+    var exportCache = DevelopedExportCache()
+
+    // Initial render & export-cache population at rev1.
+    let rev1 = addons.revision
+    let (img1, _, m1) = try session.renderImageAndDisplayTexture(options: opts)
+    exportCache.store(image: img1, frameID: frameID, options: opts, addonsRevision: rev1)
+    #expect(m1.commandBufferCount == 2)
+    #expect(exportCache.cachedImage(frameID: frameID, options: opts, addonsRevision: addons.revision) != nil)
+    let mean1 = interiorStats(img1).mean
+    #expect(abs(mean1.x - mean1.z) < 0.03)
+
+    // Repeat render with unchanged revision hits the session macro cache (1 readout command buffer).
+    let (_, _, m1Cached) = try session.renderImageAndDisplayTexture(options: opts)
+    #expect(m1Cached.commandBufferCount == 1)
+
+    // 1. Modify the installed .cube LUT on disk and reload -> invalidates both exportCache and FilmRenderSession.
+    try makeCubeText(title: "Warm Updated", size: 4) { r, g, b in (min(1.0, r * 1.25), g, b * 0.45) }
+        .write(to: installedLUTURL, atomically: true, encoding: .utf8)
+    addons.reload()
+    let rev2 = addons.revision
+    #expect(rev2 > rev1)
+    #expect(exportCache.cachedImage(frameID: frameID, options: opts, addonsRevision: rev2) == nil)
+
+    let (img2, _, m2) = try session.renderImageAndDisplayTexture(options: opts)
+    #expect(m2.commandBufferCount == 2, "Expected session macro/stock cache miss after AddonLibrary.reload()")
+    let mean2 = interiorStats(img2).mean
+    #expect(mean2.x > mean2.z * 1.5, "Expected updated warm LUT pixels after reload, got \(mean2)")
+
+    // Store rev2 into exportCache, then modify the installed stock on disk and reload -> must invalidate again.
+    exportCache.store(image: img2, frameID: frameID, options: opts, addonsRevision: rev2)
+    #expect(exportCache.cachedImage(frameID: frameID, options: opts, addonsRevision: rev2) != nil)
+
+    customStock.balancedKelvin = 6500
+    try JSONEncoder().encode(customStock).write(to: installedStockURL)
+    addons.reload()
+    let rev3 = addons.revision
+    #expect(rev3 > rev2)
+    #expect(exportCache.cachedImage(frameID: frameID, options: opts, addonsRevision: rev3) == nil)
+
+    let (img3, _, m3) = try session.renderImageAndDisplayTexture(options: RenderOptions(
+        stockID: "reload_stock",
+        readout: .scanner,
+        whiteBalanceKelvin: 3200,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    #expect(m3.commandBufferCount == 2)
+    let mean3 = interiorStats(img3).mean
+    // Tungsten 3200K scene on daylight 6500K-balanced stock must render strongly warm (R > B).
+    #expect(mean3.x > mean3.z * 1.35, "Expected updated daylight-balanced stock to render warm under 3200K, got \(mean3)")
+
+    // Also verify invalidateIfOptionsDiffer clears stale developed cache when options diverge.
+    exportCache.store(image: img3, frameID: frameID, options: opts, addonsRevision: rev3)
+    var changedOpts = opts
+    changedOpts.exposureEV = 1.0
+    exportCache.invalidateIfOptionsDiffer(from: changedOpts)
+    #expect(exportCache.image == nil)
 }
