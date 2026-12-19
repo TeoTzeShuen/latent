@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import Metal
 import Testing
 @testable import FilmSimCore
 
@@ -1056,4 +1057,86 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let meanLum = lumSum / max(count, 1.0)
     let variance = max(0.0, lumSqSum / max(count, 1.0) - meanLum * meanLum)
     return (SIMD3<Float>(Float(mean.x), Float(mean.y), Float(mean.z)), Float(sqrt(variance)))
+}
+
+@Test func cubeLUTParserHandlesBOMInputRangeLatin1AndHalfOverflow() throws {
+    // UTF-8 BOM before the first directive.
+    let bomCube = "\u{FEFF}" + makeCubeText(title: "BOM", size: 2) { r, g, b in (r, g, b) }
+    let bom = try CubeLUT.parse(bomCube, id: "bom")
+    #expect(bom.size == 2 && bom.title == "BOM")
+
+    // Resolve-style uniform input range.
+    let ranged = makeCubeText(title: "Ranged", size: 2) { r, g, b in (r, g, b) }
+        .replacingOccurrences(of: "DOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0", with: "LUT_3D_INPUT_RANGE -0.5 4.0")
+    #expect(ranged.contains("LUT_3D_INPUT_RANGE"))
+    let r = try CubeLUT.parse(ranged, id: "ranged")
+    #expect(r.domainMin == SIMD3<Float>(repeating: -0.5))
+    #expect(r.domainMax == SIMD3<Float>(repeating: 4.0))
+    #expect(throws: CubeLUTError.self) {
+        _ = try CubeLUT.parse("LUT_3D_INPUT_RANGE 0\n" + makeCubeText(title: "x", size: 2) { r, g, b in (r, g, b) }, id: "bad")
+    }
+
+    // Latin-1 encoded file (0xE9 = "é" is invalid as UTF-8).
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("latent-lut-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let latin = makeCubeText(title: "Caf\u{E9}", size: 2) { r, g, b in (r, g, b) }
+    let url = dir.appendingPathComponent("latin.cube")
+    try #require(latin.data(using: .isoLatin1)).write(to: url)
+    let loaded = try CubeLUT.load(from: url)
+    #expect(loaded.title == "Caf\u{E9}")
+
+    // Values beyond Float16 range clamp to the largest finite half instead of +Inf.
+    let huge = makeCubeText(title: "Huge", size: 2) { _, _, _ in (1e6, -1e6, 0.5) }
+    let lut = try CubeLUT.parse(huge, id: "huge")
+    let ctx = try MetalContext()
+    let tex = try lut.makeMetalTexture(device: ctx.device)
+    var half = [Float16](repeating: 0, count: 8 * 4)
+    half.withUnsafeMutableBytes { raw in
+        tex.getBytes(raw.baseAddress!, bytesPerRow: 2 * 4 * 2, bytesPerImage: 2 * 2 * 4 * 2,
+                     from: MTLRegionMake3D(0, 0, 0, 2, 2, 2), mipmapLevel: 0, slice: 0)
+    }
+    #expect(half.allSatisfy { $0.isFinite })
+    #expect(half[0] == Float16.greatestFiniteMagnitude && half[1] == -Float16.greatestFiniteMagnitude)
+}
+
+@Test func addonRemovalResolvesSymlinksAndRecipeValidationBounds() throws {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("latent-symlink-\(UUID().uuidString)")
+    let realRoot = base.appendingPathComponent("real", isDirectory: true)
+    let outside = base.appendingPathComponent("outside", isDirectory: true)
+    try fm.createDirectory(at: realRoot.appendingPathComponent("Recipes"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: base) }
+
+    // Add-ons root reached through a symlink: deleting a file inside it must succeed.
+    let linkedRoot = base.appendingPathComponent("linked")
+    try fm.createSymbolicLink(at: linkedRoot, withDestinationURL: realRoot)
+    let addons = AddonLibrary(userAddonsRoot: linkedRoot)
+    let inside = realRoot.appendingPathComponent("Recipes/a.latentrecipe")
+    try Data("{}".utf8).write(to: inside)
+    try addons.removeUserAddon(at: inside)
+    #expect(!fm.fileExists(atPath: inside.path))
+
+    // A symlinked subfolder pointing outside the root must not allow deleting files outside it.
+    let victim = outside.appendingPathComponent("victim.latentrecipe")
+    try Data("{}".utf8).write(to: victim)
+    try fm.createSymbolicLink(at: realRoot.appendingPathComponent("Escape"), withDestinationURL: outside)
+    #expect(throws: AddonError.self) {
+        try addons.removeUserAddon(at: realRoot.appendingPathComponent("Escape/victim.latentrecipe"))
+    }
+    #expect(fm.fileExists(atPath: victim.path))
+
+    // Recipe numeric bounds.
+    let ok = DarkroomRecipe(id: "r", name: "R", stockID: "liminal_640t", grainScale: 0)
+    try ok.validate()
+    let bad: [DarkroomRecipe] = [
+        DarkroomRecipe(id: "r", name: "R", stockID: "s", exposureEV: 20.5),
+        DarkroomRecipe(id: "r", name: "R", stockID: "s", scanContrast: 0),
+        DarkroomRecipe(id: "r", name: "R", stockID: "s", halationScale: -0.1),
+        DarkroomRecipe(id: "r", name: "R", stockID: "s", grainScale: -1),
+    ]
+    for recipe in bad {
+        #expect(throws: AddonError.self) { try recipe.validate() }
+    }
 }

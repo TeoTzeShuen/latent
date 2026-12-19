@@ -32,6 +32,9 @@ public final class FilmRenderSession: @unchecked Sendable {
     /// Linearly-filterable `.rgba16Float` copy of the input texture for Before/After `CAMetalLayer` presentation.
     public let beforeDisplayTexture: MTLTexture
 
+    /// Guards the four cache fields below; each key/value pair is always read and written together under it.
+    /// Rendering work itself runs outside the lock.
+    private let cacheLock = NSLock()
     private var cachedStockKey: StockCacheKey?
     private var cachedPrepared: PreparedStock?
     private var cachedMacroKey: MacroCacheKey?
@@ -231,12 +234,17 @@ public final class FilmRenderSession: @unchecked Sendable {
             scanContrast: options.scanContrast,
             addonsRevision: pipeline.addons.revision
         )
-        if cachedStockKey == key, let prepared = cachedPrepared {
+        let cached: PreparedStock? = cacheLock.withLock {
+            cachedStockKey == key ? cachedPrepared : nil
+        }
+        if let prepared = cached {
             return prepared
         }
         let prepared = try pipeline.prepareStock(options: options, colorSpace: colorSpace)
-        cachedStockKey = key
-        cachedPrepared = prepared
+        cacheLock.withLock {
+            cachedStockKey = key
+            cachedPrepared = prepared
+        }
         return prepared
     }
 
@@ -253,7 +261,10 @@ public final class FilmRenderSession: @unchecked Sendable {
             enableDIR: options.enableDIR,
             addonsRevision: pipeline.addons.revision
         )
-        if cachedMacroKey == key, let macroTex = cachedMacroTex {
+        let cached: MTLTexture? = cacheLock.withLock {
+            cachedMacroKey == key ? cachedMacroTex : nil
+        }
+        if let macroTex = cached {
             return (macroTex, 0.0, false)
         }
         let (macroTex, gpuMs) = try pipeline.runMacroDensity(
@@ -262,8 +273,10 @@ public final class FilmRenderSession: @unchecked Sendable {
             prepared: prepared,
             options: options
         )
-        cachedMacroKey = key
-        cachedMacroTex = macroTex
+        cacheLock.withLock {
+            cachedMacroKey = key
+            cachedMacroTex = macroTex
+        }
         return (macroTex, gpuMs, true)
     }
 }

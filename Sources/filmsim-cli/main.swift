@@ -48,15 +48,98 @@ func formatCrystalCount(_ count: UInt64) -> String {
     return "\(count)"
 }
 
+struct CLIError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// Result of a single structured pass over a subcommand's arguments.
+struct ParsedArgs {
+    var positionals: [String] = []
+    /// Flags in command-line order; `value` is nil for boolean flags.
+    var flags: [(name: String, value: String?)] = []
+    var wantsHelp = false
+
+    func lastValue(of name: String) -> String? {
+        flags.last(where: { $0.name == name })?.value
+    }
+}
+
+let renderValueFlags: Set<String> = [
+    "-o", "--output", "--stock", "--readout", "--recipe", "--addons-dir", "--ev", "--wb", "--halation",
+    "--gauge", "--contrast", "--grain-mode", "--grain-scale", "--seed", "--format", "--space",
+    "--width", "--height", "--x", "--y", "--fov-mm", "--size"
+]
+let renderBoolFlags: Set<String> = ["--synthetic", "--no-dir"]
+
+/// Splits arguments into known flags (value flags consume the next argument, which may start with `-`,
+/// e.g. `--ev -1.5`) and positionals. Rejects unknown flags, missing values, and extra positionals.
+func parseArgs(
+    _ args: ArraySlice<String>,
+    valueFlags: Set<String>,
+    boolFlags: Set<String> = [],
+    maxPositionals: Int = 0
+) throws -> ParsedArgs {
+    var parsed = ParsedArgs()
+    var i = args.startIndex
+    while i < args.endIndex {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            parsed.wantsHelp = true
+        } else if valueFlags.contains(arg) {
+            i += 1
+            guard i < args.endIndex else { throw CLIError("Missing value for \(arg)") }
+            parsed.flags.append((arg, args[i]))
+        } else if boolFlags.contains(arg) {
+            parsed.flags.append((arg, nil))
+        } else if arg.hasPrefix("-") {
+            throw CLIError("Unknown flag: \(arg)")
+        } else {
+            guard parsed.positionals.count < maxPositionals else {
+                throw CLIError("Unexpected argument: \(arg)")
+            }
+            parsed.positionals.append(arg)
+        }
+        i += 1
+    }
+    return parsed
+}
+
+/// Parses a finite `Float` and checks it against `requirement` (described in `rule` for the error message).
+func parseFloat(_ flag: String, _ text: String, rule: String? = nil, _ requirement: (Float) -> Bool = { _ in true }) throws -> Float {
+    guard let v = Float(text), v.isFinite, requirement(v) else {
+        throw CLIError("Invalid \(flag) value '\(text)'" + (rule.map { " (must be \($0))" } ?? " (must be a finite number)"))
+    }
+    return v
+}
+
+func parsePositiveInt(_ flag: String, _ text: String) throws -> Int {
+    guard let v = Int(text), v > 0 else { throw CLIError("Invalid \(flag) value '\(text)' (must be a positive integer)") }
+    return v
+}
+
+func applyAddonsDir(_ parsed: ParsedArgs) {
+    if let dir = parsed.lastValue(of: "--addons-dir") {
+        AddonLibrary.shared.setUserAddonsRoot(URL(fileURLWithPath: dir, isDirectory: true))
+    }
+}
+
 do {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let command = args.first else {
         printUsage()
         exit(0)
     }
+    if command == "-h" || command == "--help" {
+        printUsage()
+        exit(0)
+    }
 
     switch command {
     case "info":
+        let parsed = try parseArgs(args.dropFirst(), valueFlags: [])
+        if parsed.wantsHelp { printUsage(); exit(0) }
         let ctx = try MetalContext()
         let info = ctx.info
         print("GPU: \(info.name)")
@@ -67,9 +150,9 @@ do {
         print("Cache Path: \(ctx.cacheURL.path)")
 
     case "stocks":
-        if let idx = args.firstIndex(of: "--addons-dir"), idx + 1 < args.count {
-            AddonLibrary.shared.setUserAddonsRoot(URL(fileURLWithPath: args[idx + 1], isDirectory: true))
-        }
+        let parsed = try parseArgs(args.dropFirst(), valueFlags: ["--addons-dir"])
+        if parsed.wantsHelp { printUsage(); exit(0) }
+        applyAddonsDir(parsed)
         print("Film Stocks (\(AddonLibrary.shared.loadedStocks.count)):")
         for item in AddonLibrary.shared.loadedStocks {
             let s = item.profile
@@ -115,11 +198,11 @@ do {
 
     case "render", "microscope":
         let isMicroscope = (command == "microscope")
-        if let idx = args.firstIndex(of: "--addons-dir"), idx + 1 < args.count {
-            AddonLibrary.shared.setUserAddonsRoot(URL(fileURLWithPath: args[idx + 1], isDirectory: true))
-        }
+        let parsed = try parseArgs(args.dropFirst(), valueFlags: renderValueFlags, boolFlags: renderBoolFlags, maxPositionals: 1)
+        if parsed.wantsHelp { printUsage(); exit(0) }
+        applyAddonsDir(parsed)
 
-        var inputPath: String?
+        let inputPath = parsed.positionals.first
         var synthetic = false
         var outputPath: String?
         var stockID = FilmStockLibrary.availableStockIDs.contains("liminal_640t")
@@ -136,8 +219,8 @@ do {
         var grainScale: Float = 1.0
         var seed: UInt32 = 42
 
-        if let rIdx = args.firstIndex(of: "--recipe"), rIdx + 1 < args.count {
-            let spec = args[rIdx + 1]
+        // The recipe is applied first so explicit CLI flags override it, regardless of argument order.
+        if let spec = parsed.lastValue(of: "--recipe") {
             let recipe: DarkroomRecipe
             if FileManager.default.fileExists(atPath: spec) {
                 let data = try Data(contentsOf: URL(fileURLWithPath: spec))
@@ -166,112 +249,68 @@ do {
         var fovMm: Float = 0.4
         var microSize: Int = 1024
 
-        var i = 1
-        while i < args.count {
-            let arg = args[i]
-            switch arg {
+        for (flag, value) in parsed.flags {
+            let v = value ?? ""
+            switch flag {
             case "--synthetic":
                 synthetic = true
             case "--no-dir":
                 enableDIR = false
             case "-o", "--output":
-                i += 1
-                guard i < args.count else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing value for \(arg)"]) }
-                outputPath = args[i]
+                outputPath = v
             case "--stock":
-                i += 1
-                guard i < args.count else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing value for --stock"]) }
-                stockID = args[i]
+                stockID = v
             case "--addons-dir", "--recipe":
-                i += 1
-                guard i < args.count else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing value for \(arg)"]) }
+                break // applied above
             case "--readout":
-                i += 1
-                guard i < args.count, let r = ReadoutMode(rawValue: args[i]) else {
-                    throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --readout (use scanner, print2383, print_ra4, print:<id>, lut:<id>, negative)"])
+                guard let r = ReadoutMode(rawValue: v) else {
+                    throw CLIError("Invalid --readout (use scanner, print2383, print_ra4, print:<id>, lut:<id>, negative)")
                 }
                 readout = r
             case "--ev":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --ev value"]) }
-                ev = v
+                ev = try parseFloat(flag, v)
             case "--wb":
-                i += 1
-                guard i < args.count else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing value for --wb"]) }
-                if args[i].lowercased() == "auto" {
+                if v.lowercased() == "auto" {
                     wbKelvin = nil
-                } else if let k = Float(args[i]) {
-                    wbKelvin = k
                 } else {
-                    throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --wb value"])
+                    wbKelvin = try parseFloat(flag, v, rule: "auto or 1000...25000 K") { (1000...25000).contains($0) }
                 }
             case "--halation":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --halation value"]) }
-                halation = v
+                halation = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
             case "--gauge":
-                i += 1
-                guard i < args.count, let g = FilmGauge(rawValue: args[i]) else {
-                    throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --gauge (use half, 35mm, 120, 4x5)"])
-                }
+                guard let g = FilmGauge(rawValue: v) else { throw CLIError("Invalid --gauge (use half, 35mm, 120, 4x5)") }
                 gauge = g
             case "--contrast":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --contrast value"]) }
-                contrast = v
+                contrast = try parseFloat(flag, v, rule: "> 0") { $0 > 0 }
             case "--grain-mode":
-                i += 1
-                guard i < args.count, let gm = GrainMode(rawValue: args[i]) else {
-                    throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --grain-mode (use none, fast, crystal)"])
-                }
+                guard let gm = GrainMode(rawValue: v) else { throw CLIError("Invalid --grain-mode (use none, fast, crystal)") }
                 grainMode = gm
             case "--grain-scale":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --grain-scale value"]) }
-                grainScale = v
+                grainScale = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
             case "--seed":
-                i += 1
-                guard i < args.count, let v = UInt32(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --seed value"]) }
-                seed = v
+                guard let sv = UInt32(v) else { throw CLIError("Invalid --seed value '\(v)' (must be 0...\(UInt32.max))") }
+                seed = sv
             case "--format":
-                i += 1
-                guard i < args.count, let f = ExportFormat(rawValue: args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --format (use tiff16, tiff32, png16)"]) }
+                guard let f = ExportFormat(rawValue: v) else { throw CLIError("Invalid --format (use tiff16, tiff32, png16)") }
                 format = f
             case "--space":
-                i += 1
-                guard i < args.count, let cs = WorkingColorSpace(rawValue: args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --space (use srgb, p3, rec2020)"]) }
+                guard let cs = WorkingColorSpace(rawValue: v) else { throw CLIError("Invalid --space (use srgb, p3, rec2020)") }
                 colorSpace = cs
             case "--width":
-                i += 1
-                guard i < args.count, let w = Int(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --width"]) }
-                synWidth = w
+                synWidth = try parsePositiveInt(flag, v)
             case "--height":
-                i += 1
-                guard i < args.count, let h = Int(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --height"]) }
-                synHeight = h
+                synHeight = try parsePositiveInt(flag, v)
             case "--x":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --x"]) }
-                microX = v
+                microX = try parseFloat(flag, v)
             case "--y":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --y"]) }
-                microY = v
+                microY = try parseFloat(flag, v)
             case "--fov-mm":
-                i += 1
-                guard i < args.count, let v = Float(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --fov-mm"]) }
-                fovMm = v
+                fovMm = try parseFloat(flag, v, rule: "> 0") { $0 > 0 }
             case "--size":
-                i += 1
-                guard i < args.count, let v = Int(args[i]) else { throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid --size"]) }
-                microSize = v
+                microSize = try parsePositiveInt(flag, v)
             default:
-                if arg.hasPrefix("-") {
-                    throw NSError(domain: "CLI", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown flag: \(arg)"])
-                }
-                inputPath = arg
+                throw CLIError("Unknown flag: \(flag)") // unreachable: parseArgs only accepts known flags
             }
-            i += 1
         }
 
         guard let outPath = outputPath else {

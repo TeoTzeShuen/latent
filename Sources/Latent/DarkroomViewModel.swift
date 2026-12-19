@@ -584,10 +584,11 @@ final class DarkroomViewModel {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let stem = url.deletingPathExtension().lastPathComponent
-        let recipeID = stem.lowercased().replacingOccurrences(of: " ", with: "_")
+        let hasIDCharacters = stem.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        let recipeID = hasIDCharacters ? CubeLUT.sanitizeID(stem) : "custom_recipe"
         let recipe = DarkroomRecipe(
             schemaVersion: 1,
-            id: recipeID.isEmpty ? "custom_recipe" : recipeID,
+            id: recipeID,
             name: stem.isEmpty ? "Custom Recipe" : stem,
             author: NSFullUserName(),
             stockID: stockID,
@@ -603,6 +604,7 @@ final class DarkroomViewModel {
         )
 
         do {
+            try recipe.validate()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(recipe)

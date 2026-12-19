@@ -151,6 +151,18 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         guard exposureEV.isFinite, scanContrast.isFinite, halationScale.isFinite, grainScale.isFinite else {
             throw AddonError.invalidProfile("Recipe numeric parameters must be finite.")
         }
+        guard abs(exposureEV) <= 20 else {
+            throw AddonError.invalidProfile("Recipe 'exposureEV' must be within ±20 EV.")
+        }
+        guard scanContrast > 0 else {
+            throw AddonError.invalidProfile("Recipe 'scanContrast' must be > 0.")
+        }
+        guard halationScale >= 0 else {
+            throw AddonError.invalidProfile("Recipe 'halationScale' must be >= 0.")
+        }
+        guard grainScale >= 0 else {
+            throw AddonError.invalidProfile("Recipe 'grainScale' must be >= 0.")
+        }
         if let wb = whiteBalanceKelvin, !(wb.isFinite && wb >= 1000 && wb <= 25000) {
             throw AddonError.invalidProfile("Recipe 'whiteBalanceKelvin' must be in 1000...25000 K.")
         }
@@ -574,8 +586,14 @@ public final class AddonLibrary: @unchecked Sendable {
     }
 
     public func removeUserAddon(at fileURL: URL) throws {
-        let resolvedRoot = userAddonsRoot.standardizedFileURL.path
-        let resolvedTarget = fileURL.standardizedFileURL.path
+        // Resolve symlinks on the root and on the target's parent directory so a symlinked add-ons root
+        // (or /var -> /private/var) compares correctly and a symlinked subfolder can't escape the root.
+        // The last path component is left unresolved: removing a symlink deletes only the link itself.
+        let resolvedRoot = userAddonsRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let standardized = fileURL.standardizedFileURL
+        let resolvedTarget = standardized.deletingLastPathComponent()
+            .resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(standardized.lastPathComponent).path
         guard resolvedTarget.hasPrefix(resolvedRoot + "/") else {
             throw AddonError.cannotDeleteBuiltIn
         }

@@ -65,11 +65,15 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
     }
 
     public static func load(from url: URL, id overrideID: String? = nil) throws -> CubeLUT {
-        let content: String
+        let data: Data
         do {
-            content = try String(contentsOf: url, encoding: .utf8)
+            data = try Data(contentsOf: url)
         } catch {
             throw CubeLUTError.unreadableFile(error.localizedDescription)
+        }
+        // Most .cube files are ASCII/UTF-8; some older tools write Latin-1 titles/comments.
+        guard let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw CubeLUTError.unreadableFile("File is neither UTF-8 nor Latin-1 text.")
         }
         let defaultID = sanitizeID(url.deletingPathExtension().lastPathComponent)
         return try parse(content, id: overrideID ?? defaultID, fallbackTitle: url.deletingPathExtension().lastPathComponent)
@@ -82,7 +86,9 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
         var domainMax = SIMD3<Float>(1, 1, 1)
         var entries: [SIMD4<Float>] = []
 
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        // Strip a leading UTF-8 byte-order mark (written by some Windows tools).
+        let body = text.hasPrefix("\u{FEFF}") ? Substring(text.dropFirst()) : Substring(text)
+        let lines = body.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         for (idx, rawLine) in lines.enumerated() {
             let lineNum = idx + 1
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,7 +141,20 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
                 continue
             }
 
-            // Skip optional vendor metadata keywords (e.g. LUT_3D_INPUT_RANGE) if non-numeric
+            if trimmed.hasPrefix("LUT_3D_INPUT_RANGE") {
+                // Resolve-style uniform input domain: `LUT_3D_INPUT_RANGE <min> <max>`.
+                let parts = trimmed.split(whereSeparator: \.isWhitespace)
+                guard parts.count >= 3,
+                      let lo = Float(parts[1]), let hi = Float(parts[2]),
+                      lo.isFinite, hi.isFinite else {
+                    throw CubeLUTError.invalidHeader("Invalid LUT_3D_INPUT_RANGE on line \(lineNum).")
+                }
+                domainMin = SIMD3<Float>(repeating: lo)
+                domainMax = SIMD3<Float>(repeating: hi)
+                continue
+            }
+
+            // Skip other optional vendor metadata keywords if non-numeric
             let parts = trimmed.split(whereSeparator: \.isWhitespace)
             if parts.count >= 3,
                let r = Float(parts[0]), let g = Float(parts[1]), let b = Float(parts[2]) {
@@ -179,9 +198,11 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
             throw CubeLUTError.textureCreationFailed
         }
 
+        // Entries are finite (enforced by the parser); clamp to the Float16 range so large values don't become ±Inf.
+        let halfMax = Float(Float16.greatestFiniteMagnitude)
         var halfData = [Float16](repeating: 0, count: entries.count * 4)
         for i in 0..<entries.count {
-            let e = entries[i]
+            let e = simd_clamp(entries[i], SIMD4<Float>(repeating: -halfMax), SIMD4<Float>(repeating: halfMax))
             let base = i * 4
             halfData[base] = Float16(e.x)
             halfData[base + 1] = Float16(e.y)
@@ -205,7 +226,7 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
         return tex
     }
 
-    static func sanitizeID(_ raw: String) -> String {
+    public static func sanitizeID(_ raw: String) -> String {
         let lowered = raw.lowercased()
         var out = ""
         var prevUnderscore = false

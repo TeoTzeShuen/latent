@@ -370,7 +370,8 @@ fragment float4 m3d_crystal_frag(
     float diff2 = max(dot(N, L2), 0.0f);
     float3 H1 = normalize(L1 + V);
     float spec1 = pow(max(dot(N, H1), 0.0f), mix(18.0f, 48.0f, in.metallic));
-    float fresnel = pow(1.0f - max(dot(N, V), 0.0f), 3.0f);
+    float fresnelBase = max(1.0f - max(dot(N, V), 0.0f), 0.0f);
+    float fresnel = fresnelBase * fresnelBase * fresnelBase;
 
     float3 ambient = in.baseColor * 0.32f;
     float3 diffuse = in.baseColor * (diff1 * 0.72f + diff2 * 0.22f);
@@ -480,7 +481,7 @@ fragment float4 m3d_slab_frag(
     float3 L = normalize(float3(0.45f, 0.85f, 0.35f));
 
     float ndl = abs(dot(N, L));
-    float fresnel = pow(1.0f - abs(dot(N, V)), 2.2f);
+    float fresnel = pow(max(1.0f - abs(dot(N, V)), 0.0f), 2.2f);
     float3 lit = in.color.rgb * (0.45f + 0.55f * ndl) + float3(0.85f, 0.90f, 0.98f) * fresnel * 0.25f;
 
     float alpha = clamp(in.color.a + fresnel * (1.0f - in.color.a) * 0.28f, 0.0f, 1.0f);
@@ -520,7 +521,8 @@ fragment float4 m3d_line_frag(
 ) {
     float4 col = in.color;
     if (in.phase >= 0.0f) {
-        float wave = 0.55f + 0.45f * pow(0.5f + 0.5f * sin(in.phase * 14.0f - s.halation.w * 5.2f), 3.0f);
+        float waveBase = max(0.5f + 0.5f * sin(in.phase * 14.0f - s.halation.w * 5.2f), 0.0f);
+        float wave = 0.55f + 0.45f * waveBase * waveBase * waveBase;
         col.rgb *= (0.75f + 0.95f * wave);
         col.a *= (0.45f + 0.55f * wave);
     }

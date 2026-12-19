@@ -64,6 +64,17 @@ for bundle in .build/release/*.bundle; do
     fi
 done
 
+# FilmSimCore's bundle holds the Metal shaders and core profiles; the app cannot run without it.
+CORE_BUNDLE="FilmSimulation_FilmSimCore.bundle"
+if [[ ! -d ".build/release/$CORE_BUNDLE" ]]; then
+    echo "Error: $CORE_BUNDLE not found in .build/release (run without --no-build)." >&2
+    exit 1
+fi
+if [[ ! -d "$RESOURCES_DIR/$CORE_BUNDLE" ]]; then
+    echo "Error: $CORE_BUNDLE was not copied into $RESOURCES_DIR." >&2
+    exit 1
+fi
+
 # Copy AppIcon.icns (or generate from AppIcon.png if only PNG is present).
 ICON_ICNS="Sources/Latent/Resources/AppIcon.icns"
 ICON_PNG="Sources/Latent/Resources/AppIcon.png"

@@ -650,6 +650,7 @@ final class Microscope3DNSView: NSView {
         cameraPos: SIMD3<Float>
     ) -> [LineVertex] {
         var tris: [LineVertex] = []
+        guard !data.rayGridSamples.isEmpty else { return tris }
         let n = max(1, data.rayGridRes)
         let halfFov = 0.5 * data.fovUm
         let topSkyY = layout.totalTopY + max(data.fovUm * 0.24, 6.5)

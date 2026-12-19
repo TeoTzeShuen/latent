@@ -147,8 +147,10 @@ private final class DroppedURLCollector: @unchecked Sendable {
     private var items: [URL] = []
 
     func append(_ url: URL) {
+        // Finder may hand over file reference URLs (`file:///.file/id=...`); convert to a path URL first.
+        let resolved = ((url as NSURL).filePathURL ?? url).standardizedFileURL
         lock.lock()
-        items.append(url)
+        items.append(resolved)
         lock.unlock()
     }
 

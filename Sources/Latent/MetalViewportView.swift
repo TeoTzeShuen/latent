@@ -142,9 +142,15 @@ final class MetalCanvasNSView: NSView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let sizeChanged = newSize != frame.size
         super.setFrameSize(newSize)
         updateDrawableSize()
-        onViewportSizeChange?(newSize)
+        if sizeChanged {
+            // Report asynchronously so SwiftUI state isn't mutated during AppKit layout.
+            DispatchQueue.main.async { [weak self] in
+                self?.onViewportSizeChange?(newSize)
+            }
+        }
         needsRedraw()
     }
 

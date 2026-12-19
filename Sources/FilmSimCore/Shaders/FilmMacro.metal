@@ -425,8 +425,8 @@ kernel void readout_spectral(
         );
         outRGB = max(outRGB, float3(0.0f));
         if (u.isBW != 0) {
-            float lum = 0.2126f * outRGB.r + 0.7152f * outRGB.g + 0.0722f * outRGB.b;
-            outRGB = float3(lum);
+            // Exact luminance: CIE Y maps to equal RGB in any D65-white working space (P3, Rec.2020, sRGB).
+            outRGB = float3(max(xyz.y, 0.0f));
         }
     } else {
         // Physical Uninverted Negative on D65 Light Table (shows real orange mask!).

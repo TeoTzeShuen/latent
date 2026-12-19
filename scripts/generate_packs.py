@@ -227,7 +227,8 @@ def clean_hd_curve(curve_dict: dict[float, float], exposure_base: int, ref_log_e
     xs: list[float] = []
     ys: list[float] = []
     for raw_x, y in pairs:
-        x = raw_x if exposure_base == 10 else math.log10((exposure_base ** raw_x) * (10.0 ** ref_log_e))
+        # log10(base**raw_x * 10**ref) computed in log space so large exponents can't overflow.
+        x = raw_x if exposure_base == 10 else raw_x * math.log10(exposure_base) + ref_log_e
         if xs and x <= xs[-1] + 1e-5:
             continue
         xs.append(round(x, 4))
@@ -300,6 +301,9 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         return None
     if not fd.sensiometric_curve or not fd.log_sensitivity:
         return None
+    # Each spectral sensitivity curve needs at least two samples (empty dicts would give all-zero sensitivity).
+    if any(len(curve or {}) < 2 for curve in fd.log_sensitivity[:3]):
+        return None
 
     is_bw = fd.density_measure == "bw" or len(fd.sensiometric_curve) == 1
     iso = int(fd.iso) if fd.iso else 200
@@ -344,7 +348,8 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
     d_min_g = float(g_ys[0])
     d_span_g = max(float(g_ys[-1] - d_min_g), 0.2)
     target_d = d_min_g + min(0.75, 0.42 * d_span_g)
-    mid_gray_log_e = round(float(np.interp(target_d, g_ys, g_xs)), 4)
+    # np.interp needs increasing sample points: make the density curve monotone before inverting it.
+    mid_gray_log_e = round(float(np.interp(target_d, np.maximum.accumulate(g_ys), g_xs)), 4)
 
     # 4. Base & Dye spectral densities [81] and [3][81]
     if is_bw:
@@ -362,10 +367,10 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             base_arr = np.full(BAND_COUNT, float(hd_density[0][0]), dtype=np.float64)
         base_density = np.round(base_arr, 5).tolist()
 
-        if fd.spectral_density and len(fd.spectral_density) >= 3:
+        if fd.spectral_density and len(fd.spectral_density) >= 3 and all(fd.spectral_density[c] for c in range(3)):
             dyes = []
             for c in range(3):
-                d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=False)
+                d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=True)
                 pk = max(float(np.max(d_arr)), 1e-6)
                 dyes.append(np.round(d_arr / pk, 5).tolist())
             dye_density = dyes
@@ -447,6 +452,8 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         return None
     if not fd.log_sensitivity or len(fd.log_sensitivity) < 3:
         return None
+    if any(len(curve or {}) < 2 for curve in fd.log_sensitivity[:3]):
+        return None
 
     chans = [resample_log_sensitivity(fd.log_sensitivity[c]) for c in range(3)]
     peak = max(float(max(np.max(c) for c in chans)), 1e-12)
@@ -466,10 +473,10 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
     else:
         base_arr = np.full(BAND_COUNT, float(hd_density[1][0]), dtype=np.float64)
 
-    if fd.spectral_density and len(fd.spectral_density) >= 3:
+    if fd.spectral_density and len(fd.spectral_density) >= 3 and all(fd.spectral_density[c] for c in range(3)):
         dye_arrs = []
         for c in range(3):
-            d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=False)
+            d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=True)
             pk = max(float(np.max(d_arr)), 1e-6)
             dye_arrs.append(d_arr / pk)
         dye_mat = np.stack(dye_arrs, axis=0)
@@ -498,7 +505,7 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         ys = np.array(hd_density[c], dtype=np.float64)
         xs = np.array(hd_log_e[c], dtype=np.float64)
         target_y = float(ys[0]) + neutral_net_d
-        mid_gray_log_e.append(round(float(np.interp(target_y, ys, xs)), 4))
+        mid_gray_log_e.append(round(float(np.interp(target_y, np.maximum.accumulate(ys), xs)), 4))
 
     paper_id = sanitize_id(fd.name)
     return {
@@ -589,6 +596,12 @@ def main() -> int:
     args = parser.parse_args()
 
     selected_packs = {p.strip() for p in args.packs.split(",") if p.strip()}
+    unknown_packs = selected_packs - PACK_TITLES.keys()
+    if unknown_packs or not selected_packs:
+        parser.error(
+            f"unknown --packs key(s): {', '.join(sorted(unknown_packs)) or '(none given)'}; "
+            f"valid keys: {', '.join(PACK_TITLES)}"
+        )
     temp_clone: pathlib.Path | None = None
 
     try:

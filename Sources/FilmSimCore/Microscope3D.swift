@@ -283,7 +283,8 @@ extension FilmPipeline {
             totalCrystalsInPatch: totalInPatch,
             developedCrystalsInPatch: developedInPatch,
             wasCapped: wasCapped,
-            maxInstances: clampedMax,
+            // When capped, the limit actually hit is the allocated buffer capacity, not the requested maximum.
+            maxInstances: wasCapped ? allocCapacity : clampedMax,
             fovUm: clampedFovUm,
             isBW: isBW,
             stockID: stock.id,
