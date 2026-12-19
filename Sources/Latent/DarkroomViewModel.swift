@@ -125,6 +125,14 @@ private actor RenderWorker {
 
     func renderProxy(frameID: UUID, options: RenderOptions) throws -> ProxyRenderPayload? {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
+        // The full-res developed image is only reused by an export with identical options; once the proxy
+        // moves to other options, free it (up to ~680 MB) rather than hold it for a possible revert.
+        if cachedDevelopedOptions != options {
+            cachedDevelopedImage = nil
+            cachedDevelopedOptions = nil
+            cachedDevelopedFrameID = nil
+            cachedDevelopedAddonsRevision = nil
+        }
         let (afterTex, metrics) = try session.renderTexture(options: options)
         return ProxyRenderPayload(
             afterTex: SendableTexture(texture: afterTex),
@@ -449,7 +457,8 @@ final class DarkroomViewModel {
 
         for url in expanded {
             do {
-                let imported = try AddonLibrary.shared.importAddon(from: url)
+                // One registry reload for the whole batch happens in reloadAddons() below.
+                let imported = try AddonLibrary.shared.importAddon(from: url, reloadAfter: false)
                 switch imported {
                 case let .stock(profile, _):
                     stockCount += 1
@@ -723,7 +732,8 @@ final class DarkroomViewModel {
 
     private func bootstrapEngine() async {
         do {
-            let w = try RenderWorker()
+            // Built off the main actor: a cold Metal shader compile can take seconds.
+            let w = try await Task.detached(priority: .userInitiated) { try RenderWorker() }.value
             let ctx = w.context
             let info = await w.gpuInfo()
             self.worker = w

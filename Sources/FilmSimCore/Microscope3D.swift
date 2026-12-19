@@ -15,7 +15,13 @@ public struct Crystal3DInstance: Sendable {
 /// Extracted 3D cutaway crystal field + local exposure grid for a microscopic film patch.
 public final class Microscope3DData: @unchecked Sendable {
     public let instanceBuffer: MTLBuffer
+    /// Total instances written (developed + undeveloped).
     public let instanceCount: Int
+    /// Developed instances occupy `instanceBuffer[0 ..< developedInstanceCount]`.
+    public let developedInstanceCount: Int
+    /// Undeveloped instances occupy `instanceBuffer[undevelopedInstanceStart ..< undevelopedInstanceStart + undevelopedInstanceCount]`.
+    public let undevelopedInstanceStart: Int
+    public var undevelopedInstanceCount: Int { instanceCount - developedInstanceCount }
     public let totalCrystalsInPatch: UInt64
     public let developedCrystalsInPatch: UInt64
     public let wasCapped: Bool
@@ -37,6 +43,8 @@ public final class Microscope3DData: @unchecked Sendable {
     public init(
         instanceBuffer: MTLBuffer,
         instanceCount: Int,
+        developedInstanceCount: Int,
+        undevelopedInstanceStart: Int,
         totalCrystalsInPatch: UInt64,
         developedCrystalsInPatch: UInt64,
         wasCapped: Bool,
@@ -54,6 +62,8 @@ public final class Microscope3DData: @unchecked Sendable {
     ) {
         self.instanceBuffer = instanceBuffer
         self.instanceCount = instanceCount
+        self.developedInstanceCount = developedInstanceCount
+        self.undevelopedInstanceStart = undevelopedInstanceStart
         self.totalCrystalsInPatch = totalCrystalsInPatch
         self.developedCrystalsInPatch = developedCrystalsInPatch
         self.wasCapped = wasCapped
@@ -160,7 +170,7 @@ extension FilmPipeline {
             throw FilmPipelineError.bufferAllocationFailed
         }
 
-        var zeroStats: [UInt32] = [0, 0, 0, 0]
+        var zeroStats: [UInt32] = [0, 0, 0, 0, 0, 0]
         guard let statsBuf = context.device.makeBuffer(
             bytes: &zeroStats,
             length: zeroStats.count * MemoryLayout<UInt32>.stride,
@@ -258,8 +268,9 @@ extension FilmPipeline {
             throw FilmPipelineError.commandBufferFailed(err.localizedDescription)
         }
 
-        let statsPtr = statsBuf.contents().bindMemory(to: UInt32.self, capacity: 4)
+        let statsPtr = statsBuf.contents().bindMemory(to: UInt32.self, capacity: 6)
         let written = min(Int(statsPtr[0]), allocCapacity)
+        let developedWritten = min(Int(statsPtr[4]), written)
         let totalInPatch = UInt64(statsPtr[1])
         let developedInPatch = UInt64(statsPtr[2])
         let wasCapped = (statsPtr[3] != 0) || (totalInPatch > UInt64(allocCapacity))
@@ -280,6 +291,8 @@ extension FilmPipeline {
         return Microscope3DData(
             instanceBuffer: instBuf,
             instanceCount: written,
+            developedInstanceCount: developedWritten,
+            undevelopedInstanceStart: allocCapacity - (written - developedWritten),
             totalCrystalsInPatch: totalInPatch,
             developedCrystalsInPatch: developedInPatch,
             wasCapped: wasCapped,

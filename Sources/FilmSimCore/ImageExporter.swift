@@ -96,33 +96,33 @@ public enum ImageExporter {
     }
 
     private static func makeUInt16DisplayCGImage(_ image: LinearImage) throws -> CGImage {
-        let count = image.pixelCount
+        let width = image.width
         let useRec2020OETF = (image.colorSpace == .linearRec2020)
-        var encoded = [UInt16](repeating: 65535, count: count * 4)
-        encoded.withUnsafeMutableBufferPointer { dst in
-            image.pixels.withUnsafeBufferPointer { src in
-                if useRec2020OETF {
-                    for i in 0..<count {
-                        let base = i * 4
-                        dst[base] = toUInt16(bt2020OETF(src[base]))
-                        dst[base + 1] = toUInt16(bt2020OETF(src[base + 1]))
-                        dst[base + 2] = toUInt16(bt2020OETF(src[base + 2]))
-                        dst[base + 3] = 65535
-                    }
-                } else {
-                    for i in 0..<count {
-                        let base = i * 4
-                        dst[base] = toUInt16(srgbOETF(src[base]))
-                        dst[base + 1] = toUInt16(srgbOETF(src[base + 1]))
-                        dst[base + 2] = toUInt16(srgbOETF(src[base + 2]))
+        let bytesPerRow = width * 4 * MemoryLayout<UInt16>.size
+        // Encode straight into the buffer handed to CoreGraphics (no intermediate [UInt16] copy), one row per task.
+        var data = Data(count: bytesPerRow * image.height)
+        data.withUnsafeMutableBytes { raw in
+            image.pixels.withUnsafeBufferPointer { srcBuf in
+                // Rows write disjoint ranges of `dst`, so sharing the raw pointers across tasks is race-free.
+                nonisolated(unsafe) let dst = raw.bindMemory(to: UInt16.self).baseAddress!
+                nonisolated(unsafe) let src = srcBuf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: image.height) { y in
+                    let rowStart = y * width * 4
+                    for base in stride(from: rowStart, to: rowStart + width * 4, by: 4) {
+                        if useRec2020OETF {
+                            dst[base] = toUInt16(bt2020OETF(src[base]))
+                            dst[base + 1] = toUInt16(bt2020OETF(src[base + 1]))
+                            dst[base + 2] = toUInt16(bt2020OETF(src[base + 2]))
+                        } else {
+                            dst[base] = toUInt16(srgbOETF(src[base]))
+                            dst[base + 1] = toUInt16(srgbOETF(src[base + 1]))
+                            dst[base + 2] = toUInt16(srgbOETF(src[base + 2]))
+                        }
                         dst[base + 3] = 65535
                     }
                 }
             }
         }
-
-        let bytesPerRow = image.width * 4 * MemoryLayout<UInt16>.size
-        let data = encoded.withUnsafeBufferPointer { Data(buffer: $0) }
         guard let provider = CGDataProvider(data: data as CFData) else {
             throw ImageExporterError.cannotCreateImage
         }

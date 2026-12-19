@@ -92,6 +92,7 @@ private struct SpectralExposeUniforms {
     var lutRes: UInt32
     var pad0: UInt32 = 0
     var pad1: UInt32 = 0
+    var halfSensSum: SIMD4<Float>
 }
 
 private struct BlurUniforms {
@@ -200,6 +201,8 @@ struct PreparedStock {
     let rawHD: BakedHDTable
     let precompHD: BakedHDTable
     let readoutUniforms: ReadoutUniforms
+    let rawHDBuf: MTLBuffer
+    let precompHDBuf: MTLBuffer
     let negBaseDyeBuf: MTLBuffer
     let filterBuf: MTLBuffer
     let printBaseDyeBuf: MTLBuffer
@@ -230,6 +233,8 @@ public final class FilmPipeline: @unchecked Sendable {
 
     private let rgb2specTex: MTLTexture
     private let dummyLUT3DTex: MTLTexture
+    /// 1x1 placeholder bound to the halation slots of `combine_optics` when halation is off (never sampled).
+    private let dummyHaloTex: MTLTexture
 
     public init(context: MetalContext, addons: AddonLibrary = .shared) throws {
         self.context = context
@@ -251,6 +256,13 @@ public final class FilmPipeline: @unchecked Sendable {
 
         self.rgb2specTex = try FilmPipeline.uploadRGB2SpecTexture(device: context.device)
         self.dummyLUT3DTex = try FilmPipeline.makeDummyLUT3DTexture(device: context.device)
+        let haloDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
+        haloDesc.usage = [.shaderRead]
+        haloDesc.storageMode = .private
+        guard let haloTex = context.device.makeTexture(descriptor: haloDesc) else {
+            throw FilmPipelineError.textureAllocationFailed
+        }
+        self.dummyHaloTex = haloTex
     }
 
     private static func makeDummyLUT3DTexture(device: MTLDevice) throws -> MTLTexture {
@@ -410,6 +422,7 @@ public final class FilmPipeline: @unchecked Sendable {
         let (outTex, readoutMs) = try runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
             prepared: prepared,
+            scanContrast: options.scanContrast,
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -466,6 +479,7 @@ public final class FilmPipeline: @unchecked Sendable {
         let (outTex, readoutMs) = try runSpectralReadoutToTexture(
             densityTex: microDensityTex,
             prepared: prepared,
+            scanContrast: options.scanContrast,
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -979,7 +993,8 @@ public final class FilmPipeline: @unchecked Sendable {
             printInvLogERange: 1.0 / max(printHD.maxLogE - printHD.minLogE, 1e-6),
             scanBaseT: SIMD4<Float>(scanBaseT.x, scanBaseT.y, scanBaseT.z, 0),
             scanMidD: SIMD4<Float>(scanMidD.x, scanMidD.y, scanMidD.z, 0),
-            scanGamma: SIMD4<Float>(scanGamma.x, scanGamma.y, scanGamma.z, options.scanContrast),
+            // w (scan contrast) is set per readout in `runSpectralReadoutToTexture`, so it is not part of the stock cache.
+            scanGamma: SIMD4<Float>(scanGamma.x, scanGamma.y, scanGamma.z, 1.0),
             enlargerBalance: SIMD4<Float>(enlargerBal.x, enlargerBal.y, enlargerBal.z, paperWhiteNorm),
             printDMin: SIMD4<Float>(printHD.dMin[0], printHD.dMin[1], printHD.dMin[2], 0),
             xyzToWorkRow0: SIMD4<Float>(xyzToWork[0], xyzToWork[1], xyzToWork[2], 0),
@@ -996,9 +1011,12 @@ public final class FilmPipeline: @unchecked Sendable {
             rawHD: rawHD,
             precompHD: precompHD,
             readoutUniforms: readU,
-            negBaseDyeBuf: try makeBuffer(negBaseDye),
+            rawHDBuf: try makeBuffer(rawHD.values),
+            precompHDBuf: try makeBuffer(precompHD.values),
+            // The readout shader evaluates 10^-D as exp2(-D * log2(10)), so the dye tables are premultiplied.
+            negBaseDyeBuf: try makeBuffer(negBaseDye.map { $0 * FilmPipeline.log2Of10 }),
             filterBuf: try makeBuffer(filterOrPrintSens),
-            printBaseDyeBuf: try makeBuffer(printBaseDye),
+            printBaseDyeBuf: try makeBuffer(printBaseDye.map { $0 * FilmPipeline.log2Of10 }),
             viewCMFBuf: try makeBuffer(viewCMF),
             printHDBuf: try makeBuffer(printHD.values),
             probLUTBuf: try makeBuffer(probLUT),
@@ -1048,17 +1066,8 @@ public final class FilmPipeline: @unchecked Sendable {
         let scratchTexA = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let scratchTexB = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let expOpticsTex = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-        let densityTex = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-
-        let qBase = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-        let qTemp = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-        let qHalo1 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-        let qHalo2 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-        let qHalo3 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-
-        let sensBuf = try makeBuffer(sensWeighted)
-        let rawHDBuf = try makeBuffer(prepared.rawHD.values)
-        let precompHDBuf = try makeBuffer(prepared.precompHD.values)
+        // expRawTex is last read by combine_optics (or as the DIR blur scratch), so the final density reuses it.
+        let densityTex = expRawTex
 
         let pxPerMm = Float(max(w, h)) / options.gauge.longEdgeMm
         let mtfSigmaPx = stock.optics.mtfCoreSigmaMm * pxPerMm
@@ -1083,27 +1092,46 @@ public final class FilmPipeline: @unchecked Sendable {
             toP3Row2: SIMD4<Float>(toP3[6], toP3[7], toP3[8], 0),
             calGain: SIMD4<Float>(calGain.x, calGain.y, calGain.z, powf(2.0, options.exposureEV)),
             isBW: isBW,
-            lutRes: UInt32(SpectralTables.rgb2SpecResolution)
+            lutRes: UInt32(SpectralTables.rgb2SpecResolution),
+            halfSensSum: 0.5 * sensWeighted.reduce(SIMD4<Float>.zero, +)
         )
         enc.setComputePipelineState(spectralExposePSO)
         enc.setTexture(inTex, index: 0)
         enc.setTexture(expRawTex, index: 1)
         enc.setTexture(rgb2specTex, index: 2)
         enc.setBytes(&expU, length: MemoryLayout<SpectralExposeUniforms>.stride, index: 0)
-        enc.setBuffer(sensBuf, offset: 0, index: 1)
+        sensWeighted.withUnsafeBytes { ptr in
+            enc.setBytes(ptr.baseAddress!, length: ptr.count, index: 1)
+        }
         dispatch2D(encoder: enc, pso: spectralExposePSO, width: w, height: h)
 
         // Pass 2: Turbidity MTF + Halation
-        encodeSeparableBlur(encoder: enc, src: expRawTex, tmp: scratchTexA, dst: scratchTexB, sigmaPx: mtfSigmaPx, width: w, height: h)
+        let mtfTex = encodeSeparableBlur(encoder: enc, src: expRawTex, tmp: scratchTexA, dst: scratchTexB, sigmaPx: mtfSigmaPx, width: w, height: h)
+        // Quarter-res halation textures are only allocated when halation is active.
+        var haloTex1 = dummyHaloTex, haloTex2 = dummyHaloTex, haloTex3 = dummyHaloTex
         if useHalation {
+            let qBase = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qTemp = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo1 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo2 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo3 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+
             enc.setComputePipelineState(downsample4xPSO)
             enc.setTexture(expRawTex, index: 0)
             enc.setTexture(qBase, index: 1)
             dispatch2D(encoder: enc, pso: downsample4xPSO, width: qW, height: qH)
 
-            encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
-            encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloBaseSigmaQPx * sqrtf(2.0), width: qW, height: qH)
-            encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloBaseSigmaQPx * sqrtf(3.0), width: qW, height: qH)
+            // Bounces at sigma, sqrt(2)*sigma, sqrt(3)*sigma. For sigma >= 1 px the sampled Gaussian obeys the
+            // semigroup identity G_a * G_b == G_sqrt(a^2+b^2) to within ~exp(-2*pi^2*sigma^2), so each bounce is
+            // the previous one blurred again by sigma. Below 1 px that identity breaks down, so blur directly.
+            haloTex1 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
+            if haloBaseSigmaQPx >= 1.0 {
+                haloTex2 = encodeSeparableBlur(encoder: enc, src: haloTex1, tmp: qTemp, dst: qHalo2, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
+                haloTex3 = encodeSeparableBlur(encoder: enc, src: haloTex2, tmp: qTemp, dst: qHalo3, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
+            } else {
+                haloTex2 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloBaseSigmaQPx * sqrtf(2.0), width: qW, height: qH)
+                haloTex3 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloBaseSigmaQPx * sqrtf(3.0), width: qW, height: qH)
+            }
         }
 
         let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
@@ -1115,10 +1143,10 @@ public final class FilmPipeline: @unchecked Sendable {
         )
         enc.setComputePipelineState(combineOpticsPSO)
         enc.setTexture(expRawTex, index: 0)
-        enc.setTexture(scratchTexB, index: 1)
-        enc.setTexture(qHalo1, index: 2)
-        enc.setTexture(qHalo2, index: 3)
-        enc.setTexture(qHalo3, index: 4)
+        enc.setTexture(mtfTex, index: 1)
+        enc.setTexture(haloTex1, index: 2)
+        enc.setTexture(haloTex2, index: 3)
+        enc.setTexture(haloTex3, index: 4)
         enc.setTexture(expOpticsTex, index: 5)
         enc.setBytes(&combU, length: MemoryLayout<CombineOpticsUniforms>.stride, index: 0)
         dispatch2D(encoder: enc, pso: combineOpticsPSO, width: w, height: h)
@@ -1141,11 +1169,11 @@ public final class FilmPipeline: @unchecked Sendable {
             enc.setTexture(expOpticsTex, index: 0)
             enc.setTexture(scratchTexA, index: 1)
             enc.setBytes(&rawHDU, length: MemoryLayout<HDUniforms>.stride, index: 0)
-            enc.setBuffer(rawHDBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.rawHDBuf, offset: 0, index: 1)
             dispatch2D(encoder: enc, pso: hdInitialPSO, width: w, height: h)
 
             let dirSigmaPx = stock.dirCouplers.diffusionSigmaMm * pxPerMm
-            encodeSeparableBlur(encoder: enc, src: scratchTexA, tmp: expRawTex, dst: scratchTexB, sigmaPx: dirSigmaPx, width: w, height: h)
+            let dBlurTex = encodeSeparableBlur(encoder: enc, src: scratchTexA, tmp: expRawTex, dst: scratchTexB, sigmaPx: dirSigmaPx, width: w, height: h)
 
             var preHDU = rawHDU
             preHDU.minLogE = prepared.precompHD.minLogE
@@ -1154,17 +1182,17 @@ public final class FilmPipeline: @unchecked Sendable {
 
             enc.setComputePipelineState(hdDIRPSO)
             enc.setTexture(expOpticsTex, index: 0)
-            enc.setTexture(scratchTexB, index: 1)
+            enc.setTexture(dBlurTex, index: 1)
             enc.setTexture(densityTex, index: 2)
             enc.setBytes(&preHDU, length: MemoryLayout<HDUniforms>.stride, index: 0)
-            enc.setBuffer(precompHDBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.precompHDBuf, offset: 0, index: 1)
             dispatch2D(encoder: enc, pso: hdDIRPSO, width: w, height: h)
         } else {
             enc.setComputePipelineState(hdInitialPSO)
             enc.setTexture(expOpticsTex, index: 0)
             enc.setTexture(densityTex, index: 1)
             enc.setBytes(&rawHDU, length: MemoryLayout<HDUniforms>.stride, index: 0)
-            enc.setBuffer(rawHDBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.rawHDBuf, offset: 0, index: 1)
             dispatch2D(encoder: enc, pso: hdInitialPSO, width: w, height: h)
         }
 
@@ -1180,6 +1208,7 @@ public final class FilmPipeline: @unchecked Sendable {
     func runSpectralReadoutToTexture(
         densityTex: MTLTexture,
         prepared: PreparedStock,
+        scanContrast: Float,
         pixelFormat: MTLPixelFormat,
         storage: MTLStorageMode
     ) throws -> (texture: MTLTexture, gpuMs: Double) {
@@ -1198,6 +1227,7 @@ public final class FilmPipeline: @unchecked Sendable {
         }
 
         var readU = prepared.readoutUniforms
+        readU.scanGamma.w = scanContrast
         enc.setComputePipelineState(readoutPSO)
         enc.setTexture(densityTex, index: 0)
         enc.setTexture(outTex, index: 1)
@@ -1219,6 +1249,26 @@ public final class FilmPipeline: @unchecked Sendable {
         return (outTex, max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0))
     }
 
+    static let log2Of10 = Float(log2(10.0))
+
+    /// Largest blur radius whose weight table (`radius + 1` floats) still fits the 4 KB `setBytes` limit.
+    static let maxBlurRadius = 1023
+
+    /// Normalized Gaussian half-kernel `w[0...radius]` with `w[0] + 2 * sum(w[1...radius]) == 1`,
+    /// or `nil` when the blur is a no-op (`radius <= 0` or `sigma <= 1e-4`).
+    static func gaussianHalfKernel(sigmaPx: Float) -> [Float]? {
+        guard sigmaPx.isFinite, sigmaPx > 1e-4 else { return nil }
+        let radius = min(Int(ceilf(3.0 * sigmaPx)), maxBlurRadius)
+        guard radius > 0 else { return nil }
+        let invTwoSigma2 = -0.5 / (Double(sigmaPx) * Double(sigmaPx))
+        var w = (0...radius).map { k in exp(Double(k * k) * invTwoSigma2) }
+        let norm = 1.0 / (w[0] + 2.0 * w[1...].reduce(0, +))
+        for k in w.indices { w[k] *= norm }
+        return w.map { Float($0) }
+    }
+
+    /// Encodes a separable Gaussian blur of `src` into `dst` (via `tmp`) and returns the texture holding the result:
+    /// `dst`, or `src` itself when the blur is a no-op and both passes are skipped.
     private func encodeSeparableBlur(
         encoder: MTLComputeCommandEncoder,
         src: MTLTexture,
@@ -1227,21 +1277,27 @@ public final class FilmPipeline: @unchecked Sendable {
         sigmaPx: Float,
         width: Int,
         height: Int
-    ) {
-        let radius = min(Int32(ceilf(3.0 * sigmaPx)), 96)
-        var u = BlurUniforms(sigma: sigmaPx, radius: radius)
+    ) -> MTLTexture {
+        guard let weights = FilmPipeline.gaussianHalfKernel(sigmaPx: sigmaPx) else { return src }
+        var u = BlurUniforms(sigma: sigmaPx, radius: Int32(weights.count - 1))
+        let weightBytes = weights.count * MemoryLayout<Float>.stride
 
-        encoder.setComputePipelineState(blurHPSO)
-        encoder.setTexture(src, index: 0)
-        encoder.setTexture(tmp, index: 1)
-        encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
-        dispatch2D(encoder: encoder, pso: blurHPSO, width: width, height: height)
+        weights.withUnsafeBytes { wPtr in
+            encoder.setComputePipelineState(blurHPSO)
+            encoder.setTexture(src, index: 0)
+            encoder.setTexture(tmp, index: 1)
+            encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
+            encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
+            dispatch2D(encoder: encoder, pso: blurHPSO, width: width, height: height)
 
-        encoder.setComputePipelineState(blurVPSO)
-        encoder.setTexture(tmp, index: 0)
-        encoder.setTexture(dst, index: 1)
-        encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
-        dispatch2D(encoder: encoder, pso: blurVPSO, width: width, height: height)
+            encoder.setComputePipelineState(blurVPSO)
+            encoder.setTexture(tmp, index: 0)
+            encoder.setTexture(dst, index: 1)
+            encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
+            encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
+            dispatch2D(encoder: encoder, pso: blurVPSO, width: width, height: height)
+        }
+        return dst
     }
 
     private func makeTexture(
@@ -1286,11 +1342,12 @@ public final class FilmPipeline: @unchecked Sendable {
     func readback(_ texture: MTLTexture, width: Int, height: Int) -> [Float] {
         let bytesPerRow = width * 4 * MemoryLayout<Float>.size
         let region = MTLRegionMake2D(0, 0, width, height)
-        var outPixels = [Float](repeating: 0.0, count: width * height * 4)
-        outPixels.withUnsafeMutableBytes { ptr in
-            texture.getBytes(ptr.baseAddress!, bytesPerRow: bytesPerRow, from: region, mipmapLevel: 0)
+        let count = width * height * 4
+        // getBytes fills every element, so skip the zero fill.
+        return [Float](unsafeUninitializedCapacity: count) { buf, initializedCount in
+            texture.getBytes(buf.baseAddress!, bytesPerRow: bytesPerRow, from: region, mipmapLevel: 0)
+            initializedCount = count
         }
-        return outPixels
     }
 
     private func dispatch2D(encoder: MTLComputeCommandEncoder, pso: MTLComputePipelineState, width: Int, height: Int) {

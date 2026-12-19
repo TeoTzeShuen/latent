@@ -169,6 +169,22 @@ final class Microscope3DNSView: NSView {
     private var msaaColorTex: MTLTexture?
     private var depthTex: MTLTexture?
 
+    /// Inputs that fully determine the halation ray ribbons and the projected layer labels. While only the
+    /// animation clock advances (the camera is static), both are reused instead of rebuilt every frame.
+    private struct FrameGeometryKey: Equatable {
+        let data: ObjectIdentifier
+        let explode: Float
+        let viewProj: simd_float4x4
+        let eye: SIMD3<Float>
+        let boundsSize: CGSize
+        let showLabels: Bool
+    }
+    private var rayCacheKey: FrameGeometryKey?
+    private var rayBuffer: MTLBuffer?
+    private var rayVertexCount: Int = 0
+    private var labelCacheKey: FrameGeometryKey?
+    private var occlusionObserver: NSObjectProtocol?
+
     private let msaaSampleCount = 4
 
     // Scene state driven by SwiftUI representable
@@ -335,7 +351,8 @@ final class Microscope3DNSView: NSView {
     }
 
     func updateAnimationTimer() {
-        let shouldAnimate = showRays && window != nil && sceneData != nil
+        let isVisible = window?.occlusionState.contains(.visible) ?? false
+        let shouldAnimate = showRays && isVisible && sceneData != nil
         if shouldAnimate {
             if animTimer == nil {
                 animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
@@ -356,6 +373,26 @@ final class Microscope3DNSView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        if let window {
+            // Pause the 60 fps ray animation while the window is hidden, occluded, or minimized.
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.updateAnimationTimer()
+                    if self.window?.occlusionState.contains(.visible) == true {
+                        self.renderFrame()
+                    }
+                }
+            }
+        }
         updateDrawableSize()
         updateAnimationTimer()
         if window != nil {
@@ -400,6 +437,9 @@ final class Microscope3DNSView: NSView {
 
     private func rebuildAttachments(width: Int, height: Int) {
         guard let device = metalContext?.device else { return }
+        // The MSAA color is resolved into the drawable and depth is discarded at the end of the pass,
+        // so on Apple GPUs both can live in tile memory only.
+        let transientStorage: MTLStorageMode = device.supportsFamily(.apple1) ? .memoryless : .private
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: width,
@@ -408,7 +448,7 @@ final class Microscope3DNSView: NSView {
         )
         colorDesc.textureType = .type2DMultisample
         colorDesc.sampleCount = msaaSampleCount
-        colorDesc.storageMode = .private
+        colorDesc.storageMode = transientStorage
         colorDesc.usage = .renderTarget
         msaaColorTex = device.makeTexture(descriptor: colorDesc)
 
@@ -420,7 +460,7 @@ final class Microscope3DNSView: NSView {
         )
         depthDesc.textureType = .type2DMultisample
         depthDesc.sampleCount = msaaSampleCount
-        depthDesc.storageMode = .private
+        depthDesc.storageMode = transientStorage
         depthDesc.usage = .renderTarget
         depthTex = device.makeTexture(descriptor: depthDesc)
     }
@@ -1064,24 +1104,42 @@ final class Microscope3DNSView: NSView {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: opaqueBackSlabVertexCount)
             }
 
-            // 2. Instanced 3D Silver Halide Crystals (depth write ON)
-            if data.instanceCount > 0 {
+            // 2. Instanced 3D Silver Halide Crystals (depth write ON).
+            // Instances are partitioned (developed first, undeveloped at the back), so each range is drawn only
+            // when m3d_crystal_vert would show it: undeveloped needs showUndeveloped; developed is hidden only
+            // in the color Developed stage without showUndeveloped.
+            let drawDeveloped = data.developedInstanceCount > 0
+                && !(!data.isBW && stage == .developed && !showUndeveloped)
+            let drawUndeveloped = data.undevelopedInstanceCount > 0 && showUndeveloped
+            if drawDeveloped || drawUndeveloped {
                 enc.setRenderPipelineState(crystalPSO)
                 enc.setDepthStencilState(depthWriteState)
                 enc.setVertexBuffer(crystalMeshBuffer, offset: 0, index: 0)
                 enc.setVertexBuffer(data.instanceBuffer, offset: 0, index: 1)
                 enc.setVertexBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 2)
                 enc.setFragmentBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 2)
-                enc.drawPrimitives(
-                    type: .triangle,
-                    vertexStart: 0,
-                    vertexCount: crystalMeshVertexCount,
-                    instanceCount: data.instanceCount
-                )
+                if drawDeveloped {
+                    enc.drawPrimitives(
+                        type: .triangle,
+                        vertexStart: 0,
+                        vertexCount: crystalMeshVertexCount,
+                        instanceCount: data.developedInstanceCount,
+                        baseInstance: 0
+                    )
+                }
+                if drawUndeveloped {
+                    enc.drawPrimitives(
+                        type: .triangle,
+                        vertexStart: 0,
+                        vertexCount: crystalMeshVertexCount,
+                        instanceCount: data.undevelopedInstanceCount,
+                        baseInstance: data.undevelopedInstanceStart
+                    )
+                }
             }
 
-            // 3. Instanced Jarvis Dye Clouds (soft premultiplied alpha, depth read-only)
-            if data.instanceCount > 0 && !data.isBW && stage != .latent {
+            // 3. Instanced Jarvis Dye Clouds (soft premultiplied alpha, depth read-only); developed crystals only.
+            if data.developedInstanceCount > 0 && !data.isBW && stage != .latent {
                 enc.setRenderPipelineState(cloudPSO)
                 enc.setDepthStencilState(depthReadOnlyState)
                 enc.setVertexBuffer(data.instanceBuffer, offset: 0, index: 0)
@@ -1090,23 +1148,41 @@ final class Microscope3DNSView: NSView {
                     type: .triangle,
                     vertexStart: 0,
                     vertexCount: 6,
-                    instanceCount: data.instanceCount
+                    instanceCount: data.developedInstanceCount,
+                    baseInstance: 0
                 )
             }
 
-            // 4. Animated Halation Optical Rays (additive glow ribbons, depth read-only)
+            let geometryKey = FrameGeometryKey(
+                data: ObjectIdentifier(data),
+                explode: explode,
+                viewProj: viewProj,
+                eye: eye,
+                boundsSize: bounds.size,
+                showLabels: showLabels
+            )
+
+            // 4. Animated Halation Optical Rays (additive glow ribbons, depth read-only).
+            // The animation runs in the shader off uniforms.halation.w, so the ribbon geometry is only
+            // rebuilt when the camera or scene changes.
             if showRays {
-                let rayVerts = buildHalationRayRibbons(data: data, layout: layout, cameraPos: eye)
-                if !rayVerts.isEmpty {
+                if rayCacheKey != geometryKey {
+                    let rayVerts = buildHalationRayRibbons(data: data, layout: layout, cameraPos: eye)
+                    rayBuffer = rayVerts.isEmpty ? nil : context.device.makeBuffer(
+                        bytes: rayVerts,
+                        length: rayVerts.count * MemoryLayout<LineVertex>.stride,
+                        options: .storageModeShared
+                    )
+                    rayVertexCount = rayBuffer == nil ? 0 : rayVerts.count
+                    rayCacheKey = geometryKey
+                }
+                if let rayBuf = rayBuffer, rayVertexCount > 0 {
                     enc.setRenderPipelineState(rayPSO)
                     enc.setDepthStencilState(depthReadOnlyState)
-                    let byteLen = rayVerts.count * MemoryLayout<LineVertex>.stride
-                    if let rayBuf = context.device.makeBuffer(bytes: rayVerts, length: byteLen, options: .storageModeShared) {
-                        enc.setVertexBuffer(rayBuf, offset: 0, index: 0)
-                        enc.setVertexBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 1)
-                        enc.setFragmentBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 1)
-                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: rayVerts.count)
-                    }
+                    enc.setVertexBuffer(rayBuf, offset: 0, index: 0)
+                    enc.setVertexBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 1)
+                    enc.setFragmentBytes(&uniforms, length: MemoryLayout<Scene3DUniforms>.stride, index: 1)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: rayVertexCount)
                 }
             }
 
@@ -1130,8 +1206,12 @@ final class Microscope3DNSView: NSView {
                 enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: slabEdgesVertexCount)
             }
 
-            updateLayerLabels(viewProj: viewProj, halfFov: halfFov, layout: layout, data: data)
+            if labelCacheKey != geometryKey {
+                updateLayerLabels(viewProj: viewProj, halfFov: halfFov, layout: layout, data: data)
+                labelCacheKey = geometryKey
+            }
         } else {
+            labelCacheKey = nil
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             leaderShapeLayer.path = nil

@@ -392,6 +392,41 @@ import Testing
     #expect(microTex.width == 256 && microTex.height == 256)
     #expect(microMetrics.commandBufferCount == 2)
     #expect(microMetrics.simulatedCrystals > 100_000)
+
+    // Changing only scan contrast or readout reuses the cached stock, macro and grain density: one readout
+    // command buffer, and the result still matches a from-scratch render.
+    for changed in [
+        RenderOptions(stockID: "liminal_640t", readout: .scanner, exposureEV: 0.25, scanContrast: 1.3, grainMode: .fast, seed: 77),
+        RenderOptions(stockID: "liminal_640t", readout: .negative, exposureEV: 0.25, scanContrast: 1.3, grainMode: .fast, seed: 77)
+    ] {
+        let (ref2, _) = try pipeline.render(chart, options: changed)
+        let (sess2, _, metrics2) = try session.renderImageAndDisplayTexture(options: changed)
+        #expect(metrics2.commandBufferCount == 1)
+        #expect(metrics2.simulatedCrystals == metrics1.simulatedCrystals)
+        var diff2: Float = 0.0
+        for i in 0..<ref2.pixels.count {
+            diff2 = max(diff2, abs(ref2.pixels[i] - sess2.pixels[i]))
+        }
+        #expect(diff2 < 1e-5, "Cached-grain session render diverged by \(diff2) for \(changed.readout.rawValue)")
+    }
+}
+
+@Test func gaussianBlurKernelIsNormalizedAndBypassesZeroSigma() {
+    #expect(FilmPipeline.gaussianHalfKernel(sigmaPx: 0.0) == nil)
+    #expect(FilmPipeline.gaussianHalfKernel(sigmaPx: 1e-5) == nil)
+    #expect(FilmPipeline.gaussianHalfKernel(sigmaPx: .nan) == nil)
+    for sigma: Float in [0.3, 1.7, 12.0, 40.0, 500.0] {
+        guard let w = FilmPipeline.gaussianHalfKernel(sigmaPx: sigma) else {
+            Issue.record("Expected a kernel for sigma \(sigma)")
+            continue
+        }
+        #expect(w.count - 1 == min(Int(ceilf(3.0 * sigma)), FilmPipeline.maxBlurRadius))
+        let total = w[0] + 2.0 * w[1...].reduce(0, +)
+        #expect(abs(total - 1.0) < 1e-5)
+        #expect(zip(w, w.dropFirst()).allSatisfy { $0 >= $1 })
+    }
+    // Radii above 96 px (42 MP halation) are no longer truncated.
+    #expect(FilmPipeline.gaussianHalfKernel(sigmaPx: 40.0)!.count == 121)
 }
 
 @Test func chunkedCrystalRenderSupportsCancellation() throws {
@@ -482,6 +517,17 @@ import Testing
     #expect(liminal.hasRemjet == false)
     #expect(liminal.halationStrength.x > v3.halationStrength.x * 5.0)
     #expect(trix.isBW == true && trix.rayGridSamples.count == 25)
+
+    // Developed instances fill the front of the buffer, undeveloped ones the back, with no overlap.
+    let instances = v3.instanceBuffer.contents().bindMemory(
+        to: Crystal3DInstance.self, capacity: v3.instanceBuffer.length / MemoryLayout<Crystal3DInstance>.stride
+    )
+    #expect(v3.developedInstanceCount > 0 && v3.undevelopedInstanceCount > 0)
+    #expect(v3.developedInstanceCount <= v3.undevelopedInstanceStart)
+    #expect((0..<v3.developedInstanceCount).allSatisfy { instances[$0].developed == 1 })
+    #expect((v3.undevelopedInstanceStart..<(v3.undevelopedInstanceStart + v3.undevelopedInstanceCount)).allSatisfy {
+        instances[$0].developed == 0
+    })
 
     // Safety cap enforcement
     let capped = try session.extractMicroscope3D(

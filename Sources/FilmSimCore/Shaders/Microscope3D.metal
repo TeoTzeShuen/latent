@@ -57,6 +57,8 @@ struct Microscope3DRayGridUniforms {
 // [1] = totalCrystalsInPatch (uncapped physical count)
 // [2] = developedInPatch (uncapped physical developed count)
 // [3] = wasCapped (0 or 1)
+// [4] = developed instances written (stored from the front of the buffer)
+// [5] = undeveloped instances written (stored from the back of the buffer)
 
 inline float4 m3d_quatFromEuler(float yaw, float pitch, float roll) {
     float cy = cos(yaw * 0.5f), sy = sin(yaw * 0.5f);
@@ -147,6 +149,12 @@ kernel void m3d_extract_crystals(
             atomic_store_explicit(&stats[3], 1u, memory_order_relaxed);
             continue;
         }
+        // Partition the buffer so each draw only covers instances it can show: developed crystals fill
+        // [0, devCount), undeveloped ones fill (maxInstances - undevCount, maxInstances]. The cap above keeps
+        // devCount + undevCount <= maxInstances, so the two ranges never overlap.
+        uint slot = (isDev != 0u)
+            ? atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed)
+            : (u.maxInstances - 1u - atomic_fetch_add_explicit(&stats[5], 1u, memory_order_relaxed));
 
         // Vertical placement within channel layer: Fast near top (0.68..0.96), Mid (0.34..0.68), Slow near bottom (0.04..0.34).
         float subBandMin = (u.sublayer == 0u) ? 0.68f : ((u.sublayer == 1u) ? 0.34f : 0.04f);
@@ -165,7 +173,7 @@ kernel void m3d_extract_crystals(
         inst.sublayer = u.sublayer;
         inst.developed = isDev;
         inst.mass = clamp(areaMult, 0.25f, 2.5f);
-        outInstances[writeIdx] = inst;
+        outInstances[slot] = inst;
     }
 }
 

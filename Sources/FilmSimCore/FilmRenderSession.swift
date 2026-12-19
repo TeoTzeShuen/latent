@@ -9,7 +9,6 @@ public final class FilmRenderSession: @unchecked Sendable {
         let stockID: String
         let readout: ReadoutMode
         let enableDIR: Bool
-        let scanContrast: Float
         let addonsRevision: UInt64
     }
 
@@ -23,6 +22,14 @@ public final class FilmRenderSession: @unchecked Sendable {
         let addonsRevision: UInt64
     }
 
+    /// The post-grain density depends only on the macro density and the grain settings (not on readout or contrast).
+    private struct GrainCacheKey: Equatable {
+        let macro: MacroCacheKey
+        let grainMode: GrainMode
+        let grainScale: Float
+        let seed: UInt32
+    }
+
     public let pipeline: FilmPipeline
     public let width: Int
     public let height: Int
@@ -32,13 +39,15 @@ public final class FilmRenderSession: @unchecked Sendable {
     /// Linearly-filterable `.rgba16Float` copy of the input texture for Before/After `CAMetalLayer` presentation.
     public let beforeDisplayTexture: MTLTexture
 
-    /// Guards the four cache fields below; each key/value pair is always read and written together under it.
+    /// Guards the cache fields below; each key/value pair is always read and written together under it.
     /// Rendering work itself runs outside the lock.
     private let cacheLock = NSLock()
     private var cachedStockKey: StockCacheKey?
     private var cachedPrepared: PreparedStock?
     private var cachedMacroKey: MacroCacheKey?
     private var cachedMacroTex: MTLTexture?
+    private var cachedGrainKey: GrainCacheKey?
+    private var cachedGrain: (texture: MTLTexture, simulatedCrystals: UInt64)?
 
     public init(pipeline: FilmPipeline, image: LinearImage) throws {
         self.pipeline = pipeline
@@ -62,36 +71,25 @@ public final class FilmRenderSession: @unchecked Sendable {
         let (macroTex, macroGpuMs, ranMacro) = try getOrRunMacroDensity(prepared: prepared, options: options)
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
-        var totalGpuMs = macroGpuMs
-        var grainGpuMs = 0.0
-        var cmdCount = ranMacro ? 1 : 0
-        var simulatedCrystals: UInt64 = 0
-
-        let finalDensityTex: MTLTexture
-        let useGrain = FilmPipeline.shouldRunGrain(prepared: prepared, options: options)
-        if useGrain {
-            let grainResult = try pipeline.runGrainPass(
-                macroDensityTex: macroTex,
-                prepared: prepared,
-                options: options,
-                progress: progress,
-                isCancelled: isCancelled
-            )
-            finalDensityTex = grainResult.texture
-            grainGpuMs = grainResult.grainGpuMs
-            totalGpuMs += grainGpuMs
-            simulatedCrystals = grainResult.simulatedCrystals
-            cmdCount += grainResult.cmdCount
-        } else {
-            finalDensityTex = macroTex
-            progress?(1.0)
-        }
+        let grain = try getOrRunGrain(
+            macroTex: macroTex,
+            prepared: prepared,
+            options: options,
+            progress: progress,
+            isCancelled: isCancelled
+        )
+        let finalDensityTex = grain.texture
+        let grainGpuMs = grain.gpuMs
+        let simulatedCrystals = grain.simulatedCrystals
+        var totalGpuMs = macroGpuMs + grainGpuMs
+        var cmdCount = (ranMacro ? 1 : 0) + grain.cmdCount
 
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
         let (outTex, readoutMs) = try pipeline.runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
             prepared: prepared,
+            scanContrast: options.scanContrast,
             pixelFormat: .rgba16Float,
             storage: .private
         )
@@ -126,36 +124,25 @@ public final class FilmRenderSession: @unchecked Sendable {
         let (macroTex, macroGpuMs, ranMacro) = try getOrRunMacroDensity(prepared: prepared, options: options)
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
-        var totalGpuMs = macroGpuMs
-        var grainGpuMs = 0.0
-        var cmdCount = ranMacro ? 1 : 0
-        var simulatedCrystals: UInt64 = 0
-
-        let finalDensityTex: MTLTexture
-        let useGrain = FilmPipeline.shouldRunGrain(prepared: prepared, options: options)
-        if useGrain {
-            let grainResult = try pipeline.runGrainPass(
-                macroDensityTex: macroTex,
-                prepared: prepared,
-                options: options,
-                progress: progress,
-                isCancelled: isCancelled
-            )
-            finalDensityTex = grainResult.texture
-            grainGpuMs = grainResult.grainGpuMs
-            totalGpuMs += grainGpuMs
-            simulatedCrystals = grainResult.simulatedCrystals
-            cmdCount += grainResult.cmdCount
-        } else {
-            finalDensityTex = macroTex
-            progress?(1.0)
-        }
+        let grain = try getOrRunGrain(
+            macroTex: macroTex,
+            prepared: prepared,
+            options: options,
+            progress: progress,
+            isCancelled: isCancelled
+        )
+        let finalDensityTex = grain.texture
+        let grainGpuMs = grain.gpuMs
+        let simulatedCrystals = grain.simulatedCrystals
+        var totalGpuMs = macroGpuMs + grainGpuMs
+        var cmdCount = (ranMacro ? 1 : 0) + grain.cmdCount
 
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
         let (outTex32, readoutMs) = try pipeline.runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
             prepared: prepared,
+            scanContrast: options.scanContrast,
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -206,6 +193,7 @@ public final class FilmRenderSession: @unchecked Sendable {
         let (outTex, readoutMs) = try pipeline.runSpectralReadoutToTexture(
             densityTex: microDensityTex,
             prepared: prepared,
+            scanContrast: options.scanContrast,
             pixelFormat: .rgba16Float,
             storage: .private
         )
@@ -231,7 +219,6 @@ public final class FilmRenderSession: @unchecked Sendable {
             stockID: options.stockID,
             readout: options.readout,
             enableDIR: options.enableDIR,
-            scanContrast: options.scanContrast,
             addonsRevision: pipeline.addons.revision
         )
         let cached: PreparedStock? = cacheLock.withLock {
@@ -248,11 +235,8 @@ public final class FilmRenderSession: @unchecked Sendable {
         return prepared
     }
 
-    func getOrRunMacroDensity(
-        prepared: PreparedStock,
-        options: RenderOptions
-    ) throws -> (texture: MTLTexture, gpuMs: Double, ranMacro: Bool) {
-        let key = MacroCacheKey(
+    private func macroCacheKey(options: RenderOptions) -> MacroCacheKey {
+        MacroCacheKey(
             stockID: options.stockID,
             exposureEV: options.exposureEV,
             whiteBalanceKelvin: options.whiteBalanceKelvin,
@@ -261,6 +245,13 @@ public final class FilmRenderSession: @unchecked Sendable {
             enableDIR: options.enableDIR,
             addonsRevision: pipeline.addons.revision
         )
+    }
+
+    func getOrRunMacroDensity(
+        prepared: PreparedStock,
+        options: RenderOptions
+    ) throws -> (texture: MTLTexture, gpuMs: Double, ranMacro: Bool) {
+        let key = macroCacheKey(options: options)
         let cached: MTLTexture? = cacheLock.withLock {
             cachedMacroKey == key ? cachedMacroTex : nil
         }
@@ -278,5 +269,45 @@ public final class FilmRenderSession: @unchecked Sendable {
             cachedMacroTex = macroTex
         }
         return (macroTex, gpuMs, true)
+    }
+
+    /// Returns the post-grain density for `macroTex` (or `macroTex` itself when grain is off), reusing the cached
+    /// result when only readout or scan contrast changed.
+    private func getOrRunGrain(
+        macroTex: MTLTexture,
+        prepared: PreparedStock,
+        options: RenderOptions,
+        progress: ((Float) -> Void)?,
+        isCancelled: (() -> Bool)?
+    ) throws -> (texture: MTLTexture, gpuMs: Double, simulatedCrystals: UInt64, cmdCount: Int) {
+        guard FilmPipeline.shouldRunGrain(prepared: prepared, options: options) else {
+            progress?(1.0)
+            return (macroTex, 0.0, 0, 0)
+        }
+        let key = GrainCacheKey(
+            macro: macroCacheKey(options: options),
+            grainMode: options.grainMode,
+            grainScale: options.grainScale,
+            seed: options.seed
+        )
+        let cached = cacheLock.withLock {
+            cachedGrainKey == key ? cachedGrain : nil
+        }
+        if let cached {
+            progress?(1.0)
+            return (cached.texture, 0.0, cached.simulatedCrystals, 0)
+        }
+        let result = try pipeline.runGrainPass(
+            macroDensityTex: macroTex,
+            prepared: prepared,
+            options: options,
+            progress: progress,
+            isCancelled: isCancelled
+        )
+        cacheLock.withLock {
+            cachedGrainKey = key
+            cachedGrain = (result.texture, result.simulatedCrystals)
+        }
+        return (result.texture, result.grainGpuMs, result.simulatedCrystals, result.cmdCount)
     }
 }

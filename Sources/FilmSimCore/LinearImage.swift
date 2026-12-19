@@ -72,21 +72,25 @@ public struct LinearImage: Sendable {
         let dstW = max(1, Int((Double(width) * scale).rounded()))
         let dstH = max(1, Int((Double(height) * scale).rounded()))
 
-        // Pass 1: Horizontal area-box resample (width x height -> dstW x height)
+        // Pass 1: Horizontal area-box resample (width x height -> dstW x height).
+        // Rows are independent, so each row is resampled in parallel and read sequentially.
         var horiz = [Float](repeating: 0.0, count: dstW * height * 4)
         let xRatio = Double(width) / Double(dstW)
-        pixels.withUnsafeBufferPointer { src in
-            horiz.withUnsafeMutableBufferPointer { mid in
-                for dx in 0..<dstW {
-                    let fx0 = Double(dx) * xRatio
-                    let fx1 = min(Double(width), Double(dx + 1) * xRatio)
-                    let ix0 = Int(floor(fx0))
-                    let ix1 = min(width - 1, Int(ceil(fx1)) - 1)
-                    let invSpan = Float(1.0 / max(fx1 - fx0, 1e-9))
+        pixels.withUnsafeBufferPointer { srcBuf in
+            horiz.withUnsafeMutableBufferPointer { midBuf in
+                // Rows write disjoint ranges of `mid`, so sharing the raw pointers across tasks is race-free.
+                nonisolated(unsafe) let src = srcBuf.baseAddress!
+                nonisolated(unsafe) let mid = midBuf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: height) { y in
+                    let rowBase = y * width * 4
+                    for dx in 0..<dstW {
+                        let fx0 = Double(dx) * xRatio
+                        let fx1 = min(Double(width), Double(dx + 1) * xRatio)
+                        let ix0 = Int(floor(fx0))
+                        let ix1 = min(width - 1, Int(ceil(fx1)) - 1)
+                        let invSpan = Float(1.0 / max(fx1 - fx0, 1e-9))
 
-                    for y in 0..<height {
                         var r: Float = 0, g: Float = 0, b: Float = 0
-                        let rowBase = y * width * 4
                         for sx in ix0...ix1 {
                             let overlap = Float(min(Double(sx + 1), fx1) - max(Double(sx), fx0))
                             let idx = rowBase + sx * 4
@@ -104,12 +108,14 @@ public struct LinearImage: Sendable {
             }
         }
 
-        // Pass 2: Vertical area-box resample (dstW x height -> dstW x dstH)
+        // Pass 2: Vertical area-box resample (dstW x height -> dstW x dstH), one output row per iteration.
         var outPixels = [Float](repeating: 0.0, count: dstW * dstH * 4)
         let yRatio = Double(height) / Double(dstH)
-        horiz.withUnsafeBufferPointer { mid in
-            outPixels.withUnsafeMutableBufferPointer { dst in
-                for dy in 0..<dstH {
+        horiz.withUnsafeBufferPointer { midBuf in
+            outPixels.withUnsafeMutableBufferPointer { dstBuf in
+                nonisolated(unsafe) let mid = midBuf.baseAddress!
+                nonisolated(unsafe) let dst = dstBuf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: dstH) { dy in
                     let fy0 = Double(dy) * yRatio
                     let fy1 = min(Double(height), Double(dy + 1) * yRatio)
                     let iy0 = Int(floor(fy0))

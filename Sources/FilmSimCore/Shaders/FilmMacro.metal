@@ -13,6 +13,7 @@ struct SpectralExposeUniforms {
     uint lutRes;
     uint pad0;
     uint pad1;
+    float4 halfSensSum; // rgb = 0.5 * sum_i(sensWeighted[i]), the constant half of the reflectance integral
 };
 
 struct BlurUniforms {
@@ -145,19 +146,30 @@ kernel void spectral_expose(
     float3 c11 = rgb2spec.read(uint2(x1, y1), face).rgb;
     float3 c = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 
-    float3 E = float3(0.0f);
-    for (int i = 0; i < SPECTRAL_BANDS; ++i) {
-        float t = float(i) * (1.0f / 80.0f);
-        float p = fma(fma(c.x, t, c.y), t, c.z);
-        float refl = 0.5f + 0.5f * p * rsqrt(1.0f + p * p);
-        E = fma(float3(refl), sensWeighted[i].rgb, E);
+    // refl(lambda) = 0.5 + 0.5 * s(lambda), so sum(refl * w) = 0.5 * sum(w) + 0.5 * sum(s * w);
+    // the first term is a per-frame constant computed on the CPU.
+    float3 E;
+    if (u.isBW != 0) {
+        // B&W film has one layer: integrate only the channel that is used.
+        float sumS = 0.0f;
+        for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+            float t = float(i) * (1.0f / 80.0f);
+            float p = fma(fma(c.x, t, c.y), t, c.z);
+            sumS = fma(p * rsqrt(1.0f + p * p), sensWeighted[i].r, sumS);
+        }
+        E = float3(fma(0.5f, sumS, u.halfSensSum.r));
+    } else {
+        float3 sumS = float3(0.0f);
+        for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+            float t = float(i) * (1.0f / 80.0f);
+            float p = fma(fma(c.x, t, c.y), t, c.z);
+            sumS = fma(float3(p * rsqrt(1.0f + p * p)), sensWeighted[i].rgb, sumS);
+        }
+        E = fma(float3(0.5f), sumS, u.halfSensSum.rgb);
     }
 
     // Scale by 2*maxC (table solved for max channel = 0.5) and mid-gray calibration gain.
     E *= (2.0f * maxC) * u.calGain.rgb;
-    if (u.isBW != 0) {
-        E = float3(E.r);
-    }
     // Clamp below FP16 max (65504) so blur/halation stages never produce +Inf/NaN blotches.
     E = select(float3(0.0f), E, isfinite(E));
     E = clamp(E, float3(0.0f), float3(65000.0f));
@@ -191,10 +203,13 @@ kernel void box_downsample_4x(
     outTex.write(float4(acc * (1.0f / 16.0f), 1.0f), gid);
 }
 
+// Normalized Gaussian weights w[0...radius] (w[0] + 2*sum(w[1...radius]) == 1) are precomputed on the CPU.
+// Zero-radius blurs are bypassed on the CPU and never dispatched.
 kernel void separable_blur_h(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant BlurUniforms &u [[buffer(0)]],
+    constant float *weights [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int w = int(outTex.get_width());
@@ -202,29 +217,21 @@ kernel void separable_blur_h(
     if (int(gid.x) >= w || int(gid.y) >= h) {
         return;
     }
-    if (u.radius <= 0 || u.sigma <= 1e-4f) {
-        outTex.write(inTex.read(gid), gid);
-        return;
-    }
 
-    float invTwoSigma2 = -0.5f / (u.sigma * u.sigma);
-    float3 acc = inTex.read(gid).rgb;
-    float wSum = 1.0f;
-
+    float3 acc = inTex.read(gid).rgb * weights[0];
     for (int k = 1; k <= u.radius; ++k) {
-        float wt = exp(float(k * k) * invTwoSigma2);
         int xL = max(int(gid.x) - k, 0);
         int xR = min(int(gid.x) + k, w - 1);
-        acc += (inTex.read(uint2(xL, gid.y)).rgb + inTex.read(uint2(xR, gid.y)).rgb) * wt;
-        wSum += 2.0f * wt;
+        acc += (inTex.read(uint2(xL, gid.y)).rgb + inTex.read(uint2(xR, gid.y)).rgb) * weights[k];
     }
-    outTex.write(float4(acc / wSum, 1.0f), gid);
+    outTex.write(float4(acc, 1.0f), gid);
 }
 
 kernel void separable_blur_v(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant BlurUniforms &u [[buffer(0)]],
+    constant float *weights [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int w = int(outTex.get_width());
@@ -232,23 +239,14 @@ kernel void separable_blur_v(
     if (int(gid.x) >= w || int(gid.y) >= h) {
         return;
     }
-    if (u.radius <= 0 || u.sigma <= 1e-4f) {
-        outTex.write(inTex.read(gid), gid);
-        return;
-    }
 
-    float invTwoSigma2 = -0.5f / (u.sigma * u.sigma);
-    float3 acc = inTex.read(gid).rgb;
-    float wSum = 1.0f;
-
+    float3 acc = inTex.read(gid).rgb * weights[0];
     for (int k = 1; k <= u.radius; ++k) {
-        float wt = exp(float(k * k) * invTwoSigma2);
         int yT = max(int(gid.y) - k, 0);
         int yB = min(int(gid.y) + k, h - 1);
-        acc += (inTex.read(uint2(gid.x, yT)).rgb + inTex.read(uint2(gid.x, yB)).rgb) * wt;
-        wSum += 2.0f * wt;
+        acc += (inTex.read(uint2(gid.x, yT)).rgb + inTex.read(uint2(gid.x, yB)).rgb) * weights[k];
     }
-    outTex.write(float4(acc / wSum, 1.0f), gid);
+    outTex.write(float4(acc, 1.0f), gid);
 }
 
 kernel void combine_optics(
@@ -347,9 +345,10 @@ kernel void readout_spectral(
     texture2d<float, access::write> outTex [[texture(1)]],
     texture3d<float, access::sample> lut3d [[texture(2)]],
     constant ReadoutUniforms &u [[buffer(0)]],
-    constant float4 *negBaseDye [[buffer(1)]],   // 81: (base, dyeC, dyeM, dyeY)
+    // negBaseDye / printBaseDye are premultiplied by log2(10), so 10^-D == exp2(-D') below.
+    constant float4 *negBaseDye [[buffer(1)]],   // 81: log2(10) * (base, dyeC, dyeM, dyeY)
     constant float4 *filterOrPrintSens [[buffer(2)]], // 81: scanner filters OR enlarger*paperSens
-    constant float4 *printBaseDye [[buffer(3)]], // 81: (paperBase, pDyeC, pDyeM, pDyeY)
+    constant float4 *printBaseDye [[buffer(3)]], // 81: log2(10) * (paperBase, pDyeC, pDyeM, pDyeY)
     constant float4 *viewCMF [[buffer(4)]],      // 81: viewingD65 * cieXYZ
     constant float *printHD [[buffer(5)]],       // 3 * 512 print H&D table
     uint2 gid [[thread_position_in_grid]]
@@ -364,16 +363,25 @@ kernel void readout_spectral(
 
     if (u.mode == 0 || u.mode == 3) {
         // Virtual Scanner: integrate Beer-Lambert negative transmittance against RGB scanner channels.
-        float3 T = float3(0.0f);
-        for (int i = 0; i < SPECTRAL_BANDS; ++i) {
-            float4 bd = negBaseDye[i];
-            float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
-            float trans = exp(-2.302585093f * max(Dneg, 0.0f));
-            T = fma(float3(trans), filterOrPrintSens[i].rgb, T);
-        }
-        float3 Dscan = -log10(max(T / max(u.scanBaseT.rgb, float3(1e-7f)), float3(1e-7f)));
+        float3 Dscan;
         if (u.isBW != 0) {
-            Dscan = float3(Dscan.g);
+            // B&W: the single silver layer is read through the green channel only.
+            float Tg = 0.0f;
+            for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+                float4 bd = negBaseDye[i];
+                float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
+                Tg = fma(exp2(-max(Dneg, 0.0f)), filterOrPrintSens[i].g, Tg);
+            }
+            Dscan = float3(-log10(max(Tg / max(u.scanBaseT.g, 1e-7f), 1e-7f)));
+        } else {
+            float3 T = float3(0.0f);
+            for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+                float4 bd = negBaseDye[i];
+                float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
+                float trans = exp2(-max(Dneg, 0.0f));
+                T = fma(float3(trans), filterOrPrintSens[i].rgb, T);
+            }
+            Dscan = -log10(max(T / max(u.scanBaseT.rgb, float3(1e-7f)), float3(1e-7f)));
         }
         // Convert printing density above mid-gray into linear positive light.
         float3 expStops = ((Dscan - u.scanMidD.rgb) / max(u.scanGamma.rgb, float3(0.05f))) * u.scanGamma.w;
@@ -400,7 +408,7 @@ kernel void readout_spectral(
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float4 bd = negBaseDye[i];
             float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
-            float trans = exp(-2.302585093f * max(Dneg, 0.0f));
+            float trans = exp2(-max(Dneg, 0.0f));
             Epaper = fma(float3(trans), filterOrPrintSens[i].rgb, Epaper);
         }
         Epaper = max(Epaper * u.enlargerBalance.rgb, float3(1e-10f));
@@ -414,7 +422,7 @@ kernel void readout_spectral(
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float4 pbd = printBaseDye[i];
             float Dp = pbd.x + dpC * pbd.y + dpM * pbd.z + dpY * pbd.w;
-            float refl = exp(-2.302585093f * max(Dp, 0.0f));
+            float refl = exp2(-max(Dp, 0.0f));
             xyz = fma(float3(refl), viewCMF[i].xyz, xyz);
         }
         xyz *= u.enlargerBalance.w; // normalize paper white to Y = 1.0
@@ -434,7 +442,7 @@ kernel void readout_spectral(
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float4 bd = negBaseDye[i];
             float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
-            float trans = exp(-2.302585093f * max(Dneg, 0.0f));
+            float trans = exp2(-max(Dneg, 0.0f));
             xyz = fma(float3(trans), viewCMF[i].xyz, xyz);
         }
         outRGB = float3(

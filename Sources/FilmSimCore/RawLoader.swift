@@ -109,8 +109,8 @@ public enum RawLoader {
 
         let srcU16 = rawBytes.bindMemory(to: UInt16.self, capacity: sampleCount)
         let inv65535: Float = 1.0 / 65535.0
-        var rgba = [Float](repeating: 1.0, count: rgbaCount)
-        rgba.withUnsafeMutableBufferPointer { dst in
+        // Every element is written below, so skip the zero/one fill of a 194-678 MB buffer.
+        let rgba = [Float](unsafeUninitializedCapacity: rgbaCount) { dst, initializedCount in
             if colors == 1 {
                 for i in 0..<pixelCount {
                     let v = Float(srcU16[i]) * inv65535
@@ -130,6 +130,7 @@ public enum RawLoader {
                     dst[d + 3] = 1.0
                 }
             }
+            initializedCount = rgbaCount
         }
 
         return LinearImage(width: width, height: height, colorSpace: colorSpace, pixels: rgba)

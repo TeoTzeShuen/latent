@@ -480,9 +480,10 @@ public final class AddonLibrary: @unchecked Sendable {
     }
 
     /// Validates an add-on file (`.latentstock`, `.latentpaper`, `.latentrecipe`, `.cube`, or `.json`),
-    /// copies it into the user Add-ons folder, and reloads the registry.
+    /// copies it into the user Add-ons folder, and reloads the registry. Batch importers can pass
+    /// `reloadAfter: false` and call `reload()` once at the end instead of once per file.
     @discardableResult
-    public func importAddon(from sourceURL: URL) throws -> ImportedAddon {
+    public func importAddon(from sourceURL: URL, reloadAfter: Bool = true) throws -> ImportedAddon {
         try ensureDirectoriesExist()
         let ext = sourceURL.pathExtension.lowercased()
         let fm = FileManager.default
@@ -491,7 +492,7 @@ public final class AddonLibrary: @unchecked Sendable {
             let lut = try CubeLUT.load(from: sourceURL)
             let dest = lutsDirectory.appendingPathComponent("\(lut.id).cube")
             try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            reload()
+            if reloadAfter { reload() }
             return .lut(lut, dest)
         }
 
@@ -504,7 +505,7 @@ public final class AddonLibrary: @unchecked Sendable {
             try stock.validate()
             let dest = stocksDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(stock.id)).latentstock")
             try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            reload()
+            if reloadAfter { reload() }
             return .stock(stock, dest)
 
         case "latentpaper":
@@ -512,7 +513,7 @@ public final class AddonLibrary: @unchecked Sendable {
             try paper.validate()
             let dest = papersDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(paper.id)).latentpaper")
             try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            reload()
+            if reloadAfter { reload() }
             return .paper(paper, dest)
 
         case "latentrecipe":
@@ -520,7 +521,7 @@ public final class AddonLibrary: @unchecked Sendable {
             try recipe.validate()
             let dest = recipesDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(recipe.id)).latentrecipe")
             try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            reload()
+            if reloadAfter { reload() }
             return .recipe(recipe, dest)
 
         case "json":
@@ -533,21 +534,21 @@ public final class AddonLibrary: @unchecked Sendable {
                 try stock.validate()
                 let dest = stocksDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(stock.id)).latentstock")
                 try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                reload()
+                if reloadAfter { reload() }
                 return .stock(stock, dest)
             } else if obj["enlargerKelvin"] != nil && obj["hdLogE"] != nil {
                 let paper = try decoder.decode(PrintPaperProfile.self, from: data)
                 try paper.validate()
                 let dest = papersDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(paper.id)).latentpaper")
                 try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                reload()
+                if reloadAfter { reload() }
                 return .paper(paper, dest)
             } else if obj["stockID"] != nil && obj["readout"] != nil {
                 let recipe = try decoder.decode(DarkroomRecipe.self, from: data)
                 try recipe.validate()
                 let dest = recipesDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(recipe.id)).latentrecipe")
                 try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                reload()
+                if reloadAfter { reload() }
                 return .recipe(recipe, dest)
             } else {
                 throw AddonError.unrecognizedFormat(

@@ -337,12 +337,12 @@ kernel void crystal_tiled_develop(
                             if (wSum <= 1e-6f) continue;
                             float normMass = mass / wSum;
 
-                            for (int dy = -radSub; dy <= radSub; ++dy) {
-                                int sy = cySub + dy;
-                                if (sy < 0 || sy >= 32) continue;
-                                for (int dx = -radSub; dx <= radSub; ++dx) {
-                                    int sx = cxSub + dx;
-                                    if (sx < 0 || sx >= 32) continue;
+                            // Deposit pass: the normalization above spans the whole footprint, but only the
+                            // part inside the 32x32 grid is written.
+                            int sy0 = max(cySub - radSub, 0), sy1 = min(cySub + radSub, 31);
+                            int sx0 = max(cxSub - radSub, 0), sx1 = min(cxSub + radSub, 31);
+                            for (int sy = sy0; sy <= sy1; ++sy) {
+                                for (int sx = sx0; sx <= sx1; ++sx) {
                                     float distUm = length(float2(float(sx) - fx, float(sy) - fy)) * subPitchUm;
                                     if (distUm <= rc) {
                                         float wt = (u.isBW != 0u)
@@ -453,6 +453,14 @@ kernel void crystal_microscope(
                 for (int dx = -cellRad; dx <= cellRad; ++dx) {
                     int cx = cxCenter + dx;
                     int cy = cyCenter + dy;
+
+                    // Every crystal in this cell lies in [cx, cx+1) x [cy, cy+1) cells. If even the nearest point
+                    // of that square is beyond rCutMax, each crystal would fail the dist2 test below, so skip the
+                    // cell before its texture sample and Poisson draw. The 1e-3 margin keeps the test conservative
+                    // against rounding.
+                    float nearX = clamp(xUm, float(cx) * cellUm, float(cx + 1) * cellUm) - xUm;
+                    float nearY = clamp(yUm, float(cy) * cellUm, float(cy + 1) * cellUm) - yUm;
+                    if (nearX * nearX + nearY * nearY > rCutMax2 * 1.001f) continue;
 
                     // Sample macro density at the micro-cell center (matching crystal_tiled_develop)
                     // so individual clouds near sharp edges are never sliced in half.
