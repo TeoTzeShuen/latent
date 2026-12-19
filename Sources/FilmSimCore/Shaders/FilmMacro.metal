@@ -5,9 +5,9 @@ constant int SPECTRAL_BANDS = 81;
 constant int HD_LUT_RES = 512;
 
 struct SpectralExposeUniforms {
-    float4 toP3Row0;
-    float4 toP3Row1;
-    float4 toP3Row2;
+    float4 toRec2020Row0;
+    float4 toRec2020Row1;
+    float4 toRec2020Row2;
     float4 calGain;   // rgb = per-layer mid-gray calibration gain, w = base-irradiance calibration gain
     uint isBW;
     uint lutRes;
@@ -17,16 +17,18 @@ struct SpectralExposeUniforms {
 };
 
 struct BlurUniforms {
-    float sigma;
-    int radius;
+    float invDim; // 1.0 / width (H pass) or 1.0 / height (V pass)
+    int tapCount; // number of bilinear-folded tap pairs (or radius for RGB pass)
     int pad0;
     int pad1;
 };
 
 struct CombineOpticsUniforms {
-    float4 halationStrength; // rgb = per-layer reflection strength, w = mtfScatterWeight
+    float4 halationStrength; // rgb = per-layer reflection strength, w = unused
     float4 bounceWeights;    // xyz = normalized geometric bounce weights (b0, b1, b2), w = useHalation (0/1)
-    float4 invHaloGridSize;  // xy = 1.0 / (haloWidth * scale, haloHeight * scale)
+    float4 invHaloGridSize;  // xy = 1.0 / (haloW * scale, haloH * scale), zw = 1.0 / (flareW * scale, flareH * scale)
+    float4 mtfCoreWeights;   // rgb = per-channel Frieser core scatter weights, w = useFlare (0/1)
+    float4 mtfFlareWeights;  // rgb = per-channel Frieser wide turbidity flare weights
 };
 
 struct HDUniforms {
@@ -34,10 +36,16 @@ struct HDUniforms {
     float invLogERange;
     float midGrayLogE;
     uint isBW;
-    float4 dMin;
-    float4 dirRow0;
-    float4 dirRow1;
-    float4 dirRow2;
+    float4 dMin;             // xyz = dMin, w = damping omega (1.0 = full replace, <1 = mix(dPrev, dNew, omega))
+    float4 dirRow0;          // xyz = inter-layer row 0, w = hasInter (0/1)
+    float4 dirRow1;          // xyz = inter-layer row 1, w = hasIntra (0/1)
+    float4 dirRow2;          // xyz = inter-layer row 2, w = unused
+    float4 intraDiag;        // xyz = intra-layer Eberhard CSF diagonal [R, G, B]
+    float4 exhaustion;       // x = developer exhaustion strength [0..1], yzw = neutral mid-gray net density
+    float4 invGridSizes;     // xy = 1/(intraW*scale, intraH*scale), zw = 1/(macroW*scale, macroH*scale)
+    float4 rlfExponents;     // xyz = low-intensity Kron-Halm exponents [R, G, B], w = irradiance coupling alpha
+    float4 rlfTiming;        // x = lowTimeLog, y = lowRamp (0 = bypass), z = hiTimeLog, w = hiRamp (0 = bypass)
+    float4 rlfHighExponents; // xyz = high-intensity exponents [R, G, B]
 };
 
 struct ReadoutUniforms {
@@ -45,16 +53,17 @@ struct ReadoutUniforms {
     uint isBW;
     float printMinLogE;
     float printInvLogERange;
-    float4 scanBaseT;       // rgb = transmitted light through unexposed base
-    float4 scanMidD;        // rgb = mid-gray printing density above base
+    float4 scanBaseT;       // rgb = transmitted light through unexposed base, w = Callier Q-factor specularity [0..1]
+    float4 scanMidD;        // rgb = mid-gray printing density above base, w = useAdx16Matrix (0/1)
     float4 scanGamma;       // rgb = effective gamma slope for scanner inversion, w = contrast
     float4 enlargerBalance; // rgb = dichroic CMY enlarger gains, w = paperWhiteNorm
-    float4 printDMin;       // rgb = print paper D_min
+    float4 printDMin;       // rgb = print paper D_min, w = lutInputSpace (0=srgb, 1=cineonLog, 2=adx10, 3=linear)
     float4 xyzToWorkRow0;
     float4 xyzToWorkRow1;
     float4 xyzToWorkRow2;
     float4 lutDomainMin;    // xyz = DOMAIN_MIN, w = float(LUT_3D_SIZE)
     float4 lutDomainMax;    // xyz = DOMAIN_MAX, w = unused
+    float4 wcParams;        // x = isReflective (0/1), y = (1-r1)*(1-r2), z = r2, w = rSpec
 };
 
 inline float3 linearToSRGBTransfer(float3 c) {
@@ -100,14 +109,14 @@ kernel void spectral_expose(
     inRGB = select(float3(0.0f), inRGB, isfinite(inRGB));
     float3 rawRGB = clamp(inRGB, float3(-1e20f), float3(1e20f)) * u.exposureGain;
     rawRGB = select(float3(0.0f), rawRGB, isfinite(rawRGB));
-    float3 p3 = float3(
-        dot(u.toP3Row0.xyz, rawRGB),
-        dot(u.toP3Row1.xyz, rawRGB),
-        dot(u.toP3Row2.xyz, rawRGB)
+    float3 rec = float3(
+        dot(u.toRec2020Row0.xyz, rawRGB),
+        dot(u.toRec2020Row1.xyz, rawRGB),
+        dot(u.toRec2020Row2.xyz, rawRGB)
     );
-    p3 = max(select(float3(0.0f), p3, isfinite(p3)), float3(0.0f));
+    rec = max(select(float3(0.0f), rec, isfinite(rec)), float3(0.0f));
 
-    float maxC = max(p3.r, max(p3.g, p3.b));
+    float maxC = max(rec.r, max(rec.g, rec.b));
     if (maxC <= 1e-8f) {
         expTex.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
         return;
@@ -117,18 +126,18 @@ kernel void spectral_expose(
     uint face;
     float uCoord;
     float vCoord;
-    if (p3.r >= p3.g && p3.r >= p3.b) {
+    if (rec.r >= rec.g && rec.r >= rec.b) {
         face = 0;
-        uCoord = p3.g * invMax;
-        vCoord = p3.b * invMax;
-    } else if (p3.g >= p3.r && p3.g >= p3.b) {
+        uCoord = rec.g * invMax;
+        vCoord = rec.b * invMax;
+    } else if (rec.g >= rec.r && rec.g >= rec.b) {
         face = 1;
-        uCoord = p3.r * invMax;
-        vCoord = p3.b * invMax;
+        uCoord = rec.r * invMax;
+        vCoord = rec.b * invMax;
     } else {
         face = 2;
-        uCoord = p3.r * invMax;
-        vCoord = p3.g * invMax;
+        uCoord = rec.r * invMax;
+        vCoord = rec.g * invMax;
     }
 
     // Exact 4-tap FP32 bilinear lookup (works universally without requiring supports32BitFloatFiltering).
@@ -184,6 +193,28 @@ kernel void spectral_expose(
 // ---------------------------------------------------------------------------
 // 2. Separable Gaussian Blur & 4x Downsample (for MTF, Halation, DIR Diffusion)
 // ---------------------------------------------------------------------------
+kernel void box_downsample_2x(
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) {
+        return;
+    }
+    uint inW = inTex.get_width();
+    uint inH = inTex.get_height();
+    uint x0 = gid.x * 2;
+    uint y0 = gid.y * 2;
+    uint x1 = min(x0 + 1, inW - 1);
+    uint y1 = min(y0 + 1, inH - 1);
+
+    float4 acc = inTex.read(uint2(x0, y0))
+               + inTex.read(uint2(x1, y0))
+               + inTex.read(uint2(x0, y1))
+               + inTex.read(uint2(x1, y1));
+    outTex.write(acc * 0.25f, gid);
+}
+
 kernel void box_downsample_4x(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
@@ -208,35 +239,71 @@ kernel void box_downsample_4x(
     outTex.write(acc * (1.0f / 16.0f), gid);
 }
 
-// Normalized Gaussian weights w[0...radius] (w[0] + 2*sum(w[1...radius]) == 1) are precomputed on the CPU.
-// Zero-radius blurs are bypassed on the CPU and never dispatched.
+// Hardware bilinear tap-folded separable Gaussian blur:
+// taps[0] = (w0, 0), taps[1..tapCount] = (w_k + w_{k+1}, k + w_{k+1}/(w_k + w_{k+1})).
+// Cuts texture fetches nearly in half while staying mathematically identical (including boundaries).
 kernel void separable_blur_h(
-    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::sample> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant BlurUniforms &u [[buffer(0)]],
-    constant float *weights [[buffer(1)]],
+    constant float2 *taps [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    int w = int(outTex.get_width());
-    int h = int(outTex.get_height());
-    if (int(gid.x) >= w || int(gid.y) >= h) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) {
         return;
     }
 
-    float4 acc = inTex.read(gid) * weights[0];
-    for (int k = 1; k <= u.radius; ++k) {
-        int xL = max(int(gid.x) - k, 0);
-        int xR = min(int(gid.x) + k, w - 1);
-        acc += (inTex.read(uint2(xL, gid.y)) + inTex.read(uint2(xR, gid.y))) * weights[k];
+    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float invW = u.invDim;
+    float v = (float(gid.y) + 0.5f) / float(h);
+    float cx = float(gid.x) + 0.5f;
+
+    float4 acc = inTex.sample(linSampler, float2(cx * invW, v)) * taps[0].x;
+    for (int k = 1; k <= u.tapCount; ++k) {
+        float2 t = taps[k];
+        float4 sL = inTex.sample(linSampler, float2((cx - t.y) * invW, v));
+        float4 sR = inTex.sample(linSampler, float2((cx + t.y) * invW, v));
+        acc = fma(sL + sR, float4(t.x), acc);
     }
     outTex.write(acc, gid);
 }
 
 kernel void separable_blur_v(
+    texture2d<float, access::sample> inTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant BlurUniforms &u [[buffer(0)]],
+    constant float2 *taps [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float invH = u.invDim;
+    float uCoord = (float(gid.x) + 0.5f) / float(w);
+    float cy = float(gid.y) + 0.5f;
+
+    float4 acc = inTex.sample(linSampler, float2(uCoord, cy * invH)) * taps[0].x;
+    for (int k = 1; k <= u.tapCount; ++k) {
+        float2 t = taps[k];
+        float4 sT = inTex.sample(linSampler, float2(uCoord, (cy - t.y) * invH));
+        float4 sB = inTex.sample(linSampler, float2(uCoord, (cy + t.y) * invH));
+        acc = fma(sT + sB, float4(t.x), acc);
+    }
+    outTex.write(acc, gid);
+}
+
+// Per-channel [R, G, B, A] separable Gaussian blur for Frieser emulsion layer-depth scattering MTF.
+kernel void separable_blur_h_rgb(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
     constant BlurUniforms &u [[buffer(0)]],
-    constant float *weights [[buffer(1)]],
+    constant float4 *weights [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int w = int(outTex.get_width());
@@ -246,21 +313,44 @@ kernel void separable_blur_v(
     }
 
     float4 acc = inTex.read(gid) * weights[0];
-    for (int k = 1; k <= u.radius; ++k) {
+    for (int k = 1; k <= u.tapCount; ++k) {
+        int xL = max(int(gid.x) - k, 0);
+        int xR = min(int(gid.x) + k, w - 1);
+        acc = fma(inTex.read(uint2(xL, gid.y)) + inTex.read(uint2(xR, gid.y)), weights[k], acc);
+    }
+    outTex.write(acc, gid);
+}
+
+kernel void separable_blur_v_rgb(
+    texture2d<float, access::read> inTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant BlurUniforms &u [[buffer(0)]],
+    constant float4 *weights [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(outTex.get_width());
+    int h = int(outTex.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) {
+        return;
+    }
+
+    float4 acc = inTex.read(gid) * weights[0];
+    for (int k = 1; k <= u.tapCount; ++k) {
         int yT = max(int(gid.y) - k, 0);
         int yB = min(int(gid.y) + k, h - 1);
-        acc += (inTex.read(uint2(gid.x, yT)) + inTex.read(uint2(gid.x, yB))) * weights[k];
+        acc = fma(inTex.read(uint2(gid.x, yT)) + inTex.read(uint2(gid.x, yB)), weights[k], acc);
     }
     outTex.write(acc, gid);
 }
 
 kernel void combine_optics(
     texture2d<float, access::read> sharpTex [[texture(0)]],
-    texture2d<float, access::read> mtfTex [[texture(1)]],
+    texture2d<float, access::read> mtfCoreTex [[texture(1)]],
     texture2d<float, access::sample> halo1 [[texture(2)]],
     texture2d<float, access::sample> halo2 [[texture(3)]],
     texture2d<float, access::sample> halo3 [[texture(4)]],
     texture2d<float, access::write> outTex [[texture(5)]],
+    texture2d<float, access::sample> mtfFlareTex [[texture(6)]],
     constant CombineOpticsUniforms &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -270,12 +360,19 @@ kernel void combine_optics(
         return;
     }
 
+    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float3 sharp = sharpTex.read(gid).rgb;
-    float3 mtf = mtfTex.read(gid).rgb;
-    float3 exposed = mix(sharp, mtf, u.halationStrength.w);
+    float3 mtfCore = mtfCoreTex.read(gid).rgb;
+    float3 wCore = u.mtfCoreWeights.rgb;
+    float3 wFlare = (u.mtfCoreWeights.w > 0.5f) ? u.mtfFlareWeights.rgb : float3(0.0f);
+    float3 wSharp = max(float3(0.0f), float3(1.0f) - wCore - wFlare);
+    float3 exposed = sharp * wSharp + mtfCore * wCore;
+    if (u.mtfCoreWeights.w > 0.5f) {
+        float2 uvFlare = (float2(gid) + 0.5f) * u.invHaloGridSize.zw;
+        exposed += mtfFlareTex.sample(linSampler, uvFlare).rgb * wFlare;
+    }
 
     if (u.bounceWeights.w > 0.5f) {
-        constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 uv = (float2(gid) + 0.5f) * u.invHaloGridSize.xy;
         // Exact spectral base irradiance E_base (including Carey Lea yellow filter <500 nm absorption)
         // carried in the .a channel through downsample & multi-bounce Gaussian halation.
@@ -289,6 +386,23 @@ kernel void combine_optics(
     exposed = select(float3(0.0f), exposed, isfinite(exposed));
     exposed = clamp(exposed, float3(0.0f), float3(65000.0f));
     outTex.write(float4(exposed, 1.0f), gid);
+}
+
+inline float3 applyReciprocity(float3 logERel, constant HDUniforms &u) {
+    float3 loss = float3(0.0f);
+    if (u.rlfTiming.y > 0.0f) {
+        // Pixel-wise Kron-Halm low-intensity reciprocity failure: dimmer regions (logERel < 0) lose more exposure.
+        float3 xi = float3(u.rlfTiming.x) - u.rlfExponents.w * clamp(logERel, float3(-2.5f), float3(2.5f));
+        float3 softXi = 0.5f * (xi + sqrt(xi * xi + float3(0.04f)));
+        loss += u.rlfExponents.xyz * softXi * u.rlfTiming.y;
+    }
+    if (u.rlfTiming.w > 0.0f) {
+        // High-intensity reciprocity failure for microsecond flash/strobe exposures (< 1/10,000 s).
+        float3 hiXi = float3(u.rlfTiming.z) + 0.25f * clamp(logERel, float3(-2.5f), float3(2.5f));
+        float3 softHi = 0.5f * (hiXi + sqrt(hiXi * hiXi + float3(0.04f)));
+        loss += u.rlfHighExponents.xyz * softHi * u.rlfTiming.w;
+    }
+    return logERel - loss;
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +419,11 @@ kernel void hd_initial_density(
         return;
     }
     float3 E = max(expTex.read(gid).rgb, float3(1e-7f));
-    float3 logE = log10(E) + u.midGrayLogE;
+    float3 logERel = log10(E);
+    if (u.rlfTiming.y > 0.0f || u.rlfTiming.w > 0.0f) {
+        logERel = applyReciprocity(logERel, u);
+    }
+    float3 logE = logERel + u.midGrayLogE;
 
     float dR = max(0.0f, sampleHD(rawHD, 0, logE.r, u.minLogE, u.invLogERange) - u.dMin.r);
     float dG = (u.isBW != 0) ? 0.0f : max(0.0f, sampleHD(rawHD, 1, logE.g, u.minLogE, u.invLogERange) - u.dMin.g);
@@ -315,8 +433,11 @@ kernel void hd_initial_density(
 
 kernel void hd_dir_develop(
     texture2d<float, access::read> expTex [[texture(0)]],
-    texture2d<float, access::read> dBlurTex [[texture(1)]],
-    texture2d<float, access::write> densityTex [[texture(2)]],
+    texture2d<float, access::read> dInterTex [[texture(1)]],
+    texture2d<float, access::sample> dIntraTex [[texture(2)]],
+    texture2d<float, access::sample> dMacroTex [[texture(3)]],
+    texture2d<float, access::read> dPrevTex [[texture(4)]],
+    texture2d<float, access::write> densityTex [[texture(5)]],
     constant HDUniforms &u [[buffer(0)]],
     constant float *precompHD [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
@@ -325,20 +446,48 @@ kernel void hd_dir_develop(
         return;
     }
     float3 E = max(expTex.read(gid).rgb, float3(1e-7f));
-    float3 logE = log10(E) + u.midGrayLogE;
-    float3 dBlur = dBlurTex.read(gid).rgb;
+    float3 logERel = log10(E);
+    if (u.rlfTiming.y > 0.0f || u.rlfTiming.w > 0.0f) {
+        logERel = applyReciprocity(logERel, u);
+    }
+    float3 logE = logERel + u.midGrayLogE;
 
-    float3 inhib = float3(
-        dot(u.dirRow0.xyz, dBlur),
-        dot(u.dirRow1.xyz, dBlur),
-        dot(u.dirRow2.xyz, dBlur)
-    );
+    float3 inhib = float3(0.0f);
+    if (u.dirRow0.w > 0.5f) {
+        float3 dInter = dInterTex.read(gid).rgb;
+        inhib += float3(
+            dot(u.dirRow0.xyz, dInter),
+            dot(u.dirRow1.xyz, dInter),
+            dot(u.dirRow2.xyz, dInter)
+        );
+    }
+    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    if (u.dirRow1.w > 0.5f) {
+        float2 uvIntra = (float2(gid) + 0.5f) * u.invGridSizes.xy;
+        float3 dIntra = dIntraTex.sample(linSampler, uvIntra).rgb;
+        inhib += u.intraDiag.xyz * dIntra;
+    }
+    if (u.exhaustion.x > 1e-4f) {
+        float2 uvMacro = (float2(gid) + 0.5f) * u.invGridSizes.zw;
+        float3 dMacro = dMacroTex.sample(linSampler, uvMacro).rgb;
+        float3 excess = max(float3(0.0f), dMacro - u.exhaustion.yzw);
+        if (u.isBW != 0) {
+            inhib.r += u.exhaustion.x * 0.45f * excess.r;
+        } else {
+            inhib += u.exhaustion.x * 0.45f * excess;
+        }
+    }
     float3 logEeff = logE - inhib;
 
     float dR = max(0.0f, sampleHD(precompHD, 0, logEeff.r, u.minLogE, u.invLogERange) - u.dMin.r);
     float dG = (u.isBW != 0) ? 0.0f : max(0.0f, sampleHD(precompHD, 1, logEeff.g, u.minLogE, u.invLogERange) - u.dMin.g);
     float dB = (u.isBW != 0) ? 0.0f : max(0.0f, sampleHD(precompHD, 2, logEeff.b, u.minLogE, u.invLogERange) - u.dMin.b);
-    densityTex.write(float4(dR, dG, dB, 1.0f), gid);
+    float3 dNew = float3(dR, dG, dB);
+    float omega = u.dMin.w;
+    if (omega < 0.999f) {
+        dNew = mix(dPrevTex.read(gid).rgb, dNew, omega);
+    }
+    densityTex.write(float4(dNew, 1.0f), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +512,12 @@ kernel void readout_spectral(
 
     float3 d = densityTex.read(gid).rgb;
     d = max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
+    // B&W metallic silver Callier Q-factor specularity (condenser vs diffuser illumination):
+    // D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)], Q_max = 1.55, D_0 = 0.45.
+    if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
+        float d0 = d.x;
+        d.x = d0 * (1.0f + u.scanBaseT.w * 0.55f * (d0 / (d0 + 0.45f)));
+    }
     float3 outRGB = float3(0.0f);
 
     if (u.mode == 0 || u.mode == 3) {
@@ -387,23 +542,56 @@ kernel void readout_spectral(
             }
             Dscan = -log10(max(T / max(u.scanBaseT.rgb, float3(1e-7f)), float3(1e-7f)));
         }
+
+        // Delta printing density above neutral mid-gray (optionally decoupled through SMPTE ST 2065-3 ADX CDD->CID).
+        float3 deltaD = Dscan - u.scanMidD.rgb;
+        if (u.isBW == 0 && u.scanMidD.w > 0.5f) {
+            float3 cdd = deltaD * float3(1.00f, 0.92f, 0.95f);
+            deltaD = float3(
+                dot(float3(0.75573f, 0.22197f,  0.02230f), cdd),
+                dot(float3(0.05901f, 0.96928f, -0.02829f), cdd),
+                dot(float3(0.16134f, 0.07406f,  0.76460f), cdd)
+            );
+        }
+
         // Convert printing density above mid-gray into linear positive light.
-        float3 expStops = ((Dscan - u.scanMidD.rgb) / max(u.scanGamma.rgb, float3(0.05f))) * u.scanGamma.w;
+        float3 expStops = (deltaD / max(u.scanGamma.rgb, float3(0.05f))) * u.scanGamma.w;
         outRGB = 0.18f * exp(2.302585093f * clamp(expStops, float3(-6.0f), float3(4.0f)));
         // Smooth asymptotic scanner ceiling above ~0.95 to mimic scanner dynamic range gracefully
         // while keeping midtones/shadows completely linear.
         outRGB = outRGB / (1.0f + max(outRGB - 0.85f, float3(0.0f)) * 0.18f);
 
         if (u.mode == 3) {
-            // Apply 3D .cube print/scanner LUT in display-referred sRGB space with exact texel-center alignment.
-            float3 enc = linearToSRGBTransfer(clamp(outRGB, float3(0.0f), float3(1.0f)));
+            // Apply 3D .cube print/scanner LUT using the selected input encoding with exact texel-center alignment.
+            uint lutSpace = uint(u.printDMin.w + 0.5f);
+            float3 enc;
+            if (lutSpace == 1) {
+                // Kodak Cineon 10-bit Log printing density (black=95, mid-gray=470 at D=0.75, 0.002 D/code).
+                float3 dCineon = (Dscan - u.scanMidD.rgb) * u.scanGamma.w + float3(0.75f);
+                enc = clamp((float3(95.0f) + dCineon * 500.0f) * (1.0f / 1023.0f), float3(0.0f), float3(1.0f));
+            } else if (lutSpace == 2) {
+                // SMPTE ST 2065-3 ADX10 printing density encoding.
+                float3 adxScale = (u.isBW != 0) ? float3(1.0f) : float3(1.00f, 0.92f, 0.95f);
+                float3 dAdx = max((Dscan - u.scanMidD.rgb) * u.scanGamma.w + u.scanMidD.rgb, float3(0.0f));
+                enc = clamp(4.0f * (adxScale * (8000.0f / 65535.0f) * dAdx + float3(1520.0f / 65535.0f)), float3(0.0f), float3(1.0f));
+            } else if (lutSpace == 3) {
+                // Direct linear domain input.
+                enc = clamp(outRGB, u.lutDomainMin.xyz, u.lutDomainMax.xyz);
+            } else {
+                // Display-referred sRGB OETF (default).
+                enc = linearToSRGBTransfer(clamp(outRGB, float3(0.0f), float3(1.0f)));
+            }
             float3 domSpan = max(u.lutDomainMax.xyz - u.lutDomainMin.xyz, float3(1e-6f));
             float3 normCoord = clamp((enc - u.lutDomainMin.xyz) / domSpan, float3(0.0f), float3(1.0f));
             float lutN = max(u.lutDomainMin.w, 2.0f);
             float3 uvw = (normCoord * (lutN - 1.0f) + 0.5f) / lutN;
             constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
             float3 lutOut = lut3d.sample(lutSampler, uvw).rgb;
-            outRGB = srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
+            if (lutSpace == 3) {
+                outRGB = max(lutOut, float3(0.0f));
+            } else {
+                outRGB = srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
+            }
         }
     } else if (u.mode == 1) {
         // Physical Optical Print (Kodak 2383 / RA-4 Endura):
@@ -423,10 +611,20 @@ kernel void readout_spectral(
         float dpY = max(0.0f, sampleHD(printHD, 2, logEp.b, u.printMinLogE, u.printInvLogERange) - u.printDMin.b);
 
         float3 xyz = float3(0.0f);
+        bool isReflective = (u.wcParams.x > 0.5f);
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float4 pbd = printBaseDye[i];
-            float Dp = pbd.x + dpC * pbd.y + dpM * pbd.z + dpY * pbd.w;
-            float refl = exp2(-max(Dp, 0.0f));
+            float refl;
+            if (isReflective) {
+                // Williams & Clapper (1953) multiple internal reflection physics for reflective RA-4 paper:
+                // pbd.x = bare paper base reflectance R_g(lambda); pbd.yzw = 2 * log2(10) * dye_CMY(lambda).
+                float twoD = max(dpC * pbd.y + dpM * pbd.z + dpY * pbd.w, 0.0f);
+                float uRefl = pbd.x * exp2(-twoD);
+                refl = u.wcParams.w + (u.wcParams.y * uRefl) / max(1.0f - u.wcParams.z * uRefl, 1e-4f);
+            } else {
+                float Dp = pbd.x + dpC * pbd.y + dpM * pbd.z + dpY * pbd.w;
+                refl = exp2(-max(Dp, 0.0f));
+            }
             xyz = fma(float3(refl), viewCMF[i].xyz, xyz);
         }
         xyz *= u.enlargerBalance.w; // normalize paper white to Y = 1.0

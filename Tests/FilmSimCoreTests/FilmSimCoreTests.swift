@@ -2213,3 +2213,394 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         #expect(maxBlend > 1.01, "Expected LibRaw .blend headroom > 1.0 on clipped highlights, got \(maxBlend)")
     }
 }
+
+// MARK: - Phase 5 Tier P1 Physics Tests (5.6–5.10)
+
+@Test func williamsClapperReflectivePaperPhysics() throws {
+    let starter = makeStarterPackAddons()
+    let ra4 = try starter.printPaper(id: "ra4_endura")
+    let p2383 = try starter.printPaper(id: "kodak_2383")
+
+    #expect(ra4.resolvedMediaType == .reflectivePaper)
+    #expect(p2383.resolvedMediaType == .transmissivePrint)
+    let wc = try #require(ra4.williamsClapperParams)
+
+    // 1. Bare paper reflectance R_g(lambda) must be physical RC paper (~0.85..0.99).
+    let rg = wc.bareBaseReflectance(fromBaseDensity: ra4.baseDensity)
+    #expect(rg.count == Spectral.bandCount)
+    #expect(rg.allSatisfy { $0 > 0.70 && $0 <= 1.0 })
+
+    // 2. Analytical dye concentration inversion through Williams-Clapper reproduces Status A reflection H&D curves.
+    let integralHD = FilmStockLibrary.bakeHD(logE: ra4.hdLogE, density: ra4.hdDensity, resolution: 128)
+    let anaHD = FilmStockLibrary.bakeAnalyticalHD(
+        rawTable: integralHD,
+        baseDensity: ra4.baseDensity,
+        dyeDensity: ra4.dyeDensity,
+        statusFilters: Spectral.statusAFilters(),
+        williamsClapper: wc
+    )
+    let statusA = Spectral.statusAFilters()
+    let baseStatusA = Spectral.measureWilliamsClapperDensity(
+        baseDensity: ra4.baseDensity,
+        dyeDensity: ra4.dyeDensity,
+        concentrations: .zero,
+        filters: statusA,
+        params: wc
+    )
+    for idx in stride(from: 20, to: 110, by: 15) {
+        let logE = integralHD.minLogE + (integralHD.maxLogE - integralHD.minLogE) * Float(idx) / 127.0
+        let c = SIMD3<Double>(
+            Double(anaHD.sample(channel: 0, logE: logE)),
+            Double(anaHD.sample(channel: 1, logE: logE)),
+            Double(anaHD.sample(channel: 2, logE: logE))
+        )
+        let meas = Spectral.measureWilliamsClapperDensity(
+            baseDensity: ra4.baseDensity,
+            dyeDensity: ra4.dyeDensity,
+            concentrations: c,
+            filters: statusA,
+            params: wc
+        )
+        let targetNet = SIMD3<Double>(
+            Double(max(0.0, integralHD.sample(channel: 0, logE: logE) - integralHD.dMin[0])),
+            Double(max(0.0, integralHD.sample(channel: 1, logE: logE) - integralHD.dMin[1])),
+            Double(max(0.0, integralHD.sample(channel: 2, logE: logE) - integralHD.dMin[2]))
+        )
+        let measNet = meas - baseStatusA
+        #expect(abs(measNet.x - targetNet.x) < 0.015)
+        #expect(abs(measNet.y - targetNet.y) < 0.015)
+        #expect(abs(measNet.z - targetNet.z) < 0.015)
+    }
+
+    // 3. GPU render: neutral mid-gray stays balanced and deep blacks are not washed out to 0.04 Fresnel glare.
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: starter)
+    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+    let (grayOut, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "portra_400",
+        readout: .print(paperID: "ra4_endura"),
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let mGray = interiorStats(grayOut).mean
+    #expect(abs(mGray.x / max(mGray.y, 1e-4) - 1.0) < 0.06, "RA-4 neutral R/G imbalance: \(mGray)")
+    #expect(abs(mGray.z / max(mGray.y, 1e-4) - 1.0) < 0.06, "RA-4 neutral B/G imbalance: \(mGray)")
+
+    let black = makeUniformImage(width: 64, height: 64, value: 0.0005)
+    let (blackOut, _) = try pipeline.render(black, options: RenderOptions(
+        stockID: "portra_400",
+        readout: .print(paperID: "ra4_endura"),
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let mBlack = interiorStats(blackOut).mean
+    #expect(mBlack.y < 0.025, "Expected deep 45/0 specular-excluded RA-4 blacks < 0.025, got \(mBlack.y)")
+}
+
+@Test func rec2020RGB2SpecAndMeasuredIlluminantSPDs() throws {
+    // 1. Rec.2020 rgb2spec table loads cleanly and reconstructs interior & out-of-P3 Rec.2020 colors accurately.
+    let table = try Spectral.loadRGB2SpecRec2020Table()
+    let res = SpectralTables.rgb2SpecResolution
+    #expect(table.count == 3 * res * res * 4)
+
+    let xyzToRec = Spectral.xyzToWorkingMatrix(.linearRec2020)
+    let d65Y = zip(SpectralTables.cieD65, SpectralTables.cieY).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+    func evalRec2020(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
+        let maxC = max(rgb.x, max(rgb.y, rgb.z))
+        let inv = 1.0 / maxC
+        let face: Int
+        let u: Float
+        let v: Float
+        if rgb.x >= rgb.y && rgb.x >= rgb.z { face = 0; u = rgb.y * inv; v = rgb.z * inv }
+        else if rgb.y >= rgb.x && rgb.y >= rgb.z { face = 1; u = rgb.x * inv; v = rgb.z * inv }
+        else { face = 2; u = rgb.x * inv; v = rgb.y * inv }
+
+        let fx = u * Float(res - 1), fy = v * Float(res - 1)
+        let ix = min(Int(fx), res - 2), iy = min(Int(fy), res - 2)
+        let tx = fx - Float(ix), ty = fy - Float(iy)
+        func fetch(_ x: Int, _ y: Int) -> SIMD3<Float> {
+            let base = ((face * res + y) * res + x) * 4
+            return SIMD3<Float>(table[base], table[base + 1], table[base + 2])
+        }
+        let c0 = fetch(ix, iy) * (1 - tx) + fetch(ix + 1, iy) * tx
+        let c1 = fetch(ix, iy + 1) * (1 - tx) + fetch(ix + 1, iy + 1) * tx
+        let c = c0 * (1 - ty) + c1 * ty
+
+        var xyz = SIMD3<Double>(0, 0, 0)
+        for i in 0..<Spectral.bandCount {
+            let t = Double(i) / 80.0
+            let p = (Double(c.x) * t + Double(c.y)) * t + Double(c.z)
+            let refl = (0.5 + 0.5 * p / sqrt(1.0 + p * p)) * Double(2.0 * maxC)
+            #expect(refl >= 0.0)
+            let l = Double(SpectralTables.cieD65[i])
+            xyz.x += refl * l * Double(SpectralTables.cieX[i]) / d65Y
+            xyz.y += refl * l * Double(SpectralTables.cieY[i]) / d65Y
+            xyz.z += refl * l * Double(SpectralTables.cieZ[i]) / d65Y
+        }
+        return SIMD3<Float>(
+            Float(Double(xyzToRec[0]) * xyz.x + Double(xyzToRec[1]) * xyz.y + Double(xyzToRec[2]) * xyz.z),
+            Float(Double(xyzToRec[3]) * xyz.x + Double(xyzToRec[4]) * xyz.y + Double(xyzToRec[5]) * xyz.z),
+            Float(Double(xyzToRec[6]) * xyz.x + Double(xyzToRec[7]) * xyz.y + Double(xyzToRec[8]) * xyz.z)
+        )
+    }
+
+    for sample in [SIMD3<Float>(0.5, 0.5, 0.5), SIMD3<Float>(0.45, 0.15, 0.08), SIMD3<Float>(0.05, 0.48, 0.08), SIMD3<Float>(0.08, 0.35, 0.45)] {
+        let rec = evalRec2020(sample)
+        let err = max(abs(rec.x - sample.x), max(abs(rec.y - sample.y), abs(rec.z - sample.z)))
+        #expect(err < 0.005, "Rec.2020 rgb2spec round-trip error \(err) for \(sample) -> \(rec)")
+    }
+
+    // 2. All 8 measured CIE 15 lamp presets normalize to unit Y and produce distinct physical color casts.
+    for preset in SceneIlluminantPreset.allCases {
+        let spd = Spectral.illuminantSpectrum(preset: preset, kelvin: 5500, duv: nil)
+        #expect(spd.count == Spectral.bandCount)
+        #expect(spd.allSatisfy { $0.isFinite && $0 >= 0 })
+        let ySum = zip(spd, SpectralTables.cieY).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+        #expect(abs(ySum - 1.0) < 1e-3, "Preset \(preset) Y sum = \(ySum)")
+    }
+
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+    let (hpsOut, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "liminal_640t",
+        illuminantPreset: .highPressureSodium,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let (f11Out, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "liminal_640t",
+        illuminantPreset: .cieF11,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let hpsMean = interiorStats(hpsOut).mean
+    let f11Mean = interiorStats(f11Out).mean
+    #expect(hpsMean.x > hpsMean.z * 2.0, "High-Pressure Sodium must cast warm amber R >> B, got \(hpsMean)")
+    #expect(f11Mean.y > f11Mean.x * 0.9 && f11Mean.z > hpsMean.z * 1.5, "CIE F11 fluorescent must differ strongly from HPS: f11=\(f11Mean) hps=\(hpsMean)")
+}
+
+@Test func perChannelFrieserMTFEberhardCSFAndExhaustion() throws {
+    let starter = makeStarterPackAddons()
+    for id in ["liminal_640t", "vision3_500t", "portra_400"] {
+        let stock = try starter.stock(id: id)
+        let core = stock.optics.resolvedCoreSigmaMm
+        #expect(core.x > core.y && core.y > core.z, "Stock \(id) must have bottom-R > mid-G > top-B Frieser scatter: \(core)")
+        #expect(stock.dirCouplers.hasSeparateIntraDiffusion, "Stock \(id) must define wider intra-layer Eberhard diffusion")
+        #expect(stock.dirCouplers.resolvedIntraDiffusionSigmaMm > stock.dirCouplers.diffusionSigmaMm)
+    }
+
+    // Build a sharp 2400x64 vertical step edge on half-frame (24 mm -> 100 px/mm realistic photographic scale,
+    // so 10 um emulsion scatter ~ 1 px and 38 um Eberhard CSF ~ 3.8 px).
+    let w = 2400, h = 64
+    var pixels = [Float](repeating: 0.0, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let v: Float = (x >= w / 2) ? 0.72 : 0.04
+            let idx = (y * w + x) * 4
+            pixels[idx] = v; pixels[idx + 1] = v; pixels[idx + 2] = v; pixels[idx + 3] = 1.0
+        }
+    }
+    let edgeImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: starter)
+
+    // 1. With DIR off, bottom Red layer blurs wider across the step edge than top Blue layer.
+    let (noDIROut, _) = try pipeline.render(edgeImg, options: RenderOptions(
+        stockID: "liminal_640t",
+        halationScale: 0.0,
+        gauge: .halfFrame,
+        enableDIR: false,
+        grainMode: .none
+    ))
+    // Just inside the bright side (x = w/2 + 1), wider Red PSF bleeds more darkness than sharper Blue PSF -> B > R at edge.
+    let edgeIdx = ((h / 2) * w + (w / 2 + 1)) * 4
+    let farBrightIdx = ((h / 2) * w + (w - 64)) * 4
+    let rFrac = noDIROut.pixels[edgeIdx] / max(noDIROut.pixels[farBrightIdx], 1e-4)
+    let bFrac = noDIROut.pixels[edgeIdx + 2] / max(noDIROut.pixels[farBrightIdx + 2], 1e-4)
+    #expect(bFrac > rFrac + 0.005, "Top Blue layer must transition sharper than bottom Red layer: bFrac=\(bFrac) rFrac=\(rFrac)")
+
+    // 2. With 2-step Eberhard + DIR on: flat far regions match DIR-off closely (neutral conservation)
+    //    AND bright side near the edge exhibits >100% Eberhard acutance overshoot!
+    let (dirOut, _) = try pipeline.render(edgeImg, options: RenderOptions(
+        stockID: "liminal_640t",
+        halationScale: 0.0,
+        gauge: .halfFrame,
+        enableDIR: true,
+        grainMode: .none
+    ))
+    let flatDIR = dirOut.pixels[farBrightIdx + 1]
+    let flatNoDIR = noDIROut.pixels[farBrightIdx + 1]
+    #expect(abs(flatDIR - flatNoDIR) < 0.015, "2-step DIR precompensation must conserve flat neutral patches: dir=\(flatDIR) noDir=\(flatNoDIR)")
+
+    var peakNearEdge: Float = 0.0
+    for dx in 2...24 {
+        let idx = ((h / 2) * w + (w / 2 + dx)) * 4 + 1
+        peakNearEdge = max(peakNearEdge, dirOut.pixels[idx])
+    }
+    #expect(peakNearEdge > flatDIR * 1.015, "Expected >100% Eberhard edge overshoot near bright side of step edge: peak=\(peakNearEdge) flat=\(flatDIR)")
+
+    // 3. Macro developer exhaustion: 0.0 is identical; 0.85 pulls back broad highlights while preserving mid-gray.
+    let (exhZero, _) = try pipeline.render(edgeImg, options: RenderOptions(
+        stockID: "trix_400",
+        halationScale: 0.0,
+        gauge: .halfFrame,
+        developerExhaustion: 0.0,
+        grainMode: .none
+    ))
+    let (exhHigh, _) = try pipeline.render(edgeImg, options: RenderOptions(
+        stockID: "trix_400",
+        halationScale: 0.0,
+        gauge: .halfFrame,
+        developerExhaustion: 0.85,
+        grainMode: .none
+    ))
+    let (exhDefault, _) = try pipeline.render(edgeImg, options: RenderOptions(
+        stockID: "trix_400",
+        halationScale: 0.0,
+        gauge: .halfFrame,
+        grainMode: .none
+    ))
+    #expect(exhZero.pixels == exhDefault.pixels)
+    #expect(exhHigh.pixels[farBrightIdx + 1] < exhZero.pixels[farBrightIdx + 1] * 0.92,
+            "Developer exhaustion must compress broad highlights: exh=\(exhHigh.pixels[farBrightIdx + 1]) normal=\(exhZero.pixels[farBrightIdx + 1])")
+}
+
+@Test func kronHalmReciprocityAndKineticPushPull() throws {
+    let ctx = try MetalContext()
+    let starter = makeStarterPackAddons()
+    let pipeline = try FilmPipeline(context: ctx, addons: starter)
+
+    // Build a 2-zone image: left = shadow (0.03), right = highlight (0.72)
+    let w = 128, h = 64
+    var pixels = [Float](repeating: 0.0, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let v: Float = (x < w / 2) ? 0.03 : 0.72
+            let idx = (y * w + x) * 4
+            pixels[idx] = v; pixels[idx + 1] = v; pixels[idx + 2] = v; pixels[idx + 3] = 1.0
+        }
+    }
+    let twoZone = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
+
+    // 1. Daytime shutter (1/100 s) must bypass reciprocity identically.
+    let (refOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainMode: .none))
+    let (fastOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, shutterSeconds: 0.01, grainMode: .none))
+    #expect(fastOut.pixels == refOut.pixels)
+
+    // 2. Long exposure (30 s): darkens exposure, hits shadows harder than highlights, and creates color crossover.
+    let (longOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, shutterSeconds: 30.0, grainMode: .none))
+    let shIdx = (32 * w + 24) * 4
+    let hiIdx = (32 * w + 104) * 4
+    let shRatio = longOut.pixels[shIdx + 1] / max(refOut.pixels[shIdx + 1], 1e-5)
+    let hiRatio = longOut.pixels[hiIdx + 1] / max(refOut.pixels[hiIdx + 1], 1e-5)
+    #expect(hiRatio < 0.85, "30s exposure must suffer reciprocity exposure loss: hiRatio=\(hiRatio)")
+    #expect(shRatio < hiRatio * 0.92, "Pixel-wise Kron-Halm must hit shadows harder than highlights: shRatio=\(shRatio) hiRatio=\(hiRatio)")
+    // Color negative green exponent (0.14) < blue exponent (0.21) -> G/B rises on long exposure.
+    let refGB = refOut.pixels[hiIdx + 1] / max(refOut.pixels[hiIdx + 2], 1e-5)
+    let longGB = longOut.pixels[hiIdx + 1] / max(longOut.pixels[hiIdx + 2], 1e-5)
+    #expect(longGB > refGB * 1.05, "Expected per-channel reciprocity crossover G/B increase: ref=\(refGB) long=\(longGB)")
+
+    // 3. Kinetic Push (+2) / Pull (-1.5) + coupled grain radius growth.
+    let (pushOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, pushPullStops: 2.0, grainMode: .none))
+    let (pullOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, pushPullStops: -1.5, grainMode: .none))
+    let (normBW, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, pushPullStops: 0.0, grainMode: .none))
+    #expect(pushOut.pixels[hiIdx] > normBW.pixels[hiIdx] * 1.25, "Push +2 must raise highlight density/output")
+    #expect(pullOut.pixels[hiIdx] < normBW.pixels[hiIdx] * 0.85, "Pull -1.5 must lower highlight contrast/output")
+
+    let prepNorm = try pipeline.prepareStock(options: RenderOptions(stockID: "trix_400", pushPullStops: 0.0), colorSpace: .linearDisplayP3)
+    let prepPush = try pipeline.prepareStock(options: RenderOptions(stockID: "trix_400", pushPullStops: 2.0), colorSpace: .linearDisplayP3)
+    let gpNorm = FilmPipeline.resolveGrainParams(prepared: prepNorm, options: RenderOptions(stockID: "trix_400", pushPullStops: 0.0), filmWidth: 1000, filmHeight: 667, isFast: false)
+    let gpPush = FilmPipeline.resolveGrainParams(prepared: prepPush, options: RenderOptions(stockID: "trix_400", pushPullStops: 2.0), filmWidth: 1000, filmHeight: 667, isFast: false)
+    #expect(gpPush.cloudRadiusUm.x > gpNorm.cloudRadiusUm.x * 1.15, "Push +2 must grow grain cloud radius: norm=\(gpNorm.cloudRadiusUm.x) push=\(gpPush.cloudRadiusUm.x)")
+    #expect(gpPush.effectiveScale > gpNorm.effectiveScale * 1.10)
+}
+
+@Test func scannerProfilesCineonLogLUTAndCallierQFactor() throws {
+    // 1. SMPTE ST 2065-3 APD spectral sensitivities normalize to 1.0 and peak at 690 / 550 / 465 nm.
+    let apd = Spectral.smpteAPDFilters()
+    #expect(apd.count == 3)
+    let expectedPeaks = [690, 550, 465]
+    for ch in 0..<3 {
+        #expect(apd[ch].count == Spectral.bandCount)
+        let sum = apd[ch].reduce(0, +)
+        #expect(abs(sum - 1.0) < 1e-4)
+        let pkIdx = apd[ch].enumerated().max(by: { $0.element < $1.element })!.offset
+        let pkWl = Int(SpectralTables.minWavelengthNm) + pkIdx * Int(SpectralTables.stepWavelengthNm)
+        #expect(abs(pkWl - expectedPeaks[ch]) <= 5, "APD ch \(ch) peak \(pkWl) nm != \(expectedPeaks[ch]) nm")
+    }
+
+    let ctx = try MetalContext()
+    let starter = makeStarterPackAddons()
+    let pipeline = try FilmPipeline(context: ctx, addons: starter)
+    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+
+    // 2. All 4 scanner profiles preserve neutral 18% gray cleanly while differing on saturated hues.
+    for profile in ScannerProfile.allCases {
+        let (out, _) = try pipeline.render(gray, options: RenderOptions(
+            stockID: "liminal_640t",
+            halationScale: 0.0,
+            scannerProfile: profile,
+            grainMode: .none
+        ))
+        let m = interiorStats(out).mean
+        #expect(abs(m.x - 0.18) < 0.015 && abs(m.y - 0.18) < 0.015 && abs(m.z - 0.18) < 0.015,
+                "Scanner \(profile) failed neutral 18% gray: \(m)")
+    }
+    var redPixels = [Float](repeating: 0.0, count: 64 * 64 * 4)
+    for i in stride(from: 0, to: redPixels.count, by: 4) {
+        redPixels[i] = 0.55; redPixels[i + 1] = 0.08; redPixels[i + 2] = 0.06; redPixels[i + 3] = 1.0
+    }
+    let redImg = LinearImage(width: 64, height: 64, colorSpace: .linearDisplayP3, pixels: redPixels)
+    let (statusMRed, _) = try pipeline.render(redImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, scannerProfile: .statusM, grainMode: .none))
+    let (adxRed, _) = try pipeline.render(redImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, scannerProfile: .adx16, grainMode: .none))
+    let diffSMvsADX = simd_length(interiorStats(statusMRed).mean - interiorStats(adxRed).mean)
+    #expect(diffSMvsADX > 0.01, "Status M vs ADX16 must produce distinct chromatic separation on saturated red: diff=\(diffSMvsADX)")
+
+    // 3. 3D .cube LUT input spaces: .linear identity matches scanner; .cineonLog differs from .srgb on Cineon-encoded LUT.
+    let fm = FileManager.default
+    let tempAddons = fm.temporaryDirectory.appendingPathComponent("latent-lutspace-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tempAddons, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempAddons) }
+    let addons = AddonLibrary(userAddonsRoot: tempAddons)
+    let idURL = tempAddons.appendingPathComponent("id_test.cube")
+    try makeCubeText(title: "Identity", size: 8) { r, g, b in (r, g, b) }.write(to: idURL, atomically: true, encoding: .utf8)
+    _ = try addons.importAddon(from: idURL)
+
+    let lutPipe = try FilmPipeline(context: ctx, addons: addons)
+    let (scanGray, _) = try lutPipe.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, grainMode: .none))
+    let (linLUTGray, _) = try lutPipe.render(gray, options: RenderOptions(stockID: "liminal_640t", readout: .lut(id: "id_test"), halationScale: 0.0, lutInputSpace: .linear, grainMode: .none))
+    let (cinLUTGray, _) = try lutPipe.render(gray, options: RenderOptions(stockID: "liminal_640t", readout: .lut(id: "id_test"), halationScale: 0.0, lutInputSpace: .cineonLog, grainMode: .none))
+    let (adxLUTGray, _) = try lutPipe.render(gray, options: RenderOptions(stockID: "liminal_640t", readout: .lut(id: "id_test"), halationScale: 0.0, lutInputSpace: .adx10, grainMode: .none))
+    #expect(abs(interiorStats(linLUTGray).mean.y - interiorStats(scanGray).mean.y) < 0.005)
+    // CineonLog mid-gray is ~470/1023 = 0.4594 -> sRGB EOTF(~0.4594) ≈ 0.178, while ADX10 differs slightly.
+    #expect(abs(interiorStats(cinLUTGray).mean.y - 0.178) < 0.025, "CineonLog neutral midpoint expected ~0.178, got \(interiorStats(cinLUTGray).mean.y)")
+    #expect(interiorStats(adxLUTGray).mean.y > 0.05 && interiorStats(adxLUTGray).mean.y < 0.5)
+
+    // 4. B&W Callier Q-factor specularity: s=0 is byte-identical; s=1 anchors mid-gray and increases highlight/shadow contrast!
+    let w = 128, h = 64
+    var bwPixels = [Float](repeating: 0.0, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let v: Float = (x < 42) ? 0.04 : ((x < 86) ? 0.18 : 0.72)
+            let idx = (y * w + x) * 4
+            bwPixels[idx] = v; bwPixels[idx + 1] = v; bwPixels[idx + 2] = v; bwPixels[idx + 3] = 1.0
+        }
+    }
+    let bwStrip = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: bwPixels)
+    let (diffused, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, callierSpecularity: 0.0, grainMode: .none))
+    let (condenser, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, callierSpecularity: 1.0, grainMode: .none))
+    let shI = (32 * w + 20) * 4
+    let midI = (32 * w + 64) * 4
+    let hiI = (32 * w + 108) * 4
+    // Mid-gray remains tightly anchored while condenser deepens shadows and brightens highlights!
+    #expect(abs(condenser.pixels[midI] - diffused.pixels[midI]) < 0.015, "Callier mid-gray anchor drifted: diff=\(diffused.pixels[midI]) cond=\(condenser.pixels[midI])")
+    let diffRatio = diffused.pixels[hiI] / max(diffused.pixels[shI], 1e-5)
+    let condRatio = condenser.pixels[hiI] / max(condenser.pixels[shI], 1e-5)
+    #expect(condRatio > diffRatio * 1.4, "Condenser Callier Q-factor must increase B&W contrast ratio: diff=\(diffRatio) cond=\(condRatio)")
+
+    // Callier must have zero effect on dye-cloud color negatives.
+    let (colDiff, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, callierSpecularity: 0.0, grainMode: .none))
+    let (colCond, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, callierSpecularity: 1.0, grainMode: .none))
+    #expect(colDiff.pixels == colCond.pixels)
+}

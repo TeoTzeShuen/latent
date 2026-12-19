@@ -375,12 +375,25 @@ final class DarkroomViewModel {
             if !useNativeWB { onParameterChanged() }
         }
     }
+    var illuminantPreset: SceneIlluminantPreset = .blackbodyDaylight { didSet { onParameterChanged() } }
     var opticalFilter: OpticalFilter = .none { didSet { onParameterChanged() } }
     /// Optical print viewing illuminant Kelvin (`nil` = paper default, Bradford-adapted to D65).
     var viewingKelvin: Float? = nil { didSet { onParameterChanged() } }
     var scanContrast: Float = 1.0 { didSet { onParameterChanged() } }
     var halationScale: Float = 1.0 { didSet { onParameterChanged() } }
     var enableDIR: Bool = true { didSet { onParameterChanged() } }
+    var developerExhaustion: Float = 0.0 { didSet { onParameterChanged() } }
+    var useAutoShutter: Bool = true { didSet { onParameterChanged() } }
+    /// Manual long-exposure shutter time in seconds (used when `useAutoShutter == false`).
+    var manualShutterSeconds: Float = 1.0 {
+        didSet {
+            if !useAutoShutter { onParameterChanged() }
+        }
+    }
+    var pushPullStops: Float = 0.0 { didSet { onParameterChanged() } }
+    var scannerProfile: ScannerProfile = .statusM { didSet { onParameterChanged() } }
+    var lutInputSpace: CubeLUTInputSpace = .srgb { didSet { onParameterChanged() } }
+    var callierSpecularity: Float = 0.0 { didSet { onParameterChanged() } }
     var previewGrainMode: GrainMode = .fast { didSet { onParameterChanged() } }
     var grainScale: Float = 1.0 { didSet { onParameterChanged() } }
     var seed: UInt32 = 42 { didSet { onParameterChanged() } }
@@ -588,11 +601,23 @@ final class DarkroomViewModel {
                 manualKelvin = s.balancedKelvin
             }
         }
+        illuminantPreset = recipe.illuminantPreset ?? .blackbodyDaylight
         opticalFilter = recipe.opticalFilter ?? .none
         viewingKelvin = recipe.viewingKelvin
         scanContrast = recipe.scanContrast
         halationScale = recipe.halationScale
         enableDIR = recipe.enableDIR
+        developerExhaustion = recipe.developerExhaustion ?? 0.0
+        if let sh = recipe.shutterSeconds {
+            useAutoShutter = false
+            manualShutterSeconds = sh
+        } else {
+            useAutoShutter = true
+        }
+        pushPullStops = recipe.pushPullStops ?? 0.0
+        scannerProfile = recipe.scannerProfile ?? .statusM
+        lutInputSpace = recipe.lutInputSpace ?? .srgb
+        callierSpecularity = recipe.callierSpecularity ?? 0.0
         grainScale = recipe.grainScale
         if let s = recipe.seed {
             seed = s
@@ -636,11 +661,18 @@ final class DarkroomViewModel {
             exposureEV: exposureEV,
             whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
             whiteBalanceDuv: useNativeWB ? nil : (abs(manualDuv) > 1e-5 ? manualDuv : nil),
+            illuminantPreset: illuminantPreset == .blackbodyDaylight ? nil : illuminantPreset,
             opticalFilter: opticalFilter == .none ? nil : opticalFilter,
             viewingKelvin: viewingKelvin,
             scanContrast: scanContrast,
             halationScale: halationScale,
             enableDIR: enableDIR,
+            developerExhaustion: developerExhaustion > 1e-4 ? developerExhaustion : nil,
+            shutterSeconds: useAutoShutter ? nil : manualShutterSeconds,
+            pushPullStops: abs(pushPullStops) > 1e-4 ? pushPullStops : nil,
+            scannerProfile: scannerProfile == .statusM ? nil : scannerProfile,
+            lutInputSpace: lutInputSpace == .srgb ? nil : lutInputSpace,
+            callierSpecularity: callierSpecularity > 1e-4 ? callierSpecularity : nil,
             grainScale: grainScale,
             seed: seed
         )
@@ -703,11 +735,18 @@ final class DarkroomViewModel {
             exposureEV: exposureEV,
             whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
             whiteBalanceDuv: useNativeWB ? nil : (abs(manualDuv) > 1e-5 ? manualDuv : nil),
+            illuminantPreset: illuminantPreset,
             opticalFilter: opticalFilter,
             viewingKelvin: viewingKelvin,
             halationScale: halationScale,
             gauge: gauge,
             enableDIR: enableDIR,
+            developerExhaustion: developerExhaustion,
+            shutterSeconds: useAutoShutter ? nil : manualShutterSeconds,
+            pushPullStops: pushPullStops,
+            scannerProfile: scannerProfile,
+            lutInputSpace: lutInputSpace,
+            callierSpecularity: callierSpecularity,
             scanContrast: scanContrast,
             grainMode: previewGrainMode == .crystal ? .fast : previewGrainMode,
             grainScale: grainScale,
@@ -860,6 +899,7 @@ final class DarkroomViewModel {
     func applyRawAmbientWB() {
         guard let cct = activeMetadata.asShotKelvin else { return }
         suppressParameterRender = true
+        illuminantPreset = .blackbodyDaylight
         useNativeWB = false
         manualKelvin = min(max(cct, 2400.0), 10000.0)
         manualDuv = min(max(activeMetadata.asShotDuv ?? 0.0, -0.015), 0.015)

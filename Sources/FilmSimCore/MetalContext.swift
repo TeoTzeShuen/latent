@@ -47,6 +47,7 @@ public final class MetalContext: @unchecked Sendable {
     public let shaderCacheHit: Bool
 
     private let archiveLock = NSLock()
+    private static let globalArchiveIOLock = NSLock()
     private var archiveDirty: Bool = false
 
     /// Shared MSL utility fragments always prepended ahead of feature shaders so kernels in
@@ -96,24 +97,26 @@ public final class MetalContext: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: baseCacheDir, withIntermediateDirectories: true)
         let archiveURL = baseCacheDir.appendingPathComponent("pipelines-\(digest).metallib")
 
-        let exists = FileManager.default.fileExists(atPath: archiveURL.path)
         var archive: MTLBinaryArchive?
         var cacheHit = false
-        if exists {
-            let loadDesc = MTLBinaryArchiveDescriptor()
-            loadDesc.url = archiveURL
-            if let loaded = try? device.makeBinaryArchive(descriptor: loadDesc) {
-                archive = loaded
-                cacheHit = true
+        Self.globalArchiveIOLock.withLock {
+            let exists = FileManager.default.fileExists(atPath: archiveURL.path)
+            if exists {
+                let loadDesc = MTLBinaryArchiveDescriptor()
+                loadDesc.url = archiveURL
+                if let loaded = try? device.makeBinaryArchive(descriptor: loadDesc) {
+                    archive = loaded
+                    cacheHit = true
+                } else {
+                    // Existing archive is corrupt or incompatible — delete and recreate a clean archive.
+                    try? FileManager.default.removeItem(at: archiveURL)
+                    archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
+                    cacheHit = false
+                }
             } else {
-                // Existing archive is corrupt or incompatible — delete and recreate a clean archive.
-                try? FileManager.default.removeItem(at: archiveURL)
                 archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
                 cacheHit = false
             }
-        } else {
-            archive = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
-            cacheHit = false
         }
 
         self.device = device
@@ -144,20 +147,22 @@ public final class MetalContext: @unchecked Sendable {
 
     private func serializeArchiveLocked() {
         guard let archive = binaryArchive else { return }
-        let parentDir = cacheURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        let tmpURL = parentDir.appendingPathComponent(".tmp-\(UUID().uuidString)-\(cacheURL.lastPathComponent)")
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-        do {
-            try archive.serialize(to: tmpURL)
-            if FileManager.default.fileExists(atPath: cacheURL.path) {
-                _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: tmpURL)
-            } else {
-                try FileManager.default.moveItem(at: tmpURL, to: cacheURL)
+        Self.globalArchiveIOLock.withLock {
+            let parentDir = cacheURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let tmpURL = parentDir.appendingPathComponent(".tmp-\(UUID().uuidString)-\(cacheURL.lastPathComponent)")
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            do {
+                try archive.serialize(to: tmpURL)
+                if FileManager.default.fileExists(atPath: cacheURL.path) {
+                    _ = try FileManager.default.replaceItemAt(cacheURL, withItemAt: tmpURL)
+                } else {
+                    try FileManager.default.moveItem(at: tmpURL, to: cacheURL)
+                }
+                archiveDirty = false
+            } catch {
+                // Best-effort cache write; keep archiveDirty so a later flush can retry.
             }
-            archiveDirty = false
-        } catch {
-            // Best-effort cache write; keep archiveDirty so a later flush can retry.
         }
     }
 

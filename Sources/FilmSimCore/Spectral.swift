@@ -235,6 +235,27 @@ public enum Spectral {
         return tilted.map { Float($0 * invY) }
     }
 
+    /// Returns a normalized 81-band scene illuminant SPD for either a measured CIE 15 lamp preset
+    /// or the continuous Planckian/CIE D-series `(kelvin, duv)` model.
+    public static func illuminantSpectrum(
+        preset: SceneIlluminantPreset,
+        kelvin: Float,
+        duv: Float? = nil
+    ) -> [Float] {
+        switch preset {
+        case .blackbodyDaylight:
+            return illuminantSpectrum(kelvin: kelvin, duv: duv)
+        case .cieF2: return SpectralTables.cieF2
+        case .cieF7: return SpectralTables.cieF7
+        case .cieF11: return SpectralTables.cieF11
+        case .ledWarm: return SpectralTables.cieLedWarm
+        case .ledCool: return SpectralTables.cieLedCool
+        case .ledRGB: return SpectralTables.cieLedRGB
+        case .highPressureSodium: return SpectralTables.cieHighPressureSodium
+        case .metalHalide: return SpectralTables.cieMetalHalide
+        }
+    }
+
     /// Computes physical 81-band spectral transmittance for an on-lens optical conversion filter.
     /// Uses the Wien/Planck mired-shift transmission law plus amber gelatin UV cutoff (<405 nm) for Wratten 85/85B.
     public static func opticalFilterTransmittance(_ filter: OpticalFilter) -> [Float] {
@@ -377,6 +398,27 @@ public enum Spectral {
         [SpectralTables.statusARed, SpectralTables.statusAGreen, SpectralTables.statusABlue]
     }
 
+    /// SMPTE ST 2065-3 ACES Printing Density (APD) spectral sensitivities [R, G, B] (normalized to sum == 1).
+    public static func smpteAPDFilters() -> [[Float]] {
+        [SpectralTables.smpteAPDRed, SpectralTables.smpteAPDGreen, SpectralTables.smpteAPDBlue]
+    }
+
+    /// Callier Q-factor effective specular density for metallic silver B&W emulsions:
+    /// `D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)]` with `Q_max = 1.55`, `D_0 = 0.45`.
+    /// At `specularity = 0` (diffused), returns `d` unchanged.
+    @inline(__always)
+    public static func callierEffectiveDensity(_ d: Float, specularity s: Float) -> Float {
+        guard s > 1e-4 && d > 0 else { return d }
+        return d * (1.0 + s * 0.55 * (d / (d + 0.45)))
+    }
+
+    /// SMPTE ST 2065-3 Table 4 Channel-Dependent Density (CDD) to Channel-Independent Density (CID) matrix.
+    public static let adxCDDToCIDMatrix: [Float] = [
+        0.75573, 0.22197,  0.02230,
+        0.05901, 0.96928, -0.02829,
+        0.16134, 0.07406,  0.76460,
+    ]
+
     /// Evaluates integral densitometer densities `-log10(sum(W_k * 10^-max(D_base + sum c_j D_j, 0)))`.
     public static func measureIntegralDensity(
         baseDensity: [Float],
@@ -402,8 +444,41 @@ public enum Spectral {
         )
     }
 
-    /// Narrowband RGB scanner sensitivity filters (Status M-like Gaussian channels peaked at 640 / 540 / 450 nm).
-    public static func scannerFilterSpectra() -> [[Float]] {
+    /// Evaluates Williams & Clapper (1953) reflective integral densitometer densities for a reflective paper.
+    public static func measureWilliamsClapperDensity(
+        baseDensity: [Float],
+        dyeDensity: [[Float]],
+        concentrations c: SIMD3<Double>,
+        filters: [[Float]],
+        params: WilliamsClapperParams
+    ) -> SIMD3<Double> {
+        let rg = params.bareBaseReflectance(fromBaseDensity: baseDensity)
+        let a = Double(params.transmissionScale)
+        let r2 = Double(params.r2)
+        let rSpec = Double(params.rSpec)
+        var s = SIMD3<Double>(repeating: 0.0)
+        for i in 0..<bandCount {
+            let dSingle = max(
+                c.x * Double(dyeDensity[0][i])
+                    + c.y * Double(dyeDensity[1][i])
+                    + c.z * Double(dyeDensity[2][i]),
+                0.0
+            )
+            let u = Double(rg[i]) * pow(10.0, -2.0 * dSingle)
+            let refl = rSpec + (a * u) / max(1.0 - r2 * u, 1e-6)
+            s.x += Double(filters[0][i]) * refl
+            s.y += Double(filters[1][i]) * refl
+            s.z += Double(filters[2][i]) * refl
+        }
+        return SIMD3<Double>(
+            -log10(max(s.x, 1e-15)),
+            -log10(max(s.y, 1e-15)),
+            -log10(max(s.z, 1e-15))
+        )
+    }
+
+    /// Legacy synthetic Gaussian RGB scanner filters peaked at 640 / 540 / 450 nm (pre-5.10 baseline).
+    public static func legacyGaussianScannerFilters() -> [[Float]] {
         let peaks: [Float] = [640.0, 540.0, 450.0]
         let sigmas: [Float] = [20.0, 18.0, 18.0]
         return zip(peaks, sigmas).map { peak, sigma in
@@ -421,10 +496,31 @@ public enum Spectral {
         }
     }
 
+    /// Spectral scanner filter responsivities [R, G, B] for the selected `ScannerProfile`.
+    public static func scannerFilterSpectra(profile: ScannerProfile = .statusM) -> [[Float]] {
+        switch profile {
+        case .statusM:
+            return statusMFilters()
+        case .smpteAPD, .adx16:
+            return smpteAPDFilters()
+        case .legacyGaussian:
+            return legacyGaussianScannerFilters()
+        }
+    }
+
     /// Loads the bundled 32x32x3 Display P3 Jakob-Hanika polynomial-sigmoid lookup table (`3 * 32 * 32 * 4` floats).
     public static func loadRGB2SpecP3Table() throws -> [Float] {
+        try loadRGB2SpecTable(named: "rgb2spec_p3_\(SpectralTables.rgb2SpecResolution)")
+    }
+
+    /// Loads the bundled 32x32x3 ITU-R BT.2020 Jakob-Hanika polynomial-sigmoid lookup table (`3 * 32 * 32 * 4` floats),
+    /// eliminating out-of-P3 negative clipping across Display P3 and Rec.2020 gamuts.
+    public static func loadRGB2SpecRec2020Table() throws -> [Float] {
+        try loadRGB2SpecTable(named: "rgb2spec_rec2020_\(SpectralTables.rgb2SpecResolution)")
+    }
+
+    private static func loadRGB2SpecTable(named fileName: String) throws -> [Float] {
         let res = SpectralTables.rgb2SpecResolution
-        let fileName = "rgb2spec_p3_\(res)"
         guard let url = Bundle.module.url(forResource: fileName, withExtension: "bin", subdirectory: "Profiles") else {
             throw SpectralError.missingResource("\(fileName).bin")
         }
@@ -464,6 +560,18 @@ public enum Spectral {
             return matMul3(SpectralTables.xyzToP3, SpectralTables.srgbToXYZ)
         case .linearRec2020:
             return matMul3(SpectralTables.xyzToP3, SpectralTables.rec2020ToXYZ)
+        }
+    }
+
+    /// Row-major 3x3 matrix converting from `space` linear RGB to linear Rec.2020 RGB (for `rgb2spec_rec2020`).
+    public static func workingToRec2020Matrix(_ space: WorkingColorSpace) -> [Float] {
+        switch space {
+        case .linearRec2020:
+            return [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        case .linearSRGB:
+            return matMul3(SpectralTables.xyzToRec2020, SpectralTables.srgbToXYZ)
+        case .linearDisplayP3:
+            return matMul3(SpectralTables.xyzToRec2020, SpectralTables.p3ToXYZ)
         }
     }
 

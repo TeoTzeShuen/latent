@@ -779,6 +779,38 @@ private struct InspectorSidebar: View {
                     .frame(width: 165)
                 }
 
+                if model.readout.isScannerLike {
+                    HStack {
+                        Text("Scanner")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Scanner", selection: $model.scannerProfile) {
+                            ForEach(ScannerProfile.allCases, id: \.self) { sp in
+                                Text(sp.displayName).tag(sp)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
+                }
+
+                if case .lut = model.readout {
+                    HStack {
+                        Text("LUT Input")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("LUT Input", selection: $model.lutInputSpace) {
+                            ForEach(CubeLUTInputSpace.allCases, id: \.self) { sp in
+                                Text(sp.displayName).tag(sp)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
+                }
+
                 if case .print = model.readout {
                     HStack {
                         Text("Viewing Light")
@@ -796,6 +828,19 @@ private struct InspectorSidebar: View {
                         .labelsHidden()
                         .frame(width: 165)
                     }
+                }
+
+                if model.activeStock?.kind == .bwNegative {
+                    SliderRow(
+                        label: "Callier Q",
+                        valueText: model.callierSpecularity < 0.05
+                            ? "Diffused"
+                            : String(format: "%.0f%% Cond.", model.callierSpecularity * 100.0),
+                        value: $model.callierSpecularity,
+                        range: 0.0...1.0,
+                        step: 0.05,
+                        defaultValue: 0.0
+                    )
                 }
 
                 Picker("Gauge", selection: $model.gauge) {
@@ -888,31 +933,47 @@ private struct InspectorSidebar: View {
                     }
                 }
 
-                let wbLabel = (model.decodeMode == .physicalAmbient && model.activeFrame?.sourceURL != nil)
-                    ? "Auto Ambient Reference (D65)"
-                    : "Native Stock Balance (\(Int(model.activeStock?.balancedKelvin ?? 5500))K)"
-                Toggle(wbLabel, isOn: $model.useNativeWB)
-                    .font(.caption)
-                    .tint(DarkroomTheme.amber)
+                HStack {
+                    Text("Illuminant")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Illuminant", selection: $model.illuminantPreset) {
+                        ForEach(SceneIlluminantPreset.allCases, id: \.self) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 165)
+                }
 
-                if !model.useNativeWB {
-                    SliderRow(
-                        label: "Scene Light",
-                        valueText: "\(Int(model.manualKelvin)) K",
-                        value: $model.manualKelvin,
-                        range: 2400...10000,
-                        step: 50,
-                        defaultValue: model.activeStock?.balancedKelvin ?? 5500
-                    )
+                if model.illuminantPreset == .blackbodyDaylight {
+                    let wbLabel = (model.decodeMode == .physicalAmbient && model.activeFrame?.sourceURL != nil)
+                        ? "Auto Ambient Reference (D65)"
+                        : "Native Stock Balance (\(Int(model.activeStock?.balancedKelvin ?? 5500))K)"
+                    Toggle(wbLabel, isOn: $model.useNativeWB)
+                        .font(.caption)
+                        .tint(DarkroomTheme.amber)
 
-                    SliderRow(
-                        label: "Tint (Δuv)",
-                        valueText: String(format: "%+.4f", model.manualDuv),
-                        value: $model.manualDuv,
-                        range: -0.015...0.015,
-                        step: 0.0005,
-                        defaultValue: 0.0
-                    )
+                    if !model.useNativeWB {
+                        SliderRow(
+                            label: "Scene Light",
+                            valueText: "\(Int(model.manualKelvin)) K",
+                            value: $model.manualKelvin,
+                            range: 2400...10000,
+                            step: 50,
+                            defaultValue: model.activeStock?.balancedKelvin ?? 5500
+                        )
+
+                        SliderRow(
+                            label: "Tint (Δuv)",
+                            valueText: String(format: "%+.4f", model.manualDuv),
+                            value: $model.manualDuv,
+                            range: -0.015...0.015,
+                            step: 0.0005,
+                            defaultValue: 0.0
+                        )
+                    }
                 }
 
                 HStack {
@@ -958,6 +1019,46 @@ private struct InspectorSidebar: View {
                 Toggle("DIR Interlayer Couplers", isOn: $model.enableDIR)
                     .font(.caption)
                     .tint(DarkroomTheme.amber)
+
+                SliderRow(
+                    label: "Push / Pull",
+                    valueText: abs(model.pushPullStops) < 0.05 ? "Normal" : String(format: "%+.1f EV", model.pushPullStops),
+                    value: $model.pushPullStops,
+                    range: -2.0...3.0,
+                    step: 0.25,
+                    defaultValue: 0.0
+                )
+
+                SliderRow(
+                    label: "Dev Exhaustion",
+                    valueText: String(format: "%.0f%%", model.developerExhaustion * 100.0),
+                    value: $model.developerExhaustion,
+                    range: 0.0...1.0,
+                    step: 0.05,
+                    defaultValue: 0.0
+                )
+
+                let exifShutterLabel: String = {
+                    guard let s = model.activeMetadata.shutterSeconds, s > 0 else { return "Auto (EXIF)" }
+                    if s >= 0.5 { return String(format: "Auto (%.1fs)", s) }
+                    return String(format: "Auto (1/%ds)", max(1, Int((1.0 / s).rounded())))
+                }()
+                Toggle("Reciprocity: \(exifShutterLabel)", isOn: $model.useAutoShutter)
+                    .font(.caption)
+                    .tint(DarkroomTheme.amber)
+
+                if !model.useAutoShutter {
+                    SliderRow(
+                        label: "Shutter Time",
+                        valueText: model.manualShutterSeconds < 1.0
+                            ? String(format: "%.2f s", model.manualShutterSeconds)
+                            : String(format: "%.0f s", model.manualShutterSeconds),
+                        value: $model.manualShutterSeconds,
+                        range: 0.5...120.0,
+                        step: 0.5,
+                        defaultValue: 1.0
+                    )
+                }
             }
         }
     }

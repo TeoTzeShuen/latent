@@ -5,6 +5,47 @@ public enum FilmKind: String, Codable, Sendable {
     case bwNegative
 }
 
+/// Physical viewing / optical readout geometry of a print medium.
+public enum PrintMediaType: String, Codable, Sendable {
+    /// Transmissive projection print (e.g., Kodak Vision 2383 cinema release print).
+    case transmissivePrint
+    /// Reflective paper coated with dye-bearing gelatin over diffuse white base (e.g., RA-4 Endura),
+    /// evaluated with Williams & Clapper (1953) multiple internal reflection physics.
+    case reflectivePaper
+}
+
+/// Optical parameters for Williams & Clapper (1953) reflective print physics.
+public struct WilliamsClapperParams: Sendable, Equatable {
+    /// Air–gelatin first-surface Fresnel reflectance at 45° incidence (n ≈ 1.53 → ~0.044).
+    public var r1: Float
+    /// Diffuse internal reflectance at the gelatin–air boundary including TIR (n ≈ 1.53 → ~0.600).
+    public var r2: Float
+    /// Fraction of first-surface specular reflection entering the viewer/densitometer (0.0 for 45°/0° glossy exclusion).
+    public var specularFraction: Float
+
+    public init(r1: Float = 0.044, r2: Float = 0.600, specularFraction: Float = 0.0) {
+        self.r1 = r1
+        self.r2 = r2
+        self.specularFraction = specularFraction
+    }
+
+    public var rSpec: Float { r1 * specularFraction }
+    public var transmissionScale: Float { (1.0 - r1) * (1.0 - r2) }
+
+    /// Solves the bare diffuse paper-base reflectance `R_g(λ)` so unexposed paper (`T = 1`)
+    /// reproduces `10^-baseDensity[i]` under Williams–Clapper multiple internal reflection.
+    public func bareBaseReflectance(fromBaseDensity baseDensity: [Float]) -> [Float] {
+        let a = Double(transmissionScale)
+        let r2d = Double(r2)
+        let rSpecD = Double(rSpec)
+        return baseDensity.map { d in
+            let r0 = max(pow(10.0, -max(Double(d), 0.0)) - rSpecD, 1e-6)
+            let rg = r0 / max(a + r2d * r0, 1e-9)
+            return Float(min(max(rg, 1e-6), 0.995))
+        }
+    }
+}
+
 /// Physical on-lens color-conversion / light-balancing optical filter baked spectrally into `sensWeighted[81]`.
 public enum OpticalFilter: String, Codable, Sendable, CaseIterable {
     case none = "none"
@@ -39,6 +80,93 @@ public enum OpticalFilter: String, Codable, Sendable, CaseIterable {
         case .wratten80A: return -131.0
         case .wratten81EF: return 52.0
         case .wratten82C: return -45.0
+        }
+    }
+}
+
+/// Measured CIE 15:2018 scene illuminant SPD presets baked directly into `sensWeighted[81]` (0 ms GPU).
+public enum SceneIlluminantPreset: String, Codable, Sendable, CaseIterable {
+    /// Continuous Planckian blackbody / CIE D-series controlled by Kelvin & Δuv (default).
+    case blackbodyDaylight = "auto"
+    /// CIE FL2: Cool White Fluorescent (~4230 K).
+    case cieF2 = "f2"
+    /// CIE FL7: Broadband Daylight Fluorescent (~6500 K).
+    case cieF7 = "f7"
+    /// CIE FL11: Narrow Tri-Band Fluorescent (~4000 K, classic cinema green-spike tint).
+    case cieF11 = "f11"
+    /// CIE LED-B1: Warm Phosphor White LED (~2733 K).
+    case ledWarm = "led_warm"
+    /// CIE LED-B4: Cool Phosphor White LED (~4070 K).
+    case ledCool = "led_cool"
+    /// CIE LED-RGB1: Narrowband RGB LED (~2840 K).
+    case ledRGB = "led_rgb"
+    /// CIE HP1: High-Pressure Sodium streetlamp (~1959 K).
+    case highPressureSodium = "hps"
+    /// CIE HP4: Metal Halide arc discharge (~4000 K).
+    case metalHalide = "metal_halide"
+
+    public var displayName: String {
+        switch self {
+        case .blackbodyDaylight: return "Kelvin / Daylight"
+        case .cieF2: return "CIE F2 Fluorescent (4230K)"
+        case .cieF7: return "CIE F7 Daylight Fluor (6500K)"
+        case .cieF11: return "CIE F11 Tri-Band Fluor (4000K)"
+        case .ledWarm: return "Warm Phosphor LED (2730K)"
+        case .ledCool: return "Cool Phosphor LED (4070K)"
+        case .ledRGB: return "RGB Narrowband LED"
+        case .highPressureSodium: return "High-Pressure Sodium (1960K)"
+        case .metalHalide: return "Metal Halide Arc (4000K)"
+        }
+    }
+}
+
+/// Spectral densitometry / virtual film scanner filter profile.
+public enum ScannerProfile: String, Codable, Sendable, CaseIterable {
+    /// ISO 5-3 Status M color-negative densitometer response (standard C-41 / ECN-2).
+    case statusM = "status_m"
+    /// SMPTE ST 2065-3 ACES Printing Density (APD) motion-picture film scanner spectral sensitivities.
+    case smpteAPD = "apd"
+    /// SMPTE ST 2065-3 ADX16 cinema scanner: APD spectral sensitivities + ACES ADX channel scales & CDD→CID matrix.
+    case adx16 = "adx16"
+    /// Legacy synthetic Gaussian filters peaked at 640 / 540 / 450 nm (pre-5.10 compatibility).
+    case legacyGaussian = "gaussian"
+
+    public var displayName: String {
+        switch self {
+        case .statusM: return "ISO Status M"
+        case .smpteAPD: return "SMPTE APD"
+        case .adx16: return "ACES ADX16"
+        case .legacyGaussian: return "Legacy Gaussian"
+        }
+    }
+}
+
+/// Input transfer encoding fed into a user 3D `.cube` print/display LUT (`ReadoutMode.lut`).
+public enum CubeLUTInputSpace: String, Codable, Sendable, CaseIterable {
+    /// Display-referred sRGB OETF [0, 1] (default for creative/display .cube LUTs).
+    case srgb = "srgb"
+    /// Kodak Cineon 10-bit Log printing density `(95 + D_print / 0.002) / 1023` (for 2383 film print LUTs).
+    case cineonLog = "cineon_log"
+    /// SMPTE ST 2065-3 ADX10 printing density encoding `[0, 1]`.
+    case adx10 = "adx10"
+    /// Direct linear scene-referred input `[DOMAIN_MIN, DOMAIN_MAX]`.
+    case linear = "linear"
+
+    public var displayName: String {
+        switch self {
+        case .srgb: return "sRGB Display"
+        case .cineonLog: return "Cineon 10-bit Log"
+        case .adx10: return "SMPTE ADX10 Log"
+        case .linear: return "Linear"
+        }
+    }
+
+    public var shaderCode: Float {
+        switch self {
+        case .srgb: return 0.0
+        case .cineonLog: return 1.0
+        case .adx10: return 2.0
+        case .linear: return 3.0
         }
     }
 }
@@ -134,16 +262,122 @@ public enum ReadoutMode: Hashable, Sendable, Codable {
 public struct EmulsionOptics: Codable, Sendable {
     public var mtfCoreSigmaMm: Float
     public var mtfScatterWeight: Float
+    /// Optional per-channel [R, G, B] Frieser (1960) core scattering Gaussian sigma (mm).
+    /// When omitted, falls back to scalar `mtfCoreSigmaMm` across all 3 channels.
+    public var mtfCoreSigmaMmRGB: [Float]?
+    /// Optional per-channel [R, G, B] Frieser wide turbidity flare Gaussian sigma (mm).
+    public var mtfFlareSigmaMmRGB: [Float]?
+    /// Optional per-channel [R, G, B] Frieser wide turbidity flare weights in [0, 1].
+    public var mtfFlareWeightRGB: [Float]?
     /// Multi-bounce halation intensity per [R, G, B] layer.
     public var halationStrength: [Float]
     public var halationRadiusMm: Float
     public var halationBounceDecay: Float
+
+    public init(
+        mtfCoreSigmaMm: Float,
+        mtfScatterWeight: Float,
+        mtfCoreSigmaMmRGB: [Float]? = nil,
+        mtfFlareSigmaMmRGB: [Float]? = nil,
+        mtfFlareWeightRGB: [Float]? = nil,
+        halationStrength: [Float],
+        halationRadiusMm: Float,
+        halationBounceDecay: Float
+    ) {
+        self.mtfCoreSigmaMm = mtfCoreSigmaMm
+        self.mtfScatterWeight = mtfScatterWeight
+        self.mtfCoreSigmaMmRGB = mtfCoreSigmaMmRGB
+        self.mtfFlareSigmaMmRGB = mtfFlareSigmaMmRGB
+        self.mtfFlareWeightRGB = mtfFlareWeightRGB
+        self.halationStrength = halationStrength
+        self.halationRadiusMm = halationRadiusMm
+        self.halationBounceDecay = halationBounceDecay
+    }
+
+    public var resolvedCoreSigmaMm: SIMD3<Float> {
+        if let rgb = mtfCoreSigmaMmRGB, rgb.count == 3 {
+            return SIMD3<Float>(rgb[0], rgb[1], rgb[2])
+        }
+        return SIMD3<Float>(repeating: mtfCoreSigmaMm)
+    }
+
+    public var resolvedFlareSigmaMm: SIMD3<Float> {
+        if let rgb = mtfFlareSigmaMmRGB, rgb.count == 3 {
+            return SIMD3<Float>(rgb[0], rgb[1], rgb[2])
+        }
+        return .zero
+    }
+
+    public var resolvedFlareWeight: SIMD3<Float> {
+        if let rgb = mtfFlareWeightRGB, rgb.count == 3 {
+            return SIMD3<Float>(rgb[0], rgb[1], rgb[2])
+        }
+        return .zero
+    }
 }
 
 public struct DIRCouplers: Codable, Sendable {
-    /// 3x3 inhibition matrix (row = affected layer, col = donor layer).
+    /// 3x3 total uniform steady-state inhibition matrix (row = affected layer, col = donor layer).
+    /// Diagonal entries represent intra-layer Eberhard self-inhibition; off-diagonal entries represent
+    /// inter-layer DIR coupler cross-inhibition.
     public var matrix: [[Float]]
+    /// Inter-layer DIR diffusion sigma (mm, typically 6–15 um). Also used for intra-layer when
+    /// `intraDiffusionSigmaMm` is omitted.
     public var diffusionSigmaMm: Float
+    /// Optional wider intra-layer Eberhard CSF diffusion sigma (mm, typically 25–60 um),
+    /// producing physical >100% mid-frequency MTF acutance overshoot.
+    public var intraDiffusionSigmaMm: Float?
+
+    public init(matrix: [[Float]], diffusionSigmaMm: Float, intraDiffusionSigmaMm: Float? = nil) {
+        self.matrix = matrix
+        self.diffusionSigmaMm = diffusionSigmaMm
+        self.intraDiffusionSigmaMm = intraDiffusionSigmaMm
+    }
+
+    /// Resolved intra-layer Eberhard diffusion sigma (mm).
+    public var resolvedIntraDiffusionSigmaMm: Float {
+        intraDiffusionSigmaMm ?? diffusionSigmaMm
+    }
+
+    /// True when intra-layer Eberhard inhibition uses a distinct diffusion radius from inter-layer DIR.
+    public var hasSeparateIntraDiffusion: Bool {
+        guard let intra = intraDiffusionSigmaMm else { return false }
+        return abs(intra - diffusionSigmaMm) > 1e-6
+    }
+}
+
+public struct ReciprocityProfile: Codable, Sendable {
+    /// Low-intensity reciprocity failure onset in seconds (exposures <= onsetSeconds have zero low-intensity RLF).
+    public var onsetSeconds: Float
+    /// Per-channel [R, G, B] low-intensity Kron–Halm / Schwarzschild slopes (log10 E loss per decade past onset).
+    public var lowIntensityExponents: [Float]
+    /// Optional high-intensity reciprocity failure onset in seconds (default 1e-4 s = 1/10000 s).
+    public var highOnsetSeconds: Float?
+    /// Optional per-channel [R, G, B] high-intensity slopes (default [0.06, 0.06, 0.06]).
+    public var highIntensityExponents: [Float]?
+    /// Pixel-wise irradiance coupling factor alpha in [0, 1] (default 0.35: shadows lose more than highlights).
+    public var intensityCoupling: Float?
+
+    public init(
+        onsetSeconds: Float = 0.5,
+        lowIntensityExponents: [Float],
+        highOnsetSeconds: Float? = 1e-4,
+        highIntensityExponents: [Float]? = nil,
+        intensityCoupling: Float? = 0.35
+    ) {
+        self.onsetSeconds = onsetSeconds
+        self.lowIntensityExponents = lowIntensityExponents
+        self.highOnsetSeconds = highOnsetSeconds
+        self.highIntensityExponents = highIntensityExponents
+        self.intensityCoupling = intensityCoupling
+    }
+}
+
+public struct PushPullCurve: Codable, Sendable {
+    /// Nominal push/pull stops (e.g. -1.0, 0.0, +1.0, +2.0).
+    public var stops: Float
+    public var hdLogE: [[Float]]
+    public var hdDensity: [[Float]]
 }
 
 public struct GrainProfile: Codable, Sendable {
@@ -190,6 +424,34 @@ public struct FilmStockProfile: Codable, Sendable {
     public var optics: EmulsionOptics
     public var dirCouplers: DIRCouplers
     public var grain: GrainProfile
+    /// Optional per-channel Kron–Halm reciprocity failure parameters (defaults to Kodak/Ilford physics by `kind`).
+    public var reciprocity: ReciprocityProfile?
+    /// Optional multi-development-time datasheet H&D curves for push/pull interpolation.
+    public var pushPullCurves: [PushPullCurve]?
+
+    public var resolvedReciprocity: ReciprocityProfile {
+        if let r = reciprocity { return r }
+        switch kind {
+        case .bwNegative:
+            // Classic cubic silver B&W (Tri-X / HP5+ class: ~0.34 logE / decade past 0.5 s).
+            return ReciprocityProfile(
+                onsetSeconds: 0.5,
+                lowIntensityExponents: [0.34, 0.34, 0.34],
+                highOnsetSeconds: 1e-4,
+                highIntensityExponents: [0.07, 0.07, 0.07],
+                intensityCoupling: 0.35
+            )
+        case .colorNegative:
+            // Modern T-grain color negative (Portra / Vision3 class: gentle RLF with slight green/cyan shadow crossover).
+            return ReciprocityProfile(
+                onsetSeconds: 0.5,
+                lowIntensityExponents: [0.18, 0.14, 0.21],
+                highOnsetSeconds: 1e-4,
+                highIntensityExponents: [0.06, 0.05, 0.07],
+                intensityCoupling: 0.35
+            )
+        }
+    }
 
     public func validate() throws {
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -238,10 +500,30 @@ public struct FilmStockProfile: Codable, Sendable {
               optics.halationBounceDecay.isFinite && optics.halationBounceDecay >= 0 && optics.halationBounceDecay < 1 else {
             throw AddonError.invalidProfile("Stock '\(id)' has invalid optics parameters.")
         }
+        if let rgb = optics.mtfCoreSigmaMmRGB {
+            guard rgb.count == 3 && rgb.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' mtfCoreSigmaMmRGB must have 3 finite non-negative values.")
+            }
+        }
+        if let rgb = optics.mtfFlareSigmaMmRGB {
+            guard rgb.count == 3 && rgb.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' mtfFlareSigmaMmRGB must have 3 finite non-negative values.")
+            }
+        }
+        if let rgb = optics.mtfFlareWeightRGB {
+            guard rgb.count == 3 && rgb.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' mtfFlareWeightRGB must have 3 values in 0...1.")
+            }
+        }
         guard dirCouplers.matrix.count == 3,
               dirCouplers.matrix.allSatisfy({ $0.count == 3 && $0.allSatisfy({ $0.isFinite }) }),
               dirCouplers.diffusionSigmaMm.isFinite && dirCouplers.diffusionSigmaMm >= 0 else {
             throw AddonError.invalidProfile("Stock '\(id)' has invalid dirCouplers parameters.")
+        }
+        if let intra = dirCouplers.intraDiffusionSigmaMm {
+            guard intra.isFinite && intra >= 0 else {
+                throw AddonError.invalidProfile("Stock '\(id)' intraDiffusionSigmaMm must be finite and >= 0.")
+            }
         }
         let rawHD = FilmStockLibrary.bakeHD(logE: hdLogE, density: hdDensity, resolution: 64)
         let dirShifted = FilmStockLibrary.computeDIRShiftedKnots(rawTable: rawHD, dirMatrix: dirCouplers.matrix)
@@ -258,6 +540,29 @@ public struct FilmStockProfile: Codable, Sendable {
               grain.couplerPoolRatio.isFinite && grain.couplerPoolRatio >= 0,
               grain.sizeSpread.isFinite && grain.sizeSpread >= 0 else {
             throw AddonError.invalidProfile("Stock '\(id)' has invalid grain parameters.")
+        }
+        if let r = reciprocity {
+            guard r.onsetSeconds.isFinite && r.onsetSeconds > 0,
+                  r.lowIntensityExponents.count == 3 && r.lowIntensityExponents.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 2.0 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' has invalid reciprocity parameters.")
+            }
+            if let hiOn = r.highOnsetSeconds, !(hiOn.isFinite && hiOn > 0) {
+                throw AddonError.invalidProfile("Stock '\(id)' reciprocity highOnsetSeconds must be > 0.")
+            }
+            if let hiExp = r.highIntensityExponents, !(hiExp.count == 3 && hiExp.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 2.0 })) {
+                throw AddonError.invalidProfile("Stock '\(id)' reciprocity highIntensityExponents must have 3 values in 0...2.")
+            }
+            if let coup = r.intensityCoupling, !(coup.isFinite && coup >= 0 && coup <= 1) {
+                throw AddonError.invalidProfile("Stock '\(id)' reciprocity intensityCoupling must be in 0...1.")
+            }
+        }
+        if let curves = pushPullCurves {
+            for curve in curves {
+                guard curve.stops.isFinite else {
+                    throw AddonError.invalidProfile("Stock '\(id)' pushPullCurve stops must be finite.")
+                }
+                try FilmStockProfile.validateHDCurves(id: "\(id)@\(curve.stops)", logE: curve.hdLogE, density: curve.hdDensity)
+            }
         }
     }
 
@@ -288,6 +593,14 @@ public struct PrintPaperProfile: Codable, Sendable {
     public var author: String?
     public var description: String?
     public var license: String?
+    /// Optical medium type (`nil` defaults to `.transmissivePrint` for backward compatibility).
+    public var mediaType: PrintMediaType?
+    /// Optional Williams–Clapper air–gelatin Fresnel reflectance `r1` (default 0.044 for n ≈ 1.53).
+    public var surfaceFresnelR1: Float?
+    /// Optional Williams–Clapper internal diffuse reflectance `r2` (default 0.600 for n ≈ 1.53).
+    public var internalReflectanceR2: Float?
+    /// Optional fraction of surface specular glare entering 45°/0° view (default 0.0 for glossy specular exclusion).
+    public var surfaceSpecularFraction: Float?
     public var enlargerKelvin: Float
     public var viewingKelvin: Float
     /// Target log10(E) on the print medium for neutral mid-gray [R, G, B].
@@ -298,12 +611,34 @@ public struct PrintPaperProfile: Codable, Sendable {
     public var baseDensity: [Float]
     public var dyeDensity: [[Float]]
 
+    public var resolvedMediaType: PrintMediaType {
+        mediaType ?? .transmissivePrint
+    }
+
+    public var williamsClapperParams: WilliamsClapperParams? {
+        guard resolvedMediaType == .reflectivePaper else { return nil }
+        return WilliamsClapperParams(
+            r1: surfaceFresnelR1 ?? 0.044,
+            r2: internalReflectanceR2 ?? 0.600,
+            specularFraction: surfaceSpecularFraction ?? 0.0
+        )
+    }
+
     public func validate() throws {
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AddonError.invalidProfile("Print paper 'id' must not be empty.")
         }
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AddonError.invalidProfile("Print paper 'name' must not be empty.")
+        }
+        if let r1 = surfaceFresnelR1, !(r1.isFinite && r1 >= 0 && r1 < 0.5) {
+            throw AddonError.invalidProfile("Print paper '\(id)' surfaceFresnelR1 must be in 0..<0.5.")
+        }
+        if let r2 = internalReflectanceR2, !(r2.isFinite && r2 >= 0 && r2 < 0.95) {
+            throw AddonError.invalidProfile("Print paper '\(id)' internalReflectanceR2 must be in 0..<0.95.")
+        }
+        if let fSpec = surfaceSpecularFraction, !(fSpec.isFinite && fSpec >= 0 && fSpec <= 1) {
+            throw AddonError.invalidProfile("Print paper '\(id)' surfaceSpecularFraction must be in 0...1.")
         }
         guard enlargerKelvin.isFinite && enlargerKelvin >= 1000 && enlargerKelvin <= 25000,
               viewingKelvin.isFinite && viewingKelvin >= 1000 && viewingKelvin <= 25000 else {
@@ -434,14 +769,17 @@ public enum FilmStockLibrary {
     }
 
     /// Converts an integral Status M / Status A H&D table into analytical dye concentrations `(c_C, c_M, c_Y)`
-    /// above base (`dMin = [0, 0, 0]`) so re-measuring `D_base(λ) + c_C D_C(λ) + c_M D_M(λ) + c_Y D_Y(λ)` through
-    /// `statusFilters` reproduces the datasheet net integral H&D curves without double-counting secondary dye absorptions.
+    /// above base (`dMin = [0, 0, 0]`) so re-measuring through `statusFilters` reproduces the datasheet net
+    /// integral H&D curves without double-counting secondary dye absorptions.
+    /// When `williamsClapper` is non-nil (reflective RA-4 papers), solves single-pass dye concentrations
+    /// through the Williams & Clapper (1953) multiple internal reflection model.
     /// Returns `rawTable` unchanged for degenerate or zero-dye profiles.
     public static func bakeAnalyticalHD(
         rawTable: BakedHDTable,
         baseDensity: [Float],
         dyeDensity: [[Float]],
-        statusFilters: [[Float]]
+        statusFilters: [[Float]],
+        williamsClapper: WilliamsClapperParams? = nil
     ) -> BakedHDTable {
         let bands = Spectral.bandCount
         guard baseDensity.count == bands,
@@ -453,16 +791,34 @@ public enum FilmStockLibrary {
         let baseD = baseDensity.map { Double($0) }
         let dyeD = dyeDensity.map { $0.map { Double($0) } }
         let filtD = statusFilters.map { $0.map { Double($0) } }
+        let isWC = (williamsClapper != nil)
+        let wcRg = williamsClapper?.bareBaseReflectance(fromBaseDensity: baseDensity).map { Double($0) } ?? []
+        let wcA = Double(williamsClapper?.transmissionScale ?? 1.0)
+        let wcR2 = Double(williamsClapper?.r2 ?? 0.0)
+        let wcRSpec = Double(williamsClapper?.rSpec ?? 0.0)
 
         // Baseline integral status density at c = (0, 0, 0) and Jacobian validity check.
         var tBase = [Double](repeating: 0.0, count: bands)
+        var dReflBase = [Double](repeating: 0.0, count: bands)
         var sBase = SIMD3<Double>(repeating: 0.0)
         for i in 0..<bands {
-            let t = pow(10.0, -max(baseD[i], 0.0))
-            tBase[i] = t
-            sBase.x += filtD[0][i] * t
-            sBase.y += filtD[1][i] * t
-            sBase.z += filtD[2][i] * t
+            let r: Double
+            let dr: Double
+            if isWC {
+                let u = wcRg[i]
+                let denom = max(1.0 - wcR2 * u, 1e-6)
+                r = wcRSpec + (wcA * u) / denom
+                dr = 2.0 * (wcA * u) / (denom * denom)
+            } else {
+                let t = pow(10.0, -max(baseD[i], 0.0))
+                r = t
+                dr = t
+            }
+            tBase[i] = r
+            dReflBase[i] = dr
+            sBase.x += filtD[0][i] * r
+            sBase.y += filtD[1][i] * r
+            sBase.z += filtD[2][i] * r
         }
         guard sBase.x > 1e-12 && sBase.y > 1e-12 && sBase.z > 1e-12 else {
             return rawTable
@@ -476,7 +832,7 @@ public enum FilmStockLibrary {
             for j in 0..<3 {
                 var sum = 0.0
                 for i in 0..<bands {
-                    sum += filtD[k][i] * tBase[i] * dyeD[j][i]
+                    sum += filtD[k][i] * dReflBase[i] * dyeD[j][i]
                 }
                 j0[k * 3 + j] = sum * invS
             }
@@ -506,18 +862,31 @@ public enum FilmStockLibrary {
             var c = prevC
             var jac = [Double](repeating: 0.0, count: 9)
 
-            for _ in 0..<18 {
+            for _ in 0..<22 {
                 var s = SIMD3<Double>(repeating: 0.0)
                 for k in 0..<9 { jac[k] = 0.0 }
                 for i in 0..<bands {
-                    let d = baseD[i] + c.x * dyeD[0][i] + c.y * dyeD[1][i] + c.z * dyeD[2][i]
-                    let active = d > 0.0 ? 1.0 : 0.0
-                    let t = pow(10.0, -max(d, 0.0))
-                    let ta = t * active
+                    let r: Double
+                    let ta: Double
+                    if isWC {
+                        let dSingle = c.x * dyeD[0][i] + c.y * dyeD[1][i] + c.z * dyeD[2][i]
+                        let active = dSingle > 0.0 ? 1.0 : 0.0
+                        let t2 = pow(10.0, -2.0 * max(dSingle, 0.0))
+                        let u = wcRg[i] * t2
+                        let denom = max(1.0 - wcR2 * u, 1e-6)
+                        r = wcRSpec + (wcA * u) / denom
+                        ta = active > 0.0 || dSingle == 0.0 ? (2.0 * (wcA * u) / (denom * denom)) : 0.0
+                    } else {
+                        let d = baseD[i] + c.x * dyeD[0][i] + c.y * dyeD[1][i] + c.z * dyeD[2][i]
+                        let active = d > 0.0 ? 1.0 : 0.0
+                        let t = pow(10.0, -max(d, 0.0))
+                        r = t
+                        ta = t * active
+                    }
                     let w0 = filtD[0][i], w1 = filtD[1][i], w2 = filtD[2][i]
-                    s.x += w0 * t
-                    s.y += w1 * t
-                    s.z += w2 * t
+                    s.x += w0 * r
+                    s.y += w1 * r
+                    s.z += w2 * r
                     if ta > 0.0 {
                         let d0 = dyeD[0][i], d1 = dyeD[1][i], d2 = dyeD[2][i]
                         jac[0] += w0 * ta * d0; jac[1] += w0 * ta * d1; jac[2] += w0 * ta * d2
@@ -633,6 +1002,100 @@ public enum FilmStockLibrary {
             rhs[k] = 0.0
         }
         return solve3x3(mod, rhs)
+    }
+
+    /// Applies kinetic push/pull processing (`pushPullStops` in `-2...3`) on CPU (0 ms GPU).
+    /// Interpolates multi-development-time datasheet curves when available on `stock`, otherwise applies
+    /// first-order development kinetics (gamma growth, effective speed shift, saturating D_max shoulder,
+    /// and thermal base-fog rise for push > 0) while preserving `dMin` as clear-base reference.
+    /// Returns `normalAnalyticalHD` unchanged when `abs(pushPullStops) <= 1e-4`.
+    public static func applyPushPullKinetics(
+        normalAnalyticalHD: BakedHDTable,
+        stock: FilmStockProfile,
+        pushPullStops: Float
+    ) -> BakedHDTable {
+        let s = min(max(pushPullStops.isFinite ? pushPullStops : 0.0, -2.0), 3.0)
+        guard abs(s) > 1e-4 else { return normalAnalyticalHD }
+
+        let res = normalAnalyticalHD.resolution
+        let minX = normalAnalyticalHD.minLogE
+        let maxX = normalAnalyticalHD.maxLogE
+
+        // Path 1: Multi-development-time datasheet interpolation when supplied by the stock profile.
+        if let curves = stock.pushPullCurves, !curves.isEmpty {
+            var entries: [(stops: Float, table: BakedHDTable)] = [(0.0, normalAnalyticalHD)]
+            for c in curves where abs(c.stops) > 1e-4 {
+                let raw = bakeHD(logE: c.hdLogE, density: c.hdDensity, resolution: res)
+                let ana = (stock.kind == .bwNegative)
+                    ? raw
+                    : bakeAnalyticalHD(rawTable: raw, baseDensity: stock.baseDensity, dyeDensity: stock.dyeDensity, statusFilters: Spectral.statusMFilters())
+                entries.append((c.stops, ana))
+            }
+            entries.sort { $0.stops < $1.stops }
+            if entries.count >= 2, s >= entries.first!.stops, s <= entries.last!.stops {
+                var loIdx = 0
+                for idx in 0..<(entries.count - 1) where s >= entries[idx].stops {
+                    loIdx = idx
+                }
+                let lo = entries[loIdx]
+                let hi = entries[min(loIdx + 1, entries.count - 1)]
+                let span = max(hi.stops - lo.stops, 1e-6)
+                let t = min(max((s - lo.stops) / span, 0.0), 1.0)
+                var values = [Float](repeating: 0.0, count: 3 * res)
+                var dMax = normalAnalyticalHD.dMin
+                for ch in 0..<3 {
+                    for i in 0..<res {
+                        let x = minX + (maxX - minX) * Float(i) / Float(res - 1)
+                        let v = lo.table.sample(channel: ch, logE: x) * (1.0 - t) + hi.table.sample(channel: ch, logE: x) * t
+                        values[ch * res + i] = v
+                        dMax[ch] = max(dMax[ch], v)
+                    }
+                }
+                return BakedHDTable(resolution: res, minLogE: minX, maxLogE: maxX, values: values, dMin: normalAnalyticalHD.dMin, dMax: dMax)
+            }
+        }
+
+        // Path 2: First-order development kinetics (Mees & James).
+        let isBW = (stock.kind == .bwNegative)
+        let tau = powf(1.35, s)
+        let kGamma: Float = isBW ? 0.18 : 0.14
+        let gammaScale = min(max(1.0 + kGamma * s, 0.55), 1.75)
+        let speedShiftLogE: Float = 0.22 * s
+        let baseFog: Float = s > 0 ? ((isBW ? 0.025 : 0.018) * (tau - 1.0)) : 0.0
+        let fogPerCh: [Float] = isBW
+            ? [baseFog, 0.0, 0.0]
+            : [baseFog * 1.0, baseFog * 0.85, baseFog * 1.15]
+
+        var values = [Float](repeating: 0.0, count: 3 * res)
+        var dMax = normalAnalyticalHD.dMin
+
+        for ch in 0..<3 {
+            let dMinCh = normalAnalyticalHD.dMin[ch]
+            let dSpan0 = max(normalAnalyticalHD.dMax[ch] - dMinCh, 0.1)
+            let fogCh = fogPerCh[ch]
+            for i in 0..<res {
+                let x = minX + (maxX - minX) * Float(i) / Float(res - 1)
+                let dNet0 = max(0.0, normalAnalyticalHD.sample(channel: ch, logE: x + speedShiftLogE) - dMinCh)
+                let dNet: Float
+                if gammaScale > 1.0 {
+                    // Monotone C1 saturating first-order growth: steeper contrast with realistic D_max roll-off.
+                    dNet = (dNet0 * gammaScale) / (1.0 + (gammaScale - 1.0) * (dNet0 / dSpan0) * 0.45)
+                } else {
+                    dNet = dNet0 * gammaScale
+                }
+                let gross = dMinCh + fogCh + dNet
+                values[ch * res + i] = gross
+                dMax[ch] = max(dMax[ch], gross)
+            }
+        }
+        return BakedHDTable(
+            resolution: res,
+            minLogE: minX,
+            maxLogE: maxX,
+            values: values,
+            dMin: normalAnalyticalHD.dMin,
+            dMax: dMax
+        )
     }
 
     static func computeDIRShiftedKnots(

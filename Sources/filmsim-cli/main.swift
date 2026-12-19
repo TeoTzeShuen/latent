@@ -13,6 +13,9 @@ func printUsage() {
       -o, --output <path>              Output file path (required)
       --stock <id>                     Film stock (default: liminal_640t; use `filmsim-cli stocks` or `passthrough`)
       --readout <mode>                 scanner | print2383 | print_ra4 | print:<id> | lut:<id> | negative (default: scanner)
+      --scanner <status_m|apd|adx16|gaussian> Virtual scanner spectral profile (default: status_m)
+      --lut-space <srgb|cineon_log|adx10|linear> Input encoding for 3D .cube LUTs (default: srgb)
+      --callier <float>                B&W condenser Callier Q-factor specularity in 0...1 (default: 0.0)
       --recipe <id|path>               Apply a saved .latentrecipe before CLI flag overrides
       --addons-dir <path>              Override user add-ons directory (default: ~/Library/Application Support/Latent/Addons)
       --ev <float>                     Camera exposure adjustment in stops (default: 0.0)
@@ -20,12 +23,17 @@ func printUsage() {
       --highlights <clip|unclip|blend|reconstruct> RAW highlight headroom mode (default: clip)
       --wb <auto|raw|kelvin>           Scene illuminant Kelvin, e.g. 3200, 5500, raw, auto (default: auto)
       --duv <float>                    Scene illuminant CIE 1960 Δuv tint in -0.03...0.03 (+ green, - magenta)
+      --illuminant <auto|f2|f7|f11|led_warm|led_cool|led_rgb|hps|metal_halide>
+                                       Measured CIE 15 scene illuminant SPD preset (default: auto)
       --filter <none|85b|85|80a|81ef|82c> Physical on-lens color-conversion filter (default: none)
       --view-wb <auto|kelvin>          Optical print viewing illuminant Kelvin, e.g. 5000, 6500, auto (default: auto)
       --halation <float>               Halation strength multiplier (default: 1.0)
       --gauge <half|35mm|120|4x5>      Physical film format for optics/grain scaling (default: 35mm)
       --contrast <float>               Scanner contrast multiplier (default: 1.0)
       --no-dir                         Disable DIR interlayer couplers
+      --exhaustion <float>             Macro developer exhaustion / stand-dev compensation in 0...1 (default: 0.0)
+      --shutter <auto|sec|1/N>         Exposure time for Kron-Halm reciprocity failure (default: auto from RAW EXIF)
+      --push-pull <stops>              Kinetic push/pull development stops in -2.0...3.0 (default: 0.0)
       --grain-mode <none|fast|crystal> Silver halide grain simulation mode (default: fast)
       --grain-scale <float>            Grain RMS multiplier (default: 1.0)
       --seed <uint32>                  Deterministic crystal hash seed (default: 42)
@@ -72,9 +80,9 @@ struct ParsedArgs {
 }
 
 let renderValueFlags: Set<String> = [
-    "-o", "--output", "--stock", "--readout", "--recipe", "--addons-dir", "--ev", "--decode-wb", "--highlights",
-    "--wb", "--duv", "--filter", "--view-wb", "--halation",
-    "--gauge", "--contrast", "--grain-mode", "--grain-scale", "--seed", "--format", "--space",
+    "-o", "--output", "--stock", "--readout", "--scanner", "--lut-space", "--callier", "--recipe", "--addons-dir", "--ev", "--decode-wb", "--highlights",
+    "--wb", "--duv", "--illuminant", "--filter", "--view-wb", "--halation",
+    "--gauge", "--contrast", "--exhaustion", "--shutter", "--push-pull", "--grain-mode", "--grain-scale", "--seed", "--format", "--space",
     "--width", "--height", "--x", "--y", "--fov-mm", "--size"
 ]
 let renderBoolFlags: Set<String> = ["--synthetic", "--no-dir"]
@@ -221,12 +229,19 @@ do {
         var wbKelvin: Float? = nil
         var useRawAmbientWB = false
         var wbDuv: Float? = nil
+        var illuminantPreset: SceneIlluminantPreset = .blackbodyDaylight
         var opticalFilter: OpticalFilter = .none
         var viewKelvin: Float? = nil
         var halation: Float = 1.0
         var gauge: FilmGauge = .fullFrame35mm
         var contrast: Float = 1.0
         var enableDIR = true
+        var developerExhaustion: Float = 0.0
+        var shutterSeconds: Float? = nil
+        var pushPullStops: Float = 0.0
+        var scannerProfile: ScannerProfile = .statusM
+        var lutInputSpace: CubeLUTInputSpace = .srgb
+        var callierSpecularity: Float = 0.0
         var grainMode: GrainMode = .fast
         var grainScale: Float = 1.0
         var seed: UInt32 = 42
@@ -247,11 +262,18 @@ do {
             ev = recipe.exposureEV
             wbKelvin = recipe.whiteBalanceKelvin
             wbDuv = recipe.whiteBalanceDuv
+            if let ip = recipe.illuminantPreset { illuminantPreset = ip }
             if let f = recipe.opticalFilter { opticalFilter = f }
             viewKelvin = recipe.viewingKelvin
             contrast = recipe.scanContrast
             halation = recipe.halationScale
             enableDIR = recipe.enableDIR
+            if let exh = recipe.developerExhaustion { developerExhaustion = exh }
+            shutterSeconds = recipe.shutterSeconds
+            if let pp = recipe.pushPullStops { pushPullStops = pp }
+            if let sp = recipe.scannerProfile { scannerProfile = sp }
+            if let ls = recipe.lutInputSpace { lutInputSpace = ls }
+            if let cal = recipe.callierSpecularity { callierSpecularity = cal }
             grainScale = recipe.grainScale
             if let s = recipe.seed { seed = s }
         }
@@ -282,6 +304,18 @@ do {
                     throw CLIError("Invalid --readout (use scanner, print2383, print_ra4, print:<id>, lut:<id>, negative)")
                 }
                 readout = r
+            case "--scanner":
+                guard let sp = ScannerProfile(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --scanner (use status_m, apd, adx16, gaussian)")
+                }
+                scannerProfile = sp
+            case "--lut-space":
+                guard let ls = CubeLUTInputSpace(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --lut-space (use srgb, cineon_log, adx10, linear)")
+                }
+                lutInputSpace = ls
+            case "--callier":
+                callierSpecularity = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
             case "--ev":
                 ev = try parseFloat(flag, v)
             case "--decode-wb":
@@ -307,6 +341,11 @@ do {
                 }
             case "--duv":
                 wbDuv = try parseFloat(flag, v, rule: "-0.03...0.03") { abs($0) <= 0.03 }
+            case "--illuminant":
+                guard let ip = SceneIlluminantPreset(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --illuminant (use auto, f2, f7, f11, led_warm, led_cool, led_rgb, hps, metal_halide)")
+                }
+                illuminantPreset = ip
             case "--filter":
                 guard let f = OpticalFilter(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --filter (use none, 85b, 85, 80a, 81ef, 82c)")
@@ -325,6 +364,24 @@ do {
                 gauge = g
             case "--contrast":
                 contrast = try parseFloat(flag, v, rule: "> 0") { $0 > 0 }
+            case "--exhaustion":
+                developerExhaustion = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
+            case "--shutter":
+                if v.lowercased() == "auto" {
+                    shutterSeconds = nil
+                } else if v.contains("/") {
+                    let parts = v.split(separator: "/", maxSplits: 1).map(String.init)
+                    guard parts.count == 2,
+                          let num = Float(parts[0]), let den = Float(parts[1]),
+                          num.isFinite, den.isFinite, num > 0, den > 0 else {
+                        throw CLIError("Invalid --shutter fraction '\(v)' (use auto, seconds, or 1/N)")
+                    }
+                    shutterSeconds = num / den
+                } else {
+                    shutterSeconds = try parseFloat(flag, v, rule: "> 0 and <= 86400") { $0 > 0 && $0 <= 86400 }
+                }
+            case "--push-pull":
+                pushPullStops = try parseFloat(flag, v, rule: "-2...3") { (-2.0...3.0).contains($0) }
             case "--grain-mode":
                 guard let gm = GrainMode(rawValue: v) else { throw CLIError("Invalid --grain-mode (use none, fast, crystal)") }
                 grainMode = gm
@@ -397,11 +454,18 @@ do {
                 exposureEV: ev,
                 whiteBalanceKelvin: wbKelvin,
                 whiteBalanceDuv: wbDuv,
+                illuminantPreset: illuminantPreset,
                 opticalFilter: opticalFilter,
                 viewingKelvin: viewKelvin,
                 halationScale: halation,
                 gauge: gauge,
                 enableDIR: enableDIR,
+                developerExhaustion: developerExhaustion,
+                shutterSeconds: shutterSeconds,
+                pushPullStops: pushPullStops,
+                scannerProfile: scannerProfile,
+                lutInputSpace: lutInputSpace,
+                callierSpecularity: callierSpecularity,
                 scanContrast: contrast,
                 grainMode: .crystal,
                 grainScale: grainScale,
@@ -438,9 +502,19 @@ do {
                     readout: readout,
                     exposureEV: ev,
                     whiteBalanceKelvin: wbKelvin,
+                    whiteBalanceDuv: wbDuv,
+                    illuminantPreset: illuminantPreset,
+                    opticalFilter: opticalFilter,
+                    viewingKelvin: viewKelvin,
                     halationScale: halation,
                     gauge: gauge,
                     enableDIR: enableDIR,
+                    developerExhaustion: developerExhaustion,
+                    shutterSeconds: shutterSeconds,
+                    pushPullStops: pushPullStops,
+                    scannerProfile: scannerProfile,
+                    lutInputSpace: lutInputSpace,
+                    callierSpecularity: callierSpecularity,
                     scanContrast: contrast,
                     grainMode: grainMode,
                     grainScale: grainScale,

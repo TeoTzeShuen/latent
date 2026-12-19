@@ -266,26 +266,97 @@ def clean_hd_curve(curve_dict: dict[float, float], exposure_base: int, ref_log_e
     return xs, ys
 
 
-def estimate_mtf_sigma_mm(mtf_list: list[dict[float, float]] | None, is_bw: bool) -> float:
+def fit_frieser_eberhard_mtf(
+    mtf_list: list[dict[float, float]] | None,
+    is_bw: bool,
+) -> tuple[float, list[float], list[float], list[float], float, float]:
+    """Fit per-channel [R, G, B] Frieser two-component scattering sigmas and >100% Eberhard CSF overshoot.
+
+    Returns `(scalar_sigma_mm, core_sigma_rgb, flare_sigma_rgb, flare_weight_rgb, intra_strength, intra_sigma_mm)`.
+    """
+    default_core = [0.009, 0.009, 0.009] if is_bw else [0.0080, 0.0060, 0.0046]
+    default_flare = [0.025, 0.025, 0.025] if is_bw else [0.022, 0.016, 0.012]
+    default_flare_w = [0.055, 0.055, 0.055] if is_bw else [0.050, 0.038, 0.025]
+    default_intra_str = 0.08 if is_bw else 0.08
+    default_intra_sigma = 0.042 if is_bw else 0.036
+
     if not mtf_list:
-        return 0.0085 if is_bw else 0.0065
-    sigmas: list[float] = []
-    for curve in mtf_list:
+        return (
+            round(float(np.mean(default_core)), 4),
+            default_core,
+            default_flare,
+            default_flare_w,
+            default_intra_str,
+            default_intra_sigma,
+        )
+
+    per_ch_sigma: list[float] = []
+    overshoots: list[float] = []
+    peak_freqs: list[float] = []
+
+    for curve in mtf_list[:3]:
         if not isinstance(curve, dict) or len(curve) < 2:
             continue
         pairs = sorted((float(k), float(v)) for k, v in curve.items())
         freqs = np.array([p[0] for p in pairs], dtype=np.float64)
         vals = np.array([p[1] for p in pairs], dtype=np.float64)
-        # Normalize to peak <= 1 and find 50% MTF crossover frequency
-        v_norm = vals / max(float(vals[0]), 1.0)
-        if v_norm[-1] <= 0.5 <= v_norm[0]:
-            f50 = float(np.interp(0.5, v_norm[::-1], freqs[::-1]))
+        # Keep raw percent scale relative to DC (f -> 0 = 100%) so published >100% Eberhard peaks are preserved.
+        dc_ref = 100.0 if float(np.max(vals)) > 2.0 else 1.0
+        v_rel = vals / dc_ref
+
+        peak_idx = int(np.argmax(v_rel))
+        if v_rel[peak_idx] > 1.01 and freqs[peak_idx] >= 2.0:
+            overshoots.append(float(v_rel[peak_idx] - 1.0))
+            peak_freqs.append(float(freqs[peak_idx]))
+
+        # Find 50% optical roll-off frequency past the Eberhard peak.
+        post_f = freqs[peak_idx:]
+        post_v = v_rel[peak_idx:]
+        if len(post_f) >= 2 and post_v[-1] <= 0.5 <= post_v[0]:
+            f50 = float(np.interp(0.5, post_v[::-1], post_f[::-1]))
             if f50 > 5.0:
                 sigma = math.sqrt(math.log(2.0) / 2.0) / (math.pi * f50)
-                sigmas.append(sigma)
-    if not sigmas:
-        return 0.0085 if is_bw else 0.0065
-    return round(float(np.clip(np.mean(sigmas), 0.004, 0.015)), 4)
+                per_ch_sigma.append(float(np.clip(sigma, 0.0038, 0.015)))
+
+    if not per_ch_sigma:
+        core_rgb = default_core
+    elif is_bw or len(per_ch_sigma) == 1:
+        s = per_ch_sigma[0]
+        core_rgb = [s, s, s] if is_bw else [
+            float(np.clip(s * 1.28, 0.004, 0.015)),
+            s,
+            float(np.clip(s * 0.76, 0.0038, 0.014)),
+        ]
+    elif len(per_ch_sigma) == 2:
+        core_rgb = [per_ch_sigma[0], per_ch_sigma[1], float(np.clip(per_ch_sigma[1] * 0.80, 0.0038, 0.014))]
+    else:
+        core_rgb = per_ch_sigma[:3]
+
+    core_rgb = [round(v, 4) for v in core_rgb]
+    flare_rgb = [round(float(np.clip(v * 2.7, 0.010, 0.040)), 4) for v in core_rgb]
+    if is_bw:
+        flare_w = default_flare_w
+    else:
+        flare_w = [0.050, 0.038, 0.025]
+
+    if overshoots:
+        # CSF high-frequency gain ≈ 1 + gamma * e_intra; for typical gamma ≈ 0.7, e_intra ≈ overshoot / 0.7.
+        intra_str = round(float(np.clip(np.mean(overshoots) / 0.70, 0.05, 0.16)), 3)
+        f_pk = float(np.mean(peak_freqs))
+        mean_opt = float(np.mean(core_rgb))
+        intra_sigma = round(float(np.clip(1.0 / (4.0 * math.pi * math.pi * max(f_pk * f_pk * mean_opt, 1e-4)), 0.025, 0.060)), 4)
+    else:
+        intra_str = default_intra_str
+        intra_sigma = default_intra_sigma
+
+    return (
+        round(float(np.mean(core_rgb)), 4),
+        core_rgb,
+        flare_rgb,
+        flare_w,
+        intra_str,
+        intra_sigma,
+    )
 
 
 def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
@@ -409,8 +480,10 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             # Fit non-negative weights onto generic C-41 dye basis if only composite d_ref_sd exists.
             dye_density = [np.round(GENERIC_CMY_BASIS[c], 5).tolist() for c in range(3)]
 
-    # 5. Optics (MTF + remjet/halation)
-    mtf_sigma = estimate_mtf_sigma_mm(fd.mtf, is_bw=is_bw)
+    # 5. Optics (per-channel Frieser MTF + Eberhard >100% CSF + remjet/halation)
+    mtf_sigma, mtf_core_rgb, mtf_flare_rgb, mtf_flare_w, intra_str, intra_sigma = fit_frieser_eberhard_mtf(
+        fd.mtf, is_bw=is_bw
+    )
     name_low = fd.name.lower()
     is_cine = (fd.medium == "cine") and not is_bw
     is_clear_base = "aerocolor" in name_low
@@ -420,13 +493,17 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         optics = {
             "mtfCoreSigmaMm": mtf_sigma,
             "mtfScatterWeight": 0.20,
+            "mtfCoreSigmaMmRGB": mtf_core_rgb,
+            "mtfFlareSigmaMmRGB": mtf_flare_rgb,
+            "mtfFlareWeightRGB": mtf_flare_w,
             "halationStrength": [0.06, 0.06, 0.06],
             "halationRadiusMm": 0.20,
             "halationBounceDecay": 0.35,
         }
         dir_couplers = {
-            "matrix": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-            "diffusionSigmaMm": 0.01,
+            "matrix": [[intra_str, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            "diffusionSigmaMm": 0.018,
+            "intraDiffusionSigmaMm": intra_sigma,
         }
     else:
         if has_remjet:
@@ -441,13 +518,17 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         optics = {
             "mtfCoreSigmaMm": mtf_sigma,
             "mtfScatterWeight": 0.17,
+            "mtfCoreSigmaMmRGB": mtf_core_rgb,
+            "mtfFlareSigmaMmRGB": mtf_flare_rgb,
+            "mtfFlareWeightRGB": mtf_flare_w,
             "halationStrength": halo,
             "halationRadiusMm": halo_r,
             "halationBounceDecay": halo_dec,
         }
         dir_couplers = {
-            "matrix": [[0.08, 0.035, 0.01], [0.035, 0.08, 0.035], [0.01, 0.035, 0.08]],
-            "diffusionSigmaMm": 0.012,
+            "matrix": [[intra_str, 0.035, 0.01], [0.035, intra_str, 0.035], [0.01, 0.035, intra_str]],
+            "diffusionSigmaMm": 0.010,
+            "intraDiffusionSigmaMm": intra_sigma,
         }
 
     grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw)
@@ -514,19 +595,29 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
     else:
         dye_mat = GENERIC_CMY_BASIS.copy()
 
-    # Solve neutral print mid-gray analytical dye scale s so viewing luminance Y / Y_white == 0.18,
-    # then convert that analytical concentration into its ISO 5-3 Status A net integral density
-    # before inverting the datasheet integral H&D curve for midGrayLogE.
+    # Detect reflective RA-4 / color photo papers vs transmissive cinema print film (e.g., Kodak 2383).
+    is_reflective = (fd.medium != "cine")
     view_k = float(fd.projection_kelvin or 6500)
     enlarger_k = 3200.0
     view_w = planckian_spectrum(view_k) * CIE_Y_81
-    white_y = float(np.sum(np.power(10.0, -np.maximum(base_arr, 0.0)) * view_w))
+    r1_wc, r2_wc = 0.044, 0.600
+    a_wc = (1.0 - r1_wc) * (1.0 - r2_wc)
+    r0_base = np.maximum(np.power(10.0, -np.maximum(base_arr, 0.0)), 1e-6)
+    rg_wc = np.clip(r0_base / (a_wc + r2_wc * r0_base), 1e-6, 0.995)
 
-    lo, hi = 0.05, 3.0
+    def eval_refl(conc: float) -> np.ndarray:
+        if is_reflective:
+            d_s = np.maximum(conc * (dye_mat[0] + dye_mat[1] + dye_mat[2]), 0.0)
+            u = rg_wc * np.power(10.0, -2.0 * d_s)
+            return (a_wc * u) / np.maximum(1.0 - r2_wc * u, 1e-6)
+        d_tot = base_arr + conc * (dye_mat[0] + dye_mat[1] + dye_mat[2])
+        return np.power(10.0, -np.maximum(d_tot, 0.0))
+
+    white_y = float(np.sum(eval_refl(0.0) * view_w))
+    lo, hi = 0.02, 3.0
     for _ in range(40):
         mid = 0.5 * (lo + hi)
-        d_tot = base_arr + mid * (dye_mat[0] + dye_mat[1] + dye_mat[2])
-        y_val = float(np.sum(np.power(10.0, -np.maximum(d_tot, 0.0)) * view_w)) / max(white_y, 1e-9)
+        y_val = float(np.sum(eval_refl(mid) * view_w)) / max(white_y, 1e-9)
         if y_val > 0.18:
             lo = mid
         else:
@@ -534,10 +625,8 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
     neutral_c = 0.5 * (lo + hi)
 
     # ISO 5-3 Status A integral net density corresponding to analytical concentration (neutral_c, neutral_c, neutral_c)
-    t_base = np.power(10.0, -np.maximum(base_arr, 0.0))
-    d_base_a = -np.log10(np.maximum(STATUS_A_81 @ t_base, 1e-12))
-    t_mid = np.power(10.0, -np.maximum(base_arr + neutral_c * (dye_mat[0] + dye_mat[1] + dye_mat[2]), 0.0))
-    d_mid_a = -np.log10(np.maximum(STATUS_A_81 @ t_mid, 1e-12))
+    d_base_a = -np.log10(np.maximum(STATUS_A_81 @ eval_refl(0.0), 1e-12))
+    d_mid_a = -np.log10(np.maximum(STATUS_A_81 @ eval_refl(neutral_c), 1e-12))
     neutral_net_status_a = np.maximum(d_mid_a - d_base_a, 0.0)
 
     mid_gray_log_e: list[float] = []
@@ -548,13 +637,14 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         mid_gray_log_e.append(round(float(np.interp(target_y, np.maximum.accumulate(ys), xs)), 4))
 
     paper_id = sanitize_id(fd.name)
-    return {
+    profile: dict[str, Any] = {
         "schemaVersion": 1,
         "id": paper_id,
         "name": fd.name,
         "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
         "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
         "license": "MIT",
+        "mediaType": "reflectivePaper" if is_reflective else "transmissivePrint",
         "enlargerKelvin": enlarger_k,
         "viewingKelvin": view_k,
         "midGrayLogE": mid_gray_log_e,
@@ -564,6 +654,11 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         "baseDensity": np.round(base_arr, 5).tolist(),
         "dyeDensity": [np.round(dye_mat[c], 5).tolist() for c in range(3)],
     }
+    if is_reflective:
+        profile["surfaceFresnelR1"] = r1_wc
+        profile["internalReflectanceR2"] = r2_wc
+        profile["surfaceSpecularFraction"] = 0.0
+    return profile
 
 
 def classify_pack(subdir: str, fd: Any) -> str | None:

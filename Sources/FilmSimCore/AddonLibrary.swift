@@ -99,11 +99,18 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
     public var exposureEV: Float
     public var whiteBalanceKelvin: Float?
     public var whiteBalanceDuv: Float?
+    public var illuminantPreset: SceneIlluminantPreset?
     public var opticalFilter: OpticalFilter?
     public var viewingKelvin: Float?
     public var scanContrast: Float
     public var halationScale: Float
     public var enableDIR: Bool
+    public var developerExhaustion: Float?
+    public var shutterSeconds: Float?
+    public var pushPullStops: Float?
+    public var scannerProfile: ScannerProfile?
+    public var lutInputSpace: CubeLUTInputSpace?
+    public var callierSpecularity: Float?
     public var grainScale: Float
     public var seed: UInt32?
 
@@ -119,11 +126,18 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         exposureEV: Float = 0.0,
         whiteBalanceKelvin: Float? = nil,
         whiteBalanceDuv: Float? = nil,
+        illuminantPreset: SceneIlluminantPreset? = nil,
         opticalFilter: OpticalFilter? = nil,
         viewingKelvin: Float? = nil,
         scanContrast: Float = 1.0,
         halationScale: Float = 1.0,
         enableDIR: Bool = true,
+        developerExhaustion: Float? = nil,
+        shutterSeconds: Float? = nil,
+        pushPullStops: Float? = nil,
+        scannerProfile: ScannerProfile? = nil,
+        lutInputSpace: CubeLUTInputSpace? = nil,
+        callierSpecularity: Float? = nil,
         grainScale: Float = 1.0,
         seed: UInt32? = nil
     ) {
@@ -138,11 +152,18 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         self.exposureEV = exposureEV
         self.whiteBalanceKelvin = whiteBalanceKelvin
         self.whiteBalanceDuv = whiteBalanceDuv
+        self.illuminantPreset = illuminantPreset
         self.opticalFilter = opticalFilter
         self.viewingKelvin = viewingKelvin
         self.scanContrast = scanContrast
         self.halationScale = halationScale
         self.enableDIR = enableDIR
+        self.developerExhaustion = developerExhaustion
+        self.shutterSeconds = shutterSeconds
+        self.pushPullStops = pushPullStops
+        self.scannerProfile = scannerProfile
+        self.lutInputSpace = lutInputSpace
+        self.callierSpecularity = callierSpecularity
         self.grainScale = grainScale
         self.seed = seed
     }
@@ -168,6 +189,18 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         }
         guard halationScale >= 0 else {
             throw AddonError.invalidProfile("Recipe 'halationScale' must be >= 0.")
+        }
+        if let exh = developerExhaustion, !(exh.isFinite && exh >= 0 && exh <= 1) {
+            throw AddonError.invalidProfile("Recipe 'developerExhaustion' must be in 0...1.")
+        }
+        if let sh = shutterSeconds, !(sh.isFinite && sh > 0 && sh <= 86400) {
+            throw AddonError.invalidProfile("Recipe 'shutterSeconds' must be in (0, 86400].")
+        }
+        if let pp = pushPullStops, !(pp.isFinite && pp >= -2.0 && pp <= 3.0) {
+            throw AddonError.invalidProfile("Recipe 'pushPullStops' must be in -2...3.")
+        }
+        if let cal = callierSpecularity, !(cal.isFinite && cal >= 0.0 && cal <= 1.0) {
+            throw AddonError.invalidProfile("Recipe 'callierSpecularity' must be in 0...1.")
         }
         guard grainScale >= 0 else {
             throw AddonError.invalidProfile("Recipe 'grainScale' must be >= 0.")

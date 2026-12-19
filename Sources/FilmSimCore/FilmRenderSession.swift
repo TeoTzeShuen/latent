@@ -60,6 +60,10 @@ public final class FilmRenderSession: @unchecked Sendable {
         let readout: ReadoutMode
         let viewingKelvin: Float?
         let enableDIR: Bool
+        let pushPullStops: Float
+        let scannerProfile: ScannerProfile
+        let lutInputSpace: CubeLUTInputSpace
+        let callierSpecularity: Float
         let addonsRevision: UInt64
     }
 
@@ -68,10 +72,14 @@ public final class FilmRenderSession: @unchecked Sendable {
         let exposureEV: Float
         let whiteBalanceKelvin: Float?
         let whiteBalanceDuv: Float?
+        let illuminantPreset: SceneIlluminantPreset
         let opticalFilter: OpticalFilter
         let halationScale: Float
         let gauge: FilmGauge
         let enableDIR: Bool
+        let developerExhaustion: Float
+        let shutterSeconds: Float?
+        let pushPullStops: Float
         let addonsRevision: UInt64
     }
 
@@ -275,6 +283,10 @@ public final class FilmRenderSession: @unchecked Sendable {
             readout: options.readout,
             viewingKelvin: options.viewingKelvin,
             enableDIR: options.enableDIR,
+            pushPullStops: options.pushPullStops,
+            scannerProfile: options.scannerProfile,
+            lutInputSpace: options.lutInputSpace,
+            callierSpecularity: options.callierSpecularity,
             addonsRevision: pipeline.addons.revision
         )
         let cached: PreparedStock? = cacheLock.withLock {
@@ -297,10 +309,14 @@ public final class FilmRenderSession: @unchecked Sendable {
             exposureEV: options.exposureEV,
             whiteBalanceKelvin: options.whiteBalanceKelvin,
             whiteBalanceDuv: options.whiteBalanceDuv,
+            illuminantPreset: options.illuminantPreset,
             opticalFilter: options.opticalFilter,
             halationScale: options.halationScale,
             gauge: options.gauge,
             enableDIR: options.enableDIR,
+            developerExhaustion: options.developerExhaustion,
+            shutterSeconds: options.shutterSeconds ?? metadata.shutterSeconds,
+            pushPullStops: options.pushPullStops,
             addonsRevision: pipeline.addons.revision
         )
     }
@@ -321,7 +337,8 @@ public final class FilmRenderSession: @unchecked Sendable {
             colorSpace: colorSpace,
             prepared: prepared,
             options: options,
-            ambientReferenceD65: metadata.decodeMode == .physicalAmbient
+            ambientReferenceD65: metadata.decodeMode == .physicalAmbient,
+            sourceShutterSeconds: metadata.shutterSeconds
         )
         cacheLock.withLock {
             cachedMacroKey = key
