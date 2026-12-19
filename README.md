@@ -1,10 +1,11 @@
-<img src="Sources/Latent/Resources/AppIcon.png" alt="Latent app icon" width="96" align="left">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner_dark.webp">
+    <img src="docs/images/banner_light.webp" alt="Latent" width="503">
+  </picture>
+</p>
 
-# Latent
-
-A physically-based analog film and silver halide crystal simulator built natively for Apple Silicon Macs using **Swift + Metal + LibRaw**.
-
-<br clear="left">
+<p align="center">A physically-based analog film and silver halide crystal simulator for Apple Silicon Macs.<br>Built with <b>Swift + Metal + LibRaw</b>.</p>
 
 ![Remjet-free halation: Digital RAW vs Vision3 500T vs Liminal 640T](docs/images/spread_halation.jpg)
 
