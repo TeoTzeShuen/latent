@@ -538,7 +538,7 @@ private struct Microscope3DExtractUniforms {
     var cloudRadiusUm: Float
     var sizeSpread: Float
     var dSpanCh: Float
-    var pad0: Float = 0.0
+    var isReversal: Float = 0.0
 }
 
 private struct Microscope3DRayGridUniforms {
@@ -649,10 +649,11 @@ extension FilmPipeline {
                     filmWidthUm: gp.filmWidthUm,
                     filmHeightUm: gp.filmHeightUm,
                     cellUm: cellUm,
-                    crystalsPerSqUm: gp.effN[s],
-                    cloudRadiusUm: gp.cloudRadiusUm[s],
+                    crystalsPerSqUm: gp.effN[s] * gp.channelCrystalScale[ch],
+                    cloudRadiusUm: gp.cloudRadiusUm[s] * gp.channelRadiusScale[ch],
                     sizeSpread: grain.sizeSpread,
-                    dSpanCh: dSpanCh
+                    dSpanCh: dSpanCh,
+                    isReversal: (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0
                 )
                 enc.setBytes(&u, length: MemoryLayout<Microscope3DExtractUniforms>.stride, index: 0)
 

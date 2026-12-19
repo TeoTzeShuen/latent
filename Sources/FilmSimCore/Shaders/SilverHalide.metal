@@ -22,11 +22,13 @@ struct GrainUniforms {
     float couplerPoolRatio;
     float sizeSpread;
     float grainScale;
-    float4 dSpan;      // rgb = D_max - D_min per channel
-    float4 subWeights; // xyz = [Fast, Mid, Slow] normalized weights
-    float4 crystalsPerSqUm; // xyz = effective crystal density (crystals / um^2) per sublayer
-    float4 cloudRadiusUm;   // xyz = characteristic radius (um) per sublayer
-    float4 cellSizeUm;      // xyz = spatial hash cell size (um) per sublayer
+    float4 dSpan;               // rgb = D_max - D_min per channel
+    float4 subWeights;          // xyz = [Fast, Mid, Slow] normalized weights
+    float4 crystalsPerSqUm;     // xyz = effective crystal density (crystals / um^2) per sublayer
+    float4 cloudRadiusUm;       // xyz = characteristic radius (um) per sublayer
+    float4 cellSizeUm;          // xyz = spatial hash cell size (um) per sublayer
+    float4 channelCrystalScale; // xyz = per-channel [R, G, B] crystal density scale, w = microDirStrength [0..1]
+    float4 channelRadiusScale;  // xyz = per-channel [R, G, B] cloud radius scale, w = unused
 };
 
 struct MicroscopeUniforms {
@@ -51,22 +53,32 @@ struct MicroscopeUniforms {
     float4 crystalsPerSqUm;
     float4 cloudRadiusUm;
     float4 cellSizeUm;
+    float4 channelCrystalScale;
+    float4 channelRadiusScale;
 };
 
-// Exact analytical coupler-pool pre-compensation so E[C*(1 - exp(-x/C))] ≈ m.
-inline float couplerComp(float m, float C) {
+// 2nd-order Jensen cumulant coupler-pool pre-compensation:
+// Solves u - 0.5*eta*u^2 = -ln(1 - m/C) where eta = exp(sigmaSize^2) / N_eff is the compound Poisson
+// relative variance of local dye demand, eliminating concave coupler density sag on coarse stocks (~4 FLOPs).
+inline float couplerComp(float m, float C, float eta) {
     if (C <= 1e-5f || m <= 1e-6f) return 1.0f;
     float ratio = min(m / C, 0.94f);
-    return (-C * log(1.0f - ratio)) / max(m, 1e-6f);
+    float alpha = -log(1.0f - ratio);
+    float etaClamped = max(eta, 0.0f);
+    float disc = min(2.0f * etaClamped * alpha, 0.72f);
+    float u = (disc > 1e-4f)
+        ? ((1.0f - sqrt(1.0f - disc)) / max(etaClamped, 1e-6f))
+        : (alpha * (1.0f + 0.5f * etaClamped * alpha));
+    return (C * u) / max(m, 1e-6f);
 }
 
 // ---------------------------------------------------------------------------
 // 1. Threadgroup-Cooperative Silver Halide Crystal & Dye-Cloud Kernel
 //    (Powers both `--grain-mode crystal` [full 14.7B crystals] and `--grain-mode fast`)
-//    Zero persistent crystal DRAM; 8 KB threadgroup SRAM per 16x16 pixel tile.
+//    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile.
 // ---------------------------------------------------------------------------
 kernel void crystal_tiled_develop(
-    texture2d<float, access::read> macroDensityTex [[texture(0)]],
+    texture2d<float, access::sample> macroDensityTex [[texture(0)]],
     texture2d<float, access::write> outDensityTex [[texture(1)]],
     constant GrainUniforms &u [[buffer(0)]],
     constant float4 *probLUT [[buffer(1)]],
@@ -74,10 +86,12 @@ kernel void crystal_tiled_develop(
     uint2 tid [[thread_position_in_threadgroup]],
     uint lid [[thread_index_in_threadgroup]]
 ) {
-    // 16x16 pixels -> 32x32 sub-pixel transmittance grid (2x2 sub-pixels per output pixel) = 8 KB SRAM.
+    // 16x16 pixels -> 32x32 sub-pixel transmittance grid (2x2 sub-pixels per output pixel) = 12 KB SRAM.
     threadgroup atomic_uint tgSubDemand[1024];
     threadgroup float tgChanDensity[1024];
+    threadgroup float tgFastScratch[1024];
 
+    constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     const uint tileX0 = u.tileOriginX + tgid.x * 16u;
     const uint tileY0 = u.tileOriginY + tgid.y * 16u;
     const uint px = tileX0 + tid.x;
@@ -89,6 +103,8 @@ kernel void crystal_tiled_develop(
     const float subPitchUm = pitchUm * 0.5f;
     const float invSubPitchUm = 1.0f / subPitchUm;
     const float invSubArea = invSubPitchUm * invSubPitchUm;
+    const float invFilmWUm = 1.0f / max(float(u.width) * pitchUm, 1e-4f);
+    const float invFilmHUm = 1.0f / max(float(u.height) * pitchUm, 1e-4f);
 
     const float tileMinXUm = float(tileX0) * pitchUm;
     const float tileMinYUm = float(tileY0) * pitchUm;
@@ -97,6 +113,9 @@ kernel void crystal_tiled_develop(
 
     const uint channels = (u.isBW != 0u) ? 1u : 3u;
     float3 finalDensity = float3(0.0f);
+    const float sigmaSize = u.sizeSpread;
+    const float polyMoment2 = exp(sigmaSize * sigmaSize);
+    const float maxRadiusScale = sqrt(exp(2.8f * sigmaSize - 0.5f * sigmaSize * sigmaSize));
 
     for (uint ch = 0u; ch < channels; ++ch) {
         // Clear 32x32 channel density accumulator (4 sub-pixels per thread).
@@ -108,6 +127,8 @@ kernel void crystal_tiled_develop(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float dSpanCh = max(u.dSpan[ch], 0.1f);
+        float chNScale = max(u.channelCrystalScale[ch], 0.05f);
+        float chRScale = max(u.channelRadiusScale[ch], 0.1f);
 
         for (uint s = 0u; s < 3u; ++s) {
             // Clear 32x32 sublayer demand grid.
@@ -118,15 +139,19 @@ kernel void crystal_tiled_develop(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             float wSub = u.subWeights[s];
-            float nSub = u.crystalsPerSqUm[s];
-            float radiusUm = u.cloudRadiusUm[s];
+            float nSub = u.crystalsPerSqUm[s] * chNScale;
+            float radiusUm = u.cloudRadiusUm[s] * chRScale;
             float cellUm = u.cellSizeUm[s];
             float subDMax = wSub * dSpanCh;
             float Cpool = (u.isBW != 0u || u.couplerPoolRatio <= 0.0f) ? 0.0f : (u.couplerPoolRatio * subDMax);
 
+            // Effective dye-cloud sampling area for 2nd-order Jensen cumulant variance eta = exp(sigma^2) / (nSub*pDev*A_eff).
+            float cloudAreaEff = (u.isBW != 0u)
+                ? (3.14159265f * radiusUm * radiusUm)
+                : (4.0f * 3.14159265f * radiusUm * radiusUm * 0.732615f);
+            float sampleAreaEff = subPitchUm * subPitchUm + cloudAreaEff;
+
             // Cutoff radius including log-normal polymorphism (z <= 2.8) so large clouds aren't clipped at tile borders.
-            float sigmaSize = u.sizeSpread;
-            float maxRadiusScale = sqrt(exp(2.8f * sigmaSize - 0.5f * sigmaSize * sigmaSize));
             float rCut = ((u.isBW != 0u) ? (1.5f * radiusUm) : (2.6f * radiusUm)) * maxRadiusScale;
             float padUm = max(rCut, subPitchUm);
 
@@ -148,21 +173,26 @@ kernel void crystal_tiled_develop(
                 int cx = cx0 + rx;
                 int cy = cy0 + ry;
 
-                // Evaluate macro exposure/density at micro-cell center.
+                // Bilinear macro density sampling at micro-cell center (eliminates nearest-neighbor edge stepping).
                 float cellCenterXUm = (float(cx) + 0.5f) * cellUm;
                 float cellCenterYUm = (float(cy) + 0.5f) * cellUm;
-                int srcX = clamp(int(floor(cellCenterXUm / pitchUm)), 0, int(u.width) - 1);
-                int srcY = clamp(int(floor(cellCenterYUm / pitchUm)), 0, int(u.height) - 1);
+                float2 cellUV = float2(cellCenterXUm * invFilmWUm, cellCenterYUm * invFilmHUm);
 
-                float dMacroCell = macroDensityTex.read(uint2(srcX, srcY))[ch];
+                float dMacroCell = max(macroDensityTex.sample(linSampler, cellUV)[ch], 0.0f);
                 if (dMacroCell <= 1e-6f) continue;
 
                 float qCell = clamp(dMacroCell / dSpanCh, 0.0f, 1.0f);
-                float3 probs = sampleSublayerProbs(probLUT, qCell);
+                // E-6 reversal: first developer bleaches fast highlight crystals (1 - q), leaving
+                // remaining unexposed crystals (p_dye = 1 - p_firstDev) to form positive dye clouds.
+                float3 probs = (u.channelRadiusScale.w > 0.5f)
+                    ? max(float3(0.0f), float3(1.0f) - sampleSublayerProbs(probLUT, 1.0f - qCell))
+                    : sampleSublayerProbs(probLUT, qCell);
                 float pDev = probs[s];
                 if (pDev <= 1e-6f) continue;
 
-                float comp = couplerComp(subDMax * pDev, Cpool);
+                float nEff = max(nSub * pDev * sampleAreaEff, 0.25f);
+                float eta = polyMoment2 / nEff;
+                float comp = couplerComp(subDMax * pDev, Cpool, eta);
                 uint rng = seedCell(cx, cy, s, ch, u.seed);
 
                 // Fixed-site crystal count in this micro-cell (deterministic per cell!).
@@ -303,12 +333,87 @@ kernel void crystal_tiled_develop(
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Apply Jarvis finite coupler-pool saturation per sub-pixel and accumulate into channel density.
+            // In-SRAM 3x3 / 5x5 Jarvis exponential dye-cloud filter in fastMode (~0.05 ms)
+            // aligns fast-mode Wiener NPS spatial correlation with crystal-by-crystal mode.
+            uint idxs[4] = { b00, b00 + 1u, b00 + 32u, b00 + 33u };
+            bool applyJarvisFast = (u.fastMode != 0u) && (radiusUm > 0.25f * subPitchUm);
+            if (applyJarvisFast) {
+                for (int m = 0; m < 4; ++m) {
+                    tgFastScratch[idxs[m]] = float(atomic_load_explicit(&tgSubDemand[idxs[m]], memory_order_relaxed)) * INV_FIXED_SCALE;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                int rad = (2.2f * radiusUm > 1.25f * subPitchUm) ? 2 : 1;
+                float s = subPitchUm / max(radiusUm, 0.05f);
+                // Precompute radial Jarvis exponential (or Nutting B&W disk) weights once per sublayer.
+                float w0 = 1.0f;
+                float w1 = (u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 1.0f * s) : exp(-1.0f * s);
+                float wD = (u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 1.41421356f * s) : exp(-1.41421356f * s);
+                float w2 = (rad == 2) ? ((u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 2.0f * s) : exp(-2.0f * s)) : 0.0f;
+                float w21 = (rad == 2) ? ((u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 2.23606798f * s) : exp(-2.23606798f * s)) : 0.0f;
+                float w22 = (rad == 2) ? ((u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 2.82842712f * s) : exp(-2.82842712f * s)) : 0.0f;
+                float invWSum = 1.0f / max(w0 + 4.0f * w1 + 4.0f * wD + 4.0f * w2 + 8.0f * w21 + 4.0f * w22, 1e-6f);
+
+                for (int m = 0; m < 4; ++m) {
+                    int sx = int(idxs[m] & 31u);
+                    int sy = int(idxs[m] >> 5u);
+                    int xm1 = max(sx - 1, 0), xp1 = min(sx + 1, 31);
+                    int ym1 = max(sy - 1, 0), yp1 = min(sy + 1, 31);
+                    int r0 = sy * 32, rm1 = ym1 * 32, rp1 = yp1 * 32;
+                    float acc = w0 * tgFastScratch[r0 + sx]
+                        + w1 * (tgFastScratch[r0 + xm1] + tgFastScratch[r0 + xp1] + tgFastScratch[rm1 + sx] + tgFastScratch[rp1 + sx])
+                        + wD * (tgFastScratch[rm1 + xm1] + tgFastScratch[rm1 + xp1] + tgFastScratch[rp1 + xm1] + tgFastScratch[rp1 + xp1]);
+                    if (rad == 2) {
+                        int xm2 = max(sx - 2, 0), xp2 = min(sx + 2, 31);
+                        int ym2 = max(sy - 2, 0), yp2 = min(sy + 2, 31);
+                        int rm2 = ym2 * 32, rp2 = yp2 * 32;
+                        acc += w2 * (tgFastScratch[r0 + xm2] + tgFastScratch[r0 + xp2] + tgFastScratch[rm2 + sx] + tgFastScratch[rp2 + sx])
+                            + w21 * (tgFastScratch[rm1 + xm2] + tgFastScratch[rm1 + xp2] + tgFastScratch[rp1 + xm2] + tgFastScratch[rp1 + xp2]
+                                   + tgFastScratch[rm2 + xm1] + tgFastScratch[rm2 + xp1] + tgFastScratch[rp2 + xm1] + tgFastScratch[rp2 + xp1])
+                            + w22 * (tgFastScratch[rm2 + xm2] + tgFastScratch[rm2 + xp2] + tgFastScratch[rp2 + xm2] + tgFastScratch[rp2 + xp2]);
+                    }
+                    float demand = acc * invWSum;
+                    float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
+                    tgChanDensity[idxs[m]] += dSub;
+                }
+            } else {
+                // Apply Jarvis finite coupler-pool saturation per sub-pixel and accumulate into channel density.
+                for (int m = 0; m < 4; ++m) {
+                    float demand = float(atomic_load_explicit(&tgSubDemand[idxs[m]], memory_order_relaxed)) * INV_FIXED_SCALE;
+                    float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
+                    tgChanDensity[idxs[m]] += dSub;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Optional post-grain micro-DIR grain suppression (Jarvis 1997): smooths only the high-frequency
+        // grain residual (dSub - dMacro) in SRAM while keeping underlying macro image edges razor-sharp.
+        float microDir = (u.isBW == 0u) ? u.channelCrystalScale.w : 0.0f;
+        if (microDir > 1e-4f) {
+            float2 pxUV = float2((float(px) + 0.5f) / float(u.width), (float(py) + 0.5f) / float(u.height));
+            float dMacroPx = max(macroDensityTex.sample(linSampler, pxUV)[ch], 0.0f);
             uint idxs[4] = { b00, b00 + 1u, b00 + 32u, b00 + 33u };
             for (int m = 0; m < 4; ++m) {
-                float demand = float(atomic_load_explicit(&tgSubDemand[idxs[m]], memory_order_relaxed)) * INV_FIXED_SCALE;
-                float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
-                tgChanDensity[idxs[m]] += dSub;
+                tgFastScratch[idxs[m]] = tgChanDensity[idxs[m]] - dMacroPx;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float blend = clamp(microDir * 0.65f, 0.0f, 0.75f);
+            for (int m = 0; m < 4; ++m) {
+                int sx = int(idxs[m] & 31u);
+                int sy = int(idxs[m] >> 5u);
+                float gSum = 0.0f;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int ny = clamp(sy + dy, 0, 31);
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int nx = clamp(sx + dx, 0, 31);
+                        gSum += tgFastScratch[ny * 32 + nx];
+                    }
+                }
+                float gMean = gSum * (1.0f / 9.0f);
+                float gSuppressed = mix(tgFastScratch[idxs[m]], gMean, blend);
+                tgChanDensity[idxs[m]] = max(0.0f, dMacroPx + gSuppressed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -365,23 +470,29 @@ kernel void crystal_microscope(
     uint channels = (u.isBW != 0u) ? 1u : 3u;
     float3 finalD = float3(0.0f);
     float sigmaSize = u.sizeSpread;
+    float polyMoment2 = exp(sigmaSize * sigmaSize);
     float maxRadiusScale = sqrt(exp(2.8f * sigmaSize - 0.5f * sigmaSize * sigmaSize));
 
     for (uint ch = 0u; ch < channels; ++ch) {
         float dSpanCh = max(u.dSpan[ch], 0.1f);
+        float chNScale = max(u.channelCrystalScale[ch], 0.05f);
+        float chRScale = max(u.channelRadiusScale[ch], 0.1f);
         float chanD = 0.0f;
 
         for (uint s = 0u; s < 3u; ++s) {
             float wSub = u.subWeights[s];
-            float nSub = u.crystalsPerSqUm[s];
+            float nSub = u.crystalsPerSqUm[s] * chNScale;
             if (nSub <= 1e-6f) continue;
 
-            float radiusUm = u.cloudRadiusUm[s];
+            float radiusUm = u.cloudRadiusUm[s] * chRScale;
             float cellUm = u.cellSizeUm[s];
             float subDMax = wSub * dSpanCh;
             float Cpool = (u.isBW != 0u || u.couplerPoolRatio <= 0.0f) ? 0.0f : (u.couplerPoolRatio * subDMax);
             float vBase = subDMax / max(nSub, 1e-6f);
             float lambdaCell = nSub * cellUm * cellUm;
+            float cloudAreaEff = (u.isBW != 0u)
+                ? (3.14159265f * radiusUm * radiusUm)
+                : (4.0f * 3.14159265f * radiusUm * radiusUm * 0.732615f);
 
             float rCutMax = ((u.isBW != 0u) ? (1.35f * radiusUm) : (2.6f * radiusUm)) * maxRadiusScale;
             float rCutMax2 = rCutMax * rCutMax;
@@ -412,10 +523,13 @@ kernel void crystal_microscope(
                     if (dMacroCell <= 1e-6f) continue;
 
                     float qCell = clamp(dMacroCell / dSpanCh, 0.0f, 1.0f);
-                    float pDev = sampleSublayerProbs(probLUT, qCell)[s];
+                    float pDev = (u.channelRadiusScale.w > 0.5f)
+                        ? max(0.0f, 1.0f - sampleSublayerProbs(probLUT, 1.0f - qCell)[s])
+                        : sampleSublayerProbs(probLUT, qCell)[s];
                     if (pDev <= 1e-6f) continue;
 
-                    float comp = couplerComp(subDMax * pDev, Cpool);
+                    float nEff = max(nSub * pDev * cloudAreaEff, 0.25f);
+                    float comp = couplerComp(subDMax * pDev, Cpool, polyMoment2 / nEff);
                     uint rng = seedCell(cx, cy, s, ch, u.seed);
                     uint nSites = drawPoisson(lambdaCell, rng);
 

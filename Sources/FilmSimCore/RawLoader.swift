@@ -92,6 +92,19 @@ public enum RawLoader {
             }
         }
 
+        // Phase 5.12: Pure-Metal GPU Bayer Opposed-Color / Guided-Laplacian Highlight Reconstruction
+        // on 2x2 Bayer CFA sensors (gracefully falls back to LibRaw reconstruct on linear DNG / X-Trans).
+        if highlightMode == .gpuBayer {
+            if let gpuImg = try? decodeGPUBayerHDR(
+                lr: lr,
+                colorSpace: colorSpace,
+                decodeMode: decodeMode,
+                metadata: metadata
+            ) {
+                return gpuImg
+            }
+        }
+
         try check(libraw_dcraw_process(lr), stage: "dcraw_process")
 
         // When highlight > 0 (unclip / blend / reconstruct), LibRaw normalizes applied WB multipliers
@@ -141,6 +154,328 @@ public enum RawLoader {
         metadata.peakLinearValue = image.metadata.peakLinearValue
         image.metadata = metadata
         return image
+    }
+
+    /// Extracts black-subtracted 2x2 Bayer CFA from an unpacked LibRaw handle and executes pure-Metal
+    /// Malvar-He-Cutler demosaic + opposed-color / guided-Laplacian highlight reconstruction (+1.0..2.5 stops).
+    /// Returns `nil` for non-Bayer sources (linear DNG, X-Trans, monochrome) so `load` falls back cleanly.
+    private static func decodeGPUBayerHDR(
+        lr: UnsafeMutablePointer<libraw_data_t>,
+        colorSpace: WorkingColorSpace,
+        decodeMode: RawDecodeMode,
+        metadata: RawImageMetadata
+    ) throws -> LinearImage? {
+        let base = UnsafeRawPointer(lr)
+        let idataPtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.idata)!)
+            .assumingMemoryBound(to: libraw_iparams_t.self)
+        let filters = idataPtr.pointee.filters
+        guard filters != 0 && filters != 9 else {
+            return nil // linear DNG or X-Trans -> let LibRaw handle it
+        }
+
+        let rawdataPtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.rawdata)!)
+            .assumingMemoryBound(to: libraw_rawdata_t.self)
+        let rawImagePtr = UnsafeRawPointer(rawdataPtr)
+            .advanced(by: MemoryLayout<libraw_rawdata_t>.offset(of: \.raw_image)!)
+            .assumingMemoryBound(to: UnsafeMutablePointer<UInt16>?.self).pointee
+        guard rawImagePtr != nil else {
+            return nil
+        }
+
+        // Convert raw CFA -> lr->image and apply LibRaw's exact per-channel / 2x2 DNG black-level subtraction.
+        try check(libraw_raw2image(lr), stage: "raw2image")
+        libraw_subtract_black(lr)
+
+        let sizesPtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.sizes)!)
+            .assumingMemoryBound(to: libraw_image_sizes_t.self)
+        let width = Int(sizesPtr.pointee.iwidth)
+        let height = Int(sizesPtr.pointee.iheight)
+        let flip = Int(sizesPtr.pointee.flip)
+        guard width >= 8, height >= 8 else { return nil }
+
+        let imagePtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.image)!)
+            .assumingMemoryBound(to: UnsafeMutablePointer<(UInt16, UInt16, UInt16, UInt16)>?.self).pointee
+        guard let img4 = imagePtr else { return nil }
+
+        let colorPtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.color)!)
+            .assumingMemoryBound(to: libraw_colordata_t.self)
+        let maximum = Float(
+            UnsafeRawPointer(colorPtr)
+                .advanced(by: MemoryLayout<libraw_colordata_t>.offset(of: \.maximum)!)
+                .assumingMemoryBound(to: UInt32.self).pointee
+        )
+        guard maximum > 16.0 else { return nil }
+
+        // Read 2x2 Bayer pattern (LibRaw channel 3 = second Green -> map to 1 for shader, keep raw index for img4).
+        let rawPat = (
+            Int(libraw_COLOR(lr, 0, 0)),
+            Int(libraw_COLOR(lr, 0, 1)),
+            Int(libraw_COLOR(lr, 1, 0)),
+            Int(libraw_COLOR(lr, 1, 1))
+        )
+        let shaderPat = SIMD4<UInt32>(
+            UInt32(rawPat.0 == 3 ? 1 : rawPat.0),
+            UInt32(rawPat.1 == 3 ? 1 : rawPat.1),
+            UInt32(rawPat.2 == 3 ? 1 : rawPat.2),
+            UInt32(rawPat.3 == 3 ? 1 : rawPat.3)
+        )
+
+        // Pack the active black-subtracted CFA pixel per site into contiguous [UInt16].
+        let pixelCount = width * height
+        var sumCh = SIMD3<Double>(0, 0, 0)
+        var cntCh = SIMD3<Double>(0, 0, 0)
+        let cfa = [UInt16](unsafeUninitializedCapacity: pixelCount) { dst, initCount in
+            for y in 0..<height {
+                let rowOff = y * width
+                let pRow = (y & 1) == 0 ? (rawPat.0, rawPat.1) : (rawPat.2, rawPat.3)
+                for x in 0..<width {
+                    let c = (x & 1) == 0 ? pRow.0 : pRow.1
+                    let px = img4[rowOff + x]
+                    let val: UInt16
+                    switch c {
+                    case 0: val = px.0
+                    case 1: val = px.1
+                    case 2: val = px.2
+                    default: val = px.3
+                    }
+                    dst[rowOff + x] = val
+                    if decodeMode == .autoWB {
+                        let ci = (c == 3) ? 1 : c
+                        sumCh[ci] += Double(val)
+                        cntCh[ci] += 1.0
+                    }
+                }
+            }
+            initCount = pixelCount
+        }
+
+        // Resolve white-balance multipliers normalized so min(wb) == 1.0 (matches LibRaw highlight=0 midtone exposure
+        // while keeping unclipped Red/Blue channels strictly > 1.0 above Green clip ceiling!).
+        let camMulT = UnsafeRawPointer(colorPtr)
+            .advanced(by: MemoryLayout<libraw_colordata_t>.offset(of: \.cam_mul)!)
+            .assumingMemoryBound(to: (Float, Float, Float, Float).self).pointee
+        let preMulT = UnsafeRawPointer(colorPtr)
+            .advanced(by: MemoryLayout<libraw_colordata_t>.offset(of: \.pre_mul)!)
+            .assumingMemoryBound(to: (Float, Float, Float, Float).self).pointee
+
+        var rawWB: SIMD3<Float>
+        switch decodeMode {
+        case .cameraWB:
+            if camMulT.0 > 1e-4 && camMulT.1 > 1e-4 && camMulT.2 > 1e-4 {
+                rawWB = SIMD3<Float>(camMulT.0, camMulT.1, camMulT.2)
+            } else {
+                rawWB = SIMD3<Float>(max(preMulT.0, 1e-4), max(preMulT.1, 1e-4), max(preMulT.2, 1e-4))
+            }
+        case .physicalAmbient:
+            if preMulT.0 > 1e-4 && preMulT.1 > 1e-4 && preMulT.2 > 1e-4 {
+                rawWB = SIMD3<Float>(preMulT.0, preMulT.1, preMulT.2)
+            } else {
+                rawWB = SIMD3<Float>(1, 1, 1)
+            }
+        case .autoWB:
+            let avgR = sumCh.x / max(cntCh.x, 1.0)
+            let avgG = sumCh.y / max(cntCh.y, 1.0)
+            let avgB = sumCh.z / max(cntCh.z, 1.0)
+            rawWB = SIMD3<Float>(
+                Float(avgG / max(avgR, 1e-4)),
+                1.0,
+                Float(avgG / max(avgB, 1e-4))
+            )
+        }
+        let minWB = max(min(rawWB.x, min(rawWB.y, rawWB.z)), 1e-5)
+        let wbGain = rawWB / minWB
+
+        // Compose cameraRGB -> sRGB (LibRaw rgb_cam) -> target WorkingColorSpace.
+        let rgbCamT = UnsafeRawPointer(colorPtr)
+            .advanced(by: MemoryLayout<libraw_colordata_t>.offset(of: \.rgb_cam)!)
+            .assumingMemoryBound(to: ((Float, Float, Float, Float), (Float, Float, Float, Float), (Float, Float, Float, Float)).self).pointee
+        guard let rgbCamD = extract3x3From3x4(rgbCamT) else { return nil }
+        let rgbCam = rgbCamD.map { Float($0) }
+        let srgbToWork = Spectral.matMul3(Spectral.xyzToWorkingMatrix(colorSpace), SpectralTables.srgbToXYZ)
+        let camToWork = Spectral.matMul3(srgbToWork, rgbCam)
+
+        let reconstructor = try BayerHDRReconstructor.shared()
+        return try reconstructor.reconstruct(
+            cfa: cfa,
+            width: width,
+            height: height,
+            bayerPattern: shaderPat,
+            maximum: maximum,
+            wbGain: wbGain,
+            camToWork: camToWork,
+            flip: flip,
+            colorSpace: colorSpace,
+            metadata: metadata
+        )
+    }
+
+    /// Merges 2 or more exposure-bracketed RAW/HDR files into a single unbounded scene-referred float32 HDR `LinearImage`
+    /// using EXIF EV ratios verified photometrically across midtones and photon-shot-noise + Hermite anti-clip weighting.
+    public static func mergeExposureBrackets(
+        urls: [URL],
+        colorSpace: WorkingColorSpace = .linearDisplayP3,
+        decodeMode: RawDecodeMode = .cameraWB,
+        highlightMode: RawHighlightMode = .clip
+    ) throws -> LinearImage {
+        guard urls.count >= 2 else {
+            throw RawLoaderError.unsupportedFormat("Exposure bracket merge requires at least 2 images (got \(urls.count)).")
+        }
+        let images = try urls.map { url in
+            try load(url: url, colorSpace: colorSpace, decodeMode: decodeMode, highlightMode: highlightMode)
+        }
+        return try mergeExposureBrackets(images: images)
+    }
+
+    /// Merges 2 or more aligned linear `LinearImage` exposure brackets into an unbounded float32 HDR `LinearImage`.
+    public static func mergeExposureBrackets(images: [LinearImage]) throws -> LinearImage {
+        guard images.count >= 2 else {
+            throw RawLoaderError.unsupportedFormat("Exposure bracket merge requires at least 2 images (got \(images.count)).")
+        }
+        let w = images[0].width
+        let h = images[0].height
+        let cs = images[0].colorSpace
+        for img in images.dropFirst() {
+            guard img.width == w && img.height == h else {
+                throw RawLoaderError.unsupportedFormat("Bracket dimensions mismatch: expected \(w)x\(h), got \(img.width)x\(img.height).")
+            }
+        }
+
+        // Estimate each bracket's linear luminance mean (midtone brightness) to identify the middle reference bracket.
+        let pixelCount = w * h
+        let strideStep = max(1, pixelCount / 16384)
+        func midtoneEstimate(_ img: LinearImage) -> Double {
+            var sum = 0.0
+            var cnt = 0.0
+            for p in stride(from: 0, to: pixelCount, by: strideStep) {
+                let idx = p * 4
+                let y = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
+                if y.isFinite && y > 1e-4 && y < 0.85 {
+                    sum += y
+                    cnt += 1.0
+                }
+            }
+            return cnt > 0 ? (sum / cnt) : 0.18
+        }
+
+        let sortedIndices = images.indices.sorted { midtoneEstimate(images[$0]) < midtoneEstimate(images[$1]) }
+        let ordered = sortedIndices.map { images[$0] }
+        let refIdx = ordered.count / 2 // middle exposure as 1.0x reference anchor
+        let refImg = ordered[refIdx]
+
+        // Compute relative linear exposure multiplier e_i = E_i / E_ref (using EXIF EV with photometric verification).
+        func exifExposureScore(_ m: RawImageMetadata) -> Double? {
+            guard let t = m.shutterSeconds, t > 0 else { return nil }
+            let iso = Double(m.iso ?? 100.0)
+            let ap = Double(m.aperture ?? 2.8)
+            guard iso > 0 && ap > 0 else { return nil }
+            return Double(t) * (iso / 100.0) / (ap * ap)
+        }
+
+        func photometricRatio(_ img: LinearImage, to ref: LinearImage) -> Double? {
+            var ratios: [Double] = []
+            ratios.reserveCapacity(4096)
+            for p in stride(from: 0, to: pixelCount, by: strideStep) {
+                let idx = p * 4
+                let a = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
+                let b = 0.2126 * Double(ref.pixels[idx]) + 0.7152 * Double(ref.pixels[idx + 1]) + 0.0722 * Double(ref.pixels[idx + 2])
+                if a > 0.03 && a < 0.75 && b > 0.03 && b < 0.75 {
+                    ratios.append(a / b)
+                }
+            }
+            guard ratios.count >= 16 else { return nil }
+            ratios.sort()
+            return ratios[ratios.count / 2]
+        }
+
+        let refExif = exifExposureScore(refImg.metadata)
+        var relExposures = [Double](repeating: 1.0, count: ordered.count)
+        for i in ordered.indices where i != refIdx {
+            let photoR = photometricRatio(ordered[i], to: refImg)
+            if let r0 = refExif, let ri = exifExposureScore(ordered[i].metadata), r0 > 0, ri > 0 {
+                let exifR = ri / r0
+                if let pr = photoR, abs(log2(max(pr / exifR, 1e-6))) > 0.12 {
+                    relExposures[i] = pr
+                } else {
+                    relExposures[i] = exifR
+                }
+            } else if let pr = photoR {
+                relExposures[i] = pr
+            } else {
+                // Fallback for completely non-overlapping extreme brackets without EXIF: ratio of midtone estimates.
+                relExposures[i] = max(midtoneEstimate(ordered[i]) / max(midtoneEstimate(refImg), 1e-6), 1e-4)
+            }
+        }
+
+        // Optimal variance-weighted linear merge with Hermite anti-clip roll-off (0.78 -> 0.96).
+        let nBrackets = ordered.count
+        let invExp = relExposures.map { Float(1.0 / max($0, 1e-6)) }
+        let snrWeight = relExposures.map { Float(($0 * $0) / ($0 + 0.02)) }
+        let rgbaCount = pixelCount * 4
+        var peak: Float = 0.0
+
+        let merged = [Float](unsafeUninitializedCapacity: rgbaCount) { dst, initCount in
+            for p in 0..<pixelCount {
+                let idx = p * 4
+                var accR: Float = 0.0
+                var accG: Float = 0.0
+                var accB: Float = 0.0
+                var wSum: Float = 0.0
+
+                for b in 0..<nBrackets {
+                    let px = ordered[b].pixels
+                    let r = max(0.0, px[idx])
+                    let g = max(0.0, px[idx + 1])
+                    let bl = max(0.0, px[idx + 2])
+                    let m = max(r, max(g, bl))
+                    let clipW: Float
+                    if m >= 0.96 {
+                        clipW = 0.0
+                    } else if m <= 0.78 {
+                        clipW = 1.0
+                    } else {
+                        let t = (m - 0.78) / 0.18
+                        clipW = 1.0 - t * t * (3.0 - 2.0 * t)
+                    }
+                    let w = clipW * snrWeight[b]
+                    if w > 0.0 {
+                        let s = invExp[b]
+                        accR += (r * s) * w
+                        accG += (g * s) * w
+                        accB += (bl * s) * w
+                        wSum += w
+                    }
+                }
+
+                let outR: Float
+                let outG: Float
+                let outB: Float
+                if wSum > 1e-9 {
+                    let invW = 1.0 / wSum
+                    outR = accR * invW
+                    outG = accG * invW
+                    outB = accB * invW
+                } else {
+                    // All brackets clipped (e.g. direct sun core): use darkest bracket (index 0) scaled cleanly.
+                    let darkPx = ordered[0].pixels
+                    let s = invExp[0]
+                    outR = max(0.0, darkPx[idx]) * s
+                    outG = max(0.0, darkPx[idx + 1]) * s
+                    outB = max(0.0, darkPx[idx + 2]) * s
+                }
+                dst[idx] = outR
+                dst[idx + 1] = outG
+                dst[idx + 2] = outB
+                dst[idx + 3] = 1.0
+                let mx = max(outR, max(outG, outB))
+                if mx > peak { peak = mx }
+            }
+            initCount = rgbaCount
+        }
+
+        var meta = refImg.metadata
+        meta.isFloatHDRSource = true
+        meta.peakLinearValue = peak
+        return LinearImage(width: w, height: h, colorSpace: cs, pixels: merged, metadata: meta)
     }
 
     /// Loads an OpenEXR, 32-bit float TIFF, or floating-point HDR DNG into an unbounded scene-linear

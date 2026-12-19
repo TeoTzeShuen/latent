@@ -3,6 +3,7 @@ import Foundation
 public enum FilmKind: String, Codable, Sendable {
     case colorNegative
     case bwNegative
+    case colorReversal
 }
 
 /// Physical viewing / optical readout geometry of a print medium.
@@ -167,6 +168,21 @@ public enum CubeLUTInputSpace: String, Codable, Sendable, CaseIterable {
         case .cineonLog: return 1.0
         case .adx10: return 2.0
         case .linear: return 3.0
+        }
+    }
+}
+
+/// Physical optical model for film-base halation backscatter.
+public enum HalationModel: String, Codable, Sendable, CaseIterable {
+    /// Exact 2D Fresnel Total-Internal-Reflection + Beer–Lambert + Mie-scatter PSF via quarter-res Metal FFT (DePalma & Gasper 1972).
+    case fresnelFFT = "fresnel_fft"
+    /// Classic 3-bounce geometric Gaussian pyramid.
+    case gaussianMultiBounce = "gaussian"
+
+    public var displayName: String {
+        switch self {
+        case .fresnelFFT: return "Fresnel-TIR FFT"
+        case .gaussianMultiBounce: return "Gaussian Multi-Bounce"
         }
     }
 }
@@ -396,6 +412,26 @@ public struct GrainProfile: Codable, Sendable {
     public var couplerPoolRatio: Float
     /// Log-normal size spread sigma for natural grain polymorphism.
     public var sizeSpread: Float
+    /// Optional per-channel [R, G, B] crystal density multipliers calibrated against datasheet rms_curve (default [1, 1, 1]).
+    public var channelCrystalScale: [Float]?
+    /// Optional per-channel [R, G, B] dye-cloud radius multipliers (default [1, 1, 1]).
+    public var channelRadiusScale: [Float]?
+    /// Optional datasheet RMS granularity vs optical density slope calibration hint.
+    public var rmsDensitySlope: Float?
+
+    public var resolvedChannelCrystalScale: SIMD3<Float> {
+        if let s = channelCrystalScale, s.count == 3 {
+            return SIMD3<Float>(s[0], s[1], s[2])
+        }
+        return SIMD3<Float>(1, 1, 1)
+    }
+
+    public var resolvedChannelRadiusScale: SIMD3<Float> {
+        if let s = channelRadiusScale, s.count == 3 {
+            return SIMD3<Float>(s[0], s[1], s[2])
+        }
+        return SIMD3<Float>(1, 1, 1)
+    }
 }
 
 public struct FilmStockProfile: Codable, Sendable {
@@ -449,6 +485,15 @@ public struct FilmStockProfile: Codable, Sendable {
                 highOnsetSeconds: 1e-4,
                 highIntensityExponents: [0.06, 0.05, 0.07],
                 intensityCoupling: 0.35
+            )
+        case .colorReversal:
+            // Modern E-6 slide film (Ektachrome E100 / Provia 100F class: tight stability out to ~4 s, slight cool shadow crossover).
+            return ReciprocityProfile(
+                onsetSeconds: 4.0,
+                lowIntensityExponents: [0.22, 0.18, 0.25],
+                highOnsetSeconds: 1e-4,
+                highIntensityExponents: [0.05, 0.04, 0.06],
+                intensityCoupling: 0.30
             )
         }
     }
@@ -540,6 +585,16 @@ public struct FilmStockProfile: Codable, Sendable {
               grain.couplerPoolRatio.isFinite && grain.couplerPoolRatio >= 0,
               grain.sizeSpread.isFinite && grain.sizeSpread >= 0 else {
             throw AddonError.invalidProfile("Stock '\(id)' has invalid grain parameters.")
+        }
+        if let cs = grain.channelCrystalScale {
+            guard cs.count == 3 && cs.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 16 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' grain.channelCrystalScale must have 3 values in (0, 16].")
+            }
+        }
+        if let rs = grain.channelRadiusScale {
+            guard rs.count == 3 && rs.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 8 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' grain.channelRadiusScale must have 3 values in (0, 8].")
+            }
         }
         if let r = reciprocity {
             guard r.onsetSeconds.isFinite && r.onsetSeconds > 0,
@@ -757,8 +812,8 @@ public enum FilmStockLibrary {
         for ch in 0..<3 {
             let xs = logE[ch]
             let ys = density[ch]
-            dMin[ch] = ys.first ?? 0.0
-            dMax[ch] = ys.last ?? 2.5
+            dMin[ch] = ys.min() ?? 0.0
+            dMax[ch] = ys.max() ?? 2.5
             let interp = PCHIP1D(xs: xs, ys: ys)
             for i in 0..<resolution {
                 let x = minX + (maxX - minX) * Float(i) / Float(resolution - 1)
@@ -843,11 +898,13 @@ public enum FilmStockLibrary {
         }
 
         let res = rawTable.resolution
+        let isDecreasing = (res >= 2) && (rawTable.values[0] > rawTable.values[res - 1])
+        let indices: [Int] = isDecreasing ? Array((0..<res).reversed()) : Array(0..<res)
         var values = [Float](repeating: 0.0, count: 3 * res)
         var prevC = SIMD3<Double>(repeating: 0.0)
         var dMax = [Float](repeating: 0.0, count: 3)
 
-        for idx in 0..<res {
+        for idx in indices {
             let targetNet = SIMD3<Double>(
                 max(0.0, Double(rawTable.values[0 * res + idx] - rawTable.dMin[0])),
                 max(0.0, Double(rawTable.values[1 * res + idx] - rawTable.dMin[1])),
@@ -1026,9 +1083,15 @@ public enum FilmStockLibrary {
             var entries: [(stops: Float, table: BakedHDTable)] = [(0.0, normalAnalyticalHD)]
             for c in curves where abs(c.stops) > 1e-4 {
                 let raw = bakeHD(logE: c.hdLogE, density: c.hdDensity, resolution: res)
-                let ana = (stock.kind == .bwNegative)
-                    ? raw
-                    : bakeAnalyticalHD(rawTable: raw, baseDensity: stock.baseDensity, dyeDensity: stock.dyeDensity, statusFilters: Spectral.statusMFilters())
+                let ana: BakedHDTable
+                switch stock.kind {
+                case .bwNegative:
+                    ana = raw
+                case .colorNegative:
+                    ana = bakeAnalyticalHD(rawTable: raw, baseDensity: stock.baseDensity, dyeDensity: stock.dyeDensity, statusFilters: Spectral.statusMFilters())
+                case .colorReversal:
+                    ana = bakeAnalyticalHD(rawTable: raw, baseDensity: stock.baseDensity, dyeDensity: stock.dyeDensity, statusFilters: Spectral.statusAFilters())
+                }
                 entries.append((c.stops, ana))
             }
             entries.sort { $0.stops < $1.stops }
@@ -1057,14 +1120,16 @@ public enum FilmStockLibrary {
 
         // Path 2: First-order development kinetics (Mees & James).
         let isBW = (stock.kind == .bwNegative)
+        let isReversal = (stock.kind == .colorReversal)
         let tau = powf(1.35, s)
-        let kGamma: Float = isBW ? 0.18 : 0.14
+        let kGamma: Float = isBW ? 0.18 : (isReversal ? 0.12 : 0.14)
         let gammaScale = min(max(1.0 + kGamma * s, 0.55), 1.75)
-        let speedShiftLogE: Float = 0.22 * s
-        let baseFog: Float = s > 0 ? ((isBW ? 0.025 : 0.018) * (tau - 1.0)) : 0.0
+        let speedShiftLogE: Float = (isReversal ? 0.28 : 0.22) * s
+        let baseFog: Float = (!isReversal && s > 0) ? ((isBW ? 0.025 : 0.018) * (tau - 1.0)) : 0.0
         let fogPerCh: [Float] = isBW
             ? [baseFog, 0.0, 0.0]
             : [baseFog * 1.0, baseFog * 0.85, baseFog * 1.15]
+        let reversalDMaxScale: Float = (isReversal && s > 0) ? max(0.84, 1.0 - 0.035 * s) : 1.0
 
         var values = [Float](repeating: 0.0, count: 3 * res)
         var dMax = normalAnalyticalHD.dMin
@@ -1077,7 +1142,12 @@ public enum FilmStockLibrary {
                 let x = minX + (maxX - minX) * Float(i) / Float(res - 1)
                 let dNet0 = max(0.0, normalAnalyticalHD.sample(channel: ch, logE: x + speedShiftLogE) - dMinCh)
                 let dNet: Float
-                if gammaScale > 1.0 {
+                if isReversal {
+                    // E-6 first-developer push shifts speed left, steepens midtone contrast around clear base, and trims D_max slightly.
+                    let u = min(max(dNet0 / dSpan0, 0.0), 1.0)
+                    let uPush = powf(u, gammaScale) * reversalDMaxScale
+                    dNet = uPush * dSpan0
+                } else if gammaScale > 1.0 {
                     // Monotone C1 saturating first-order growth: steeper contrast with realistic D_max roll-off.
                     dNet = (dNet0 * gammaScale) / (1.0 + (gammaScale - 1.0) * (dNet0 / dSpan0) * 0.45)
                 } else {
@@ -1103,19 +1173,25 @@ public enum FilmStockLibrary {
         dirMatrix: [[Float]]
     ) -> (xs: [[Float]], ys: [[Float]]) {
         let sampleCount = 256
+        let isDecreasing = (rawTable.resolution >= 2) && (rawTable.values[0] > rawTable.values[rawTable.resolution - 1])
         var shiftedXs: [[Float]] = Array(repeating: [], count: 3)
         var targetYs: [[Float]] = Array(repeating: [], count: 3)
 
         for i in 0..<sampleCount {
             let x = rawTable.minLogE + (rawTable.maxLogE - rawTable.minLogE) * Float(i) / Float(sampleCount - 1)
-            let dNet: [Float] = (0..<3).map { ch in
-                max(0.0, rawTable.sample(channel: ch, logE: x) - rawTable.dMin[ch])
+            // For negative film, inhibition scales with developed dye d_net; for E-6 reversal film,
+            // first-developer interimage inhibition scales with first-dev silver (d_max - d_dye), which increases with logE.
+            let dInhibSrc: [Float] = (0..<3).map { ch in
+                let dSample = rawTable.sample(channel: ch, logE: x)
+                return isDecreasing
+                    ? max(0.0, rawTable.dMax[ch] - dSample)
+                    : max(0.0, dSample - rawTable.dMin[ch])
             }
             for ch in 0..<3 {
                 let inhib =
-                    dirMatrix[ch][0] * dNet[0] +
-                    dirMatrix[ch][1] * dNet[1] +
-                    dirMatrix[ch][2] * dNet[2]
+                    dirMatrix[ch][0] * dInhibSrc[0] +
+                    dirMatrix[ch][1] * dInhibSrc[1] +
+                    dirMatrix[ch][2] * dInhibSrc[2]
                 let u = x - inhib
                 guard u.isFinite else { continue }
                 // Enforce strictly increasing u for safe inversion

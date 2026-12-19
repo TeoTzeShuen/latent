@@ -104,6 +104,8 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
     public var viewingKelvin: Float?
     public var scanContrast: Float
     public var halationScale: Float
+    public var halationModel: HalationModel?
+    public var chiefRayTilt: Bool?
     public var enableDIR: Bool
     public var developerExhaustion: Float?
     public var shutterSeconds: Float?
@@ -111,7 +113,10 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
     public var scannerProfile: ScannerProfile?
     public var lutInputSpace: CubeLUTInputSpace?
     public var callierSpecularity: Float?
+    public var enlargerMtfSigmaMm: Float?
+    public var enlargerFlare: Float?
     public var grainScale: Float
+    public var microDirStrength: Float?
     public var seed: UInt32?
 
     public init(
@@ -131,6 +136,8 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         viewingKelvin: Float? = nil,
         scanContrast: Float = 1.0,
         halationScale: Float = 1.0,
+        halationModel: HalationModel? = nil,
+        chiefRayTilt: Bool? = nil,
         enableDIR: Bool = true,
         developerExhaustion: Float? = nil,
         shutterSeconds: Float? = nil,
@@ -138,7 +145,10 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         scannerProfile: ScannerProfile? = nil,
         lutInputSpace: CubeLUTInputSpace? = nil,
         callierSpecularity: Float? = nil,
+        enlargerMtfSigmaMm: Float? = nil,
+        enlargerFlare: Float? = nil,
         grainScale: Float = 1.0,
+        microDirStrength: Float? = nil,
         seed: UInt32? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -157,6 +167,8 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         self.viewingKelvin = viewingKelvin
         self.scanContrast = scanContrast
         self.halationScale = halationScale
+        self.halationModel = halationModel
+        self.chiefRayTilt = chiefRayTilt
         self.enableDIR = enableDIR
         self.developerExhaustion = developerExhaustion
         self.shutterSeconds = shutterSeconds
@@ -164,7 +176,10 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         self.scannerProfile = scannerProfile
         self.lutInputSpace = lutInputSpace
         self.callierSpecularity = callierSpecularity
+        self.enlargerMtfSigmaMm = enlargerMtfSigmaMm
+        self.enlargerFlare = enlargerFlare
         self.grainScale = grainScale
+        self.microDirStrength = microDirStrength
         self.seed = seed
     }
 
@@ -201,6 +216,15 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         }
         if let cal = callierSpecularity, !(cal.isFinite && cal >= 0.0 && cal <= 1.0) {
             throw AddonError.invalidProfile("Recipe 'callierSpecularity' must be in 0...1.")
+        }
+        if let emtf = enlargerMtfSigmaMm, !(emtf.isFinite && emtf >= 0.0 && emtf <= 0.05) {
+            throw AddonError.invalidProfile("Recipe 'enlargerMtfSigmaMm' must be in 0...0.05.")
+        }
+        if let efl = enlargerFlare, !(efl.isFinite && efl >= 0.0 && efl <= 0.05) {
+            throw AddonError.invalidProfile("Recipe 'enlargerFlare' must be in 0...0.05.")
+        }
+        if let mdir = microDirStrength, !(mdir.isFinite && mdir >= 0.0 && mdir <= 1.0) {
+            throw AddonError.invalidProfile("Recipe 'microDirStrength' must be in 0...1.")
         }
         guard grainScale >= 0 else {
             throw AddonError.invalidProfile("Recipe 'grainScale' must be >= 0.")

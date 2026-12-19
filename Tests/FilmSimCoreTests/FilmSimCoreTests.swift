@@ -876,12 +876,13 @@ import Testing
 
     // Verify folder-level pack import installs the entire KodakStarterPack cleanly.
     let expanded = AddonLibrary.expandAddonFiles(from: [starterPackURL()])
-    #expect(expanded.count == 5)
+    #expect(expanded.count == 6)
     for url in expanded {
         _ = try coreOnly.importAddon(from: url)
     }
     #expect(coreOnly.availableStockIDs.contains("vision3_500t"))
     #expect(coreOnly.availableStockIDs.contains("portra_400"))
+    #expect(coreOnly.availableStockIDs.contains("ektachrome_e100"))
     #expect(coreOnly.availableStockIDs.contains("trix_400"))
     #expect(coreOnly.availablePrintPaperIDs.contains("kodak_2383"))
     #expect(coreOnly.availablePrintPaperIDs.contains("ra4_endura"))
@@ -2098,6 +2099,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let (bigOut, _) = try bigPipeline.render(ledImg, options: RenderOptions(
         stockID: "big_halo_test",
         halationScale: 1.0,
+        halationModel: .gaussianMultiBounce,
         gauge: .halfFrame,
         enableDIR: false,
         grainMode: .none
@@ -2603,4 +2605,297 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let (colDiff, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, callierSpecularity: 0.0, grainMode: .none))
     let (colCond, _) = try pipeline.render(bwStrip, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, callierSpecularity: 1.0, grainMode: .none))
     #expect(colDiff.pixels == colCond.pixels)
+}
+
+@Test func fresnelTIRHalationFFTAndChiefRayCornerTilt() throws {
+    // 1. Fresnel-TIR PSF has an annular peak around r_c ≈ 0.54 * radiusPx exceeding r = 0, compact support, and unit 2D energy.
+    let radiusPx: Float = 16.0
+    let maxR: Float = 68.0
+    let (lut, norm) = FilmPipeline.buildFresnelHalationPSF(radiusPx: radiusPx, decay: 0.35, maxRadiusPx: maxR, lutLength: 512)
+    #expect(lut.count == 512)
+    #expect(lut.last == 0.0, "PSF LUT must taper strictly to 0 at maxRadiusPx")
+    let rCritIdx = Int((0.54 * radiusPx / maxR) * 511.0)
+    let peakAroundCrit = lut[max(0, rCritIdx - 12)...min(511, rCritIdx + 12)].max() ?? 0.0
+    #expect(peakAroundCrit > lut[0] * 1.4, "Fresnel-TIR PSF must exhibit annular TIR peak > center: crit=\(peakAroundCrit) center=\(lut[0])")
+
+    // Exact 2D sum check
+    var sum2D = 0.0
+    let rInt = Int(ceil(maxR))
+    for dy in -rInt...rInt {
+        for dx in -rInt...rInt {
+            let r = hypot(Float(dx), Float(dy))
+            if r < maxR {
+                let t = (r / maxR) * 511.0
+                let i0 = min(Int(t), 511)
+                let i1 = min(i0 + 1, 511)
+                let f = t - Float(i0)
+                sum2D += Double(lut[i0] * (1.0 - f) + lut[i1] * f) * Double(norm)
+            }
+        }
+    }
+    #expect(abs(sum2D - 1.0) < 1e-4, "2D Fresnel-TIR PSF must conserve unit energy, got \(sum2D)")
+
+    // 2. Uniform 18% gray image: Fresnel FFT conserves uniform energy (matches Gaussian within 0.003, zero border darkening).
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+    let gray = makeUniformImage(width: 192, height: 128, value: 0.18)
+    let (fftGray, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 1.5, halationModel: .fresnelFFT, enableDIR: false, grainMode: .none))
+    let (gauGray, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 1.5, halationModel: .gaussianMultiBounce, enableDIR: false, grainMode: .none))
+    #expect(abs(interiorStats(fftGray).mean.y - interiorStats(gauGray).mean.y) < 0.003)
+    // Border pixels must not darken due to FFT zero-padding!
+    let edgePx = fftGray.pixels[(4 * 192 + 4) * 4 + 1]
+    let midPx = fftGray.pixels[(64 * 192 + 96) * 4 + 1]
+    #expect(abs(edgePx - midPx) < 0.005, "Clamp-to-edge FFT guard band must avoid border darkening: edge=\(edgePx) mid=\(midPx)")
+
+    // 3. Corner HDR LED with EXIF chief-ray tilt shifts halation radially outward toward corner.
+    let w = 256, h = 256
+    var pixels = [Float](repeating: 0.002, count: w * h * 4)
+    let lx = 208, ly = 208
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 4
+            if hypot(Float(x - lx), Float(y - ly)) <= 6.0 {
+                pixels[idx] = 28.0; pixels[idx + 1] = 0.0; pixels[idx + 2] = 0.0
+            }
+            pixels[idx + 3] = 1.0
+        }
+    }
+    var meta = RawImageMetadata()
+    meta.focalLengthMm = 20.0 // strong wide-angle chief-ray angle at frame corner
+    let cornerImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels, metadata: meta)
+    let (noTilt, _) = try pipeline.render(cornerImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 2.0, halationModel: .fresnelFFT, chiefRayTilt: false, enableDIR: false, grainMode: .none))
+    let (withTilt, _) = try pipeline.render(cornerImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 2.0, halationModel: .fresnelFFT, chiefRayTilt: true, enableDIR: false, grainMode: .none))
+
+    // Compare radial asymmetry (outward toward (255,255) vs inward toward (128,128)) 14 px from the LED.
+    let outIdx = ((ly + 10) * w + (lx + 10)) * 4
+    let inIdx = ((ly - 10) * w + (lx - 10)) * 4
+    let asymNoTilt = noTilt.pixels[outIdx] - noTilt.pixels[inIdx]
+    let asymTilt = withTilt.pixels[outIdx] - withTilt.pixels[inIdx]
+    #expect(asymTilt > asymNoTilt + 0.005, "Wide-angle chief-ray tilt must shift corner halation radially outward: noTilt=\(asymNoTilt) tilt=\(asymTilt)")
+}
+
+@Test func gpuBayerHighlightReconstructionAndMultiBracketHDRMerge() throws {
+    // 1. Synthetic RGGB Bayer CFA with clipped Green (true neutral 1.5x -> R=0.75, G=clipped@1.0, B=0.75 -> wbGain R=2,G=1,B=2).
+    let w = 128, h = 128
+    var cfa = [UInt16](repeating: 0, count: w * h)
+    let maxVal: Float = 16383.0
+    for y in 0..<h {
+        for x in 0..<w {
+            let isBright = hypot(Float(x - 64), Float(y - 64)) < 16.0
+            // Neutral scene radiance: background = 0.25, highlight disk = 1.60.
+            // Camera sensitivity has 2x stronger Green (wb = [2.0, 1.0, 2.0]), so in the bright disk
+            // R_raw = 0.80 (unclipped!), B_raw = 0.80 (unclipped!), G_raw = 1.60 -> clips to 1.0!
+            let lum: Float = isBright ? 1.60 : 0.25
+            let isEvenY = (y & 1) == 0
+            let isEvenX = (x & 1) == 0
+            let rawLin: Float
+            if isEvenY && isEvenX {
+                rawLin = lum * 0.5 // R
+            } else if !isEvenY && !isEvenX {
+                rawLin = lum * 0.5 // B
+            } else {
+                rawLin = lum * 1.0 // G (clips in bright disk!)
+            }
+            cfa[y * w + x] = UInt16(min(max(rawLin, 0.0), 1.0) * maxVal)
+        }
+    }
+    let recon = try BayerHDRReconstructor.shared()
+    let identity3: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    let hdr = try recon.reconstruct(
+        cfa: cfa,
+        width: w,
+        height: h,
+        bayerPattern: SIMD4<UInt32>(0, 1, 1, 2), // RGGB
+        maximum: maxVal,
+        wbGain: SIMD3<Float>(2.0, 1.0, 2.0),
+        camToWork: identity3,
+        flip: 0,
+        colorSpace: .linearDisplayP3,
+        metadata: RawImageMetadata()
+    )
+    let centerIdx = (64 * w + 64) * 4
+    let rC = hdr.pixels[centerIdx]
+    let gC = hdr.pixels[centerIdx + 1]
+    let bC = hdr.pixels[centerIdx + 2]
+    // Clipped Green (1.0 before recovery) must be reconstructed close to R & B (~1.60), eliminating magenta clip cast!
+    #expect(gC > 1.35, "GPU Bayer opposed-color reconstruction must recover clipped Green > 1.35, got R=\(rC) G=\(gC) B=\(bC)")
+    #expect(abs(gC - rC) / max(rC, 1e-4) < 0.12, "Recovered highlight must preserve neutral hue: R=\(rC) G=\(gC) B=\(bC)")
+
+    // 2. Multi-bracket HDR merge: 3 synthetic exposure brackets (-3 EV, 0 EV, +3 EV) clipped to [0, 1] reconstruct 0.002..8.0!
+    let bw = 64, bh = 32
+    var trueRad = [Float](repeating: 0.0, count: bw * bh * 4)
+    for y in 0..<bh {
+        for x in 0..<bw {
+            let t = Float(x) / Float(bw - 1)
+            let v = 0.005 * powf(1600.0, t) // spans 0.005 .. 8.0
+            let idx = (y * bw + x) * 4
+            trueRad[idx] = v; trueRad[idx + 1] = v * 0.9; trueRad[idx + 2] = v * 0.8; trueRad[idx + 3] = 1.0
+        }
+    }
+    func makeBracket(shutter: Float, evScale: Float) -> LinearImage {
+        var px = [Float](repeating: 0.0, count: bw * bh * 4)
+        for i in stride(from: 0, to: px.count, by: 4) {
+            px[i] = min(1.0, trueRad[i] * evScale)
+            px[i + 1] = min(1.0, trueRad[i + 1] * evScale)
+            px[i + 2] = min(1.0, trueRad[i + 2] * evScale)
+            px[i + 3] = 1.0
+        }
+        var m = RawImageMetadata()
+        m.shutterSeconds = shutter
+        m.aperture = 4.0
+        m.iso = 100.0
+        return LinearImage(width: bw, height: bh, colorSpace: .linearDisplayP3, pixels: px, metadata: m)
+    }
+    let brackets = [
+        makeBracket(shutter: 1.0 / 800.0, evScale: 0.125), // -3 EV (keeps 8.0 unclipped!)
+        makeBracket(shutter: 1.0 / 100.0, evScale: 1.0),   //  0 EV (reference!)
+        makeBracket(shutter: 1.0 / 12.5,  evScale: 8.0),   // +3 EV (clean shadows!)
+    ]
+    let merged = try RawLoader.mergeExposureBrackets(images: brackets)
+    #expect(merged.metadata.isFloatHDRSource)
+    var maxRelErr: Float = 0.0
+    for x in 0..<bw {
+        let idx = (16 * bw + x) * 4
+        let rel = abs(merged.pixels[idx] - trueRad[idx]) / max(trueRad[idx], 1e-4)
+        maxRelErr = max(maxRelErr, rel)
+    }
+    #expect(maxRelErr < 0.03, "3-bracket HDR merge must accurately reconstruct [0.005..8.0] linear radiance, maxRelErr=\(maxRelErr)")
+}
+
+@Test func microscopicPerChannelGrainJensenCumulantJarvisFastDepthAndMicroDIR() throws {
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+
+    // 1. Per-channel [R, G, B] grain profile differentiation on liminal_640t.
+    let stock = try FilmStockLibrary.loadStock(id: "liminal_640t")
+    #expect(stock.grain.resolvedChannelCrystalScale.z < stock.grain.resolvedChannelCrystalScale.x,
+            "Blue top layer should have lower crystal density (coarser grain) than red layer")
+    #expect(stock.grain.resolvedChannelRadiusScale.z > stock.grain.resolvedChannelRadiusScale.x)
+
+    // 2. Jensen 2nd-order coupler cumulant conserves macro mean even at coarse grainScale = 2.0.
+    let gray = makeUniformImage(width: 256, height: 256, value: 0.18)
+    let (macroOut, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, enableDIR: false, grainMode: .none))
+    let (coarseCrystal, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 2.0, seed: 7))
+    let macroMean = interiorStats(macroOut).mean
+    let coarseMean = interiorStats(coarseCrystal).mean
+    #expect(abs(coarseMean.x - macroMean.x) < 0.015 && abs(coarseMean.y - macroMean.y) < 0.015 && abs(coarseMean.z - macroMean.z) < 0.02,
+            "Jensen coupler cumulant must prevent coarse color grain density sag: macro=\(macroMean) coarse=\(coarseMean)")
+
+    // 3. Fast-mode in-SRAM Jarvis filter introduces organic positive lag-1 spatial autocorrelation while preserving mean.
+    // Match 12 MP 35mm pixel pitch (~4.7 um subpixel via 2560 px on half-frame) so the in-SRAM Jarvis filter activates!
+    let grayHiRes = makeUniformImage(width: 2560, height: 96, value: 0.18)
+    let (fastOut, _) = try pipeline.render(grayHiRes, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, gauge: .halfFrame, enableDIR: false, grainMode: .fast, grainScale: 1.5, seed: 7))
+    let fastStats = interiorStats(fastOut)
+    #expect(abs(fastStats.mean.y - macroMean.y) < 0.01, "Fast Jarvis mode must preserve macro mean")
+    var num = 0.0, den0 = 0.0, den1 = 0.0
+    for y in 16..<(96 - 16) {
+        for x in 16..<(2560 - 17) {
+            let v0 = Double(fastOut.pixels[(y * 2560 + x) * 4 + 1] - fastStats.mean.y)
+            let v1 = Double(fastOut.pixels[(y * 2560 + x + 1) * 4 + 1] - fastStats.mean.y)
+            num += v0 * v1; den0 += v0 * v0; den1 += v1 * v1
+        }
+    }
+    let lag1AC = num / max(sqrt(den0 * den1), 1e-12)
+    #expect(lag1AC > 0.09, "Fast-mode Jarvis filter must correlate neighboring grain pixels (Wiener NPS), got lag1AC=\(lag1AC)")
+
+    // 4. Optional post-grain micro-DIR suppresses grain RMS cleanly while keeping macro mean intact.
+    let (crys0, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, microDirStrength: 0.0, seed: 7))
+    let (crysMD, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, microDirStrength: 0.85, seed: 7))
+    let s0 = interiorStats(crys0)
+    let sMD = interiorStats(crysMD)
+    #expect(sMD.stdLum < s0.stdLum * 0.88, "Micro-DIR must suppress grain RMS cleanly: std0=\(s0.stdLum) stdMD=\(sMD.stdLum)")
+    #expect(abs(sMD.mean.y - s0.mean.y) < 0.008, "Micro-DIR must preserve mean density")
+}
+
+@Test func enlargerOpticsFlareMTFAndE6ColorReversalSlideMode() throws {
+    let ctx = try MetalContext()
+    let starter = makeStarterPackAddons()
+    let pipeline = try FilmPipeline(context: ctx, addons: starter)
+
+    // 1. Enlarger optical veiling flare & lens MTF on RA-4 Endura print (photographic strip ~85 px/mm on half-frame).
+    let w = 2048, h = 64
+    var stepPx = [Float](repeating: 0.0, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let v: Float = (x < w / 2) ? 0.015 : 0.72
+            let idx = (y * w + x) * 4
+            stepPx[idx] = v; stepPx[idx + 1] = v; stepPx[idx + 2] = v; stepPx[idx + 3] = 1.0
+        }
+    }
+    let stepImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: stepPx)
+    let (cleanPrint, _) = try pipeline.render(stepImg, options: RenderOptions(
+        stockID: "portra_400", readout: .print(paperID: "ra4_endura"), halationScale: 0.0, gauge: .halfFrame,
+        enlargerMtfSigmaMm: 0.0, enlargerFlare: 0.0, grainMode: .none
+    ))
+    let (defaultPrint, _) = try pipeline.render(stepImg, options: RenderOptions(
+        stockID: "portra_400", readout: .print(paperID: "ra4_endura"), halationScale: 0.0, gauge: .halfFrame, grainMode: .none
+    ))
+    #expect(cleanPrint.pixels == defaultPrint.pixels, "Enlarger flare=0 & MTF=0 must be strictly byte-identical")
+
+    let (flarePrint, _) = try pipeline.render(stepImg, options: RenderOptions(
+        stockID: "portra_400", readout: .print(paperID: "ra4_endura"), halationScale: 0.0, gauge: .halfFrame,
+        enlargerMtfSigmaMm: 0.0, enlargerFlare: 0.04, grainMode: .none
+    ))
+    let (mtfPrint, _) = try pipeline.render(stepImg, options: RenderOptions(
+        stockID: "portra_400", readout: .print(paperID: "ra4_endura"), halationScale: 0.0, gauge: .halfFrame,
+        enlargerMtfSigmaMm: 0.03, enlargerFlare: 0.0, grainMode: .none
+    ))
+    // In a negative enlarger, stray light from bright clear-negative shadows veils dense-negative print highlights!
+    let hiClean = cleanPrint.pixels[(32 * w + (w / 2 + 24)) * 4 + 1]
+    let hiFlare = flarePrint.pixels[(32 * w + (w / 2 + 24)) * 4 + 1]
+    #expect(hiFlare < hiClean - 0.02, "Enlarger veiling flare must softly veil highlights adjacent to clear negative shadows: clean=\(hiClean) flare=\(hiFlare)")
+    // Enlarger lens MTF widens the optical print edge transition (0.03 mm * 85 px/mm = 2.55 px blur)!
+    let gradClean = abs(cleanPrint.pixels[(32 * w + (w / 2 + 1)) * 4 + 1] - cleanPrint.pixels[(32 * w + (w / 2 - 2)) * 4 + 1])
+    let gradMtf = abs(mtfPrint.pixels[(32 * w + (w / 2 + 1)) * 4 + 1] - mtfPrint.pixels[(32 * w + (w / 2 - 2)) * 4 + 1])
+    #expect(gradMtf < gradClean * 0.75, "Enlarger lens MTF must soften optical print edge: cleanGrad=\(gradClean) mtfGrad=\(gradMtf)")
+
+    // 2. E-6 Color Reversal (Slide Film) — Kodak Ektachrome E100.
+    let e100 = try starter.stock(id: "ektachrome_e100")
+    #expect(e100.kind == .colorReversal)
+    #expect(e100.hdDensity[1].first! > e100.hdDensity[1].last!, "E-6 reversal H&D curve must decrease from shadow D_max to clear highlight D_min")
+
+    // Verify analytical Status A dye round-trip accuracy on decreasing reversal H&D table.
+    let rawHD = FilmStockLibrary.bakeHD(logE: e100.hdLogE, density: e100.hdDensity, resolution: 128)
+    let anaHD = FilmStockLibrary.bakeAnalyticalHD(
+        rawTable: rawHD, baseDensity: e100.baseDensity, dyeDensity: e100.dyeDensity, statusFilters: Spectral.statusAFilters()
+    )
+    let statusA = Spectral.statusAFilters()
+    let midIdx = 64
+    let cMid = SIMD3<Float>(anaHD.values[0 * 128 + midIdx], anaHD.values[1 * 128 + midIdx], anaHD.values[2 * 128 + midIdx])
+    for ch in 0..<3 {
+        var sBase: Float = 0, sMeas: Float = 0
+        for i in 0..<Spectral.bandCount {
+            let t0 = powf(10.0, -max(e100.baseDensity[i], 0))
+            let dTot = e100.baseDensity[i] + cMid.x * e100.dyeDensity[0][i] + cMid.y * e100.dyeDensity[1][i] + cMid.z * e100.dyeDensity[2][i]
+            sBase += statusA[ch][i] * t0
+            sMeas += statusA[ch][i] * powf(10.0, -max(dTot, 0))
+        }
+        let measNet = -log10f(max(sMeas / max(sBase, 1e-9), 1e-9))
+        let targetNet = max(0, rawHD.values[ch * 128 + midIdx] - rawHD.dMin[ch])
+        #expect(abs(measNet - targetNet) < 0.01, "E-6 Status A analytical round-trip ch \(ch): meas=\(measNet) target=\(targetNet)")
+    }
+
+    // Neutral 18% gray card on D50 light table and 3200K projector (Bradford CAT stays neutral!).
+    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+    let (slideD50, _) = try pipeline.render(gray, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, grainMode: .none))
+    let (slide3200, _) = try pipeline.render(gray, options: RenderOptions(stockID: "ektachrome_e100", viewingKelvin: 3200, halationScale: 0.0, grainMode: .none))
+    let m50 = interiorStats(slideD50).mean
+    let m32 = interiorStats(slide3200).mean
+    #expect(m50.y > 0.14 && m50.y < 0.24, "E-6 slide 18% gray must transmit ~0.18 on D50 light table, got \(m50)")
+    #expect(abs(m50.x - m50.y) < 0.015 && abs(m50.z - m50.y) < 0.015, "E-6 slide neutral gray must be color-neutral under D50: \(m50)")
+    #expect(abs(m32.x - m32.y) < 0.025 && abs(m32.z - m32.y) < 0.025, "E-6 slide neutral gray must remain Bradford-adapted under 3200K projector: \(m32)")
+
+    // Positive polarity + inverted crystal grain probability (q_dye = 1 - q_firstDev -> clear low-grain highlights!).
+    let (slideStep, _) = try pipeline.render(stepImg, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, grainMode: .none))
+    #expect(slideStep.pixels[(32 * w + (w * 3 / 4)) * 4 + 1] > slideStep.pixels[(32 * w + (w / 4)) * 4 + 1] * 10.0,
+            "E-6 reversal must render positive polarity (bright input -> clear bright slide, dark input -> dense shadow)")
+
+    // Bright highlight (1.8) vs midtone (0.18) crystal grain: highlights on slide film have minimal dye clouds!
+    let hiPatch = makeUniformImage(width: 128, height: 128, value: 1.8)
+    let midPatch = makeUniformImage(width: 128, height: 128, value: 0.18)
+    let (hiGrain, _) = try pipeline.render(hiPatch, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, seed: 42))
+    let (midGrain, _) = try pipeline.render(midPatch, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, seed: 42))
+    let hiRelStd = interiorStats(hiGrain).stdLum / max(interiorStats(hiGrain).mean.y, 1e-4)
+    let midRelStd = interiorStats(midGrain).stdLum / max(interiorStats(midGrain).mean.y, 1e-4)
+    #expect(hiRelStd < midRelStd * 0.75, "E-6 inverted crystal probability must keep clear highlights quieter than midtones: hiRelStd=\(hiRelStd) midRelStd=\(midRelStd)")
 }

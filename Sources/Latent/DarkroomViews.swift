@@ -175,6 +175,14 @@ private struct LightTableSidebar: View {
                     .textCase(.uppercase)
                 Spacer()
                 Button {
+                    model.presentMergeBracketsPanel()
+                } label: {
+                    Image(systemName: "square.stack.3d.up")
+                }
+                .buttonStyle(.borderless)
+                .help("Merge Exposure Brackets to HDR (⇧⌘M)")
+
+                Button {
                     model.presentOpenPanel()
                 } label: {
                     Image(systemName: "plus")
@@ -692,7 +700,7 @@ private struct InspectorSidebar: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Text(stock.kind == .bwNegative ? "B&W" : (stock.balancedKelvin < 4000 ? "T" : "D"))
+                            Text(stock.kind == .bwNegative ? "B&W" : (stock.kind == .colorReversal ? "E-6" : (stock.balancedKelvin < 4000 ? "T" : "D")))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(selected ? .black : .secondary)
                                 .padding(.horizontal, 6)
@@ -779,7 +787,7 @@ private struct InspectorSidebar: View {
                     .frame(width: 165)
                 }
 
-                if model.readout.isScannerLike {
+                if model.readout.isScannerLike && model.activeStock?.kind != .colorReversal {
                     HStack {
                         Text("Scanner")
                             .font(.caption)
@@ -824,6 +832,40 @@ private struct InspectorSidebar: View {
                             Text("D55 (5500K)").tag(Optional<Float>.some(5500))
                             Text("D50 (5000K)").tag(Optional<Float>.some(5000))
                             Text("Gallery (3200K)").tag(Optional<Float>.some(3200))
+                        }
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
+
+                    SliderRow(
+                        label: "Enlarger Flare",
+                        valueText: model.enlargerFlare < 1e-4 ? "Off" : String(format: "%.1f%%", model.enlargerFlare * 100.0),
+                        value: $model.enlargerFlare,
+                        range: 0.0...0.05,
+                        step: 0.002,
+                        defaultValue: 0.0
+                    )
+
+                    SliderRow(
+                        label: "Enlarger MTF",
+                        valueText: model.enlargerMtfSigmaMm < 1e-4 ? "Sharp" : String(format: "%.0f µm", model.enlargerMtfSigmaMm * 1000.0),
+                        value: $model.enlargerMtfSigmaMm,
+                        range: 0.0...0.04,
+                        step: 0.002,
+                        defaultValue: 0.0
+                    )
+                } else if model.activeStock?.kind == .colorReversal {
+                    HStack {
+                        Text("Light Table")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Light Table", selection: $model.viewingKelvin) {
+                            Text("D50 Slide (5000K)").tag(Optional<Float>.none)
+                            Divider()
+                            Text("D65 (6500K)").tag(Optional<Float>.some(6500))
+                            Text("D55 (5500K)").tag(Optional<Float>.some(5500))
+                            Text("Projector (3200K)").tag(Optional<Float>.some(3200))
                         }
                         .labelsHidden()
                         .frame(width: 165)
@@ -1016,6 +1058,26 @@ private struct InspectorSidebar: View {
                     defaultValue: 1.0
                 )
 
+                if model.halationScale > 0.01 {
+                    HStack {
+                        Text("Halation PSF")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Halation PSF", selection: $model.halationModel) {
+                            Text("Fresnel FFT").tag(HalationModel.fresnelFFT)
+                            Text("Gaussian").tag(HalationModel.gaussianMultiBounce)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 155)
+                    }
+
+                    Toggle("EXIF Chief-Ray Corner Tilt", isOn: $model.chiefRayTilt)
+                        .font(.caption)
+                        .tint(DarkroomTheme.amber)
+                }
+
                 Toggle("DIR Interlayer Couplers", isOn: $model.enableDIR)
                     .font(.caption)
                     .tint(DarkroomTheme.amber)
@@ -1088,6 +1150,17 @@ private struct InspectorSidebar: View {
                     step: 0.05,
                     defaultValue: 1.0
                 )
+
+                if model.activeStock?.kind != .bwNegative {
+                    SliderRow(
+                        label: "Micro-DIR",
+                        valueText: String(format: "%.0f%%", model.microDirStrength * 100),
+                        value: $model.microDirStrength,
+                        range: 0.0...1.0,
+                        step: 0.05,
+                        defaultValue: 0.0
+                    )
+                }
 
                 HStack {
                     Text("Crystal Seed")

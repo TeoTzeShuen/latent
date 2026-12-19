@@ -37,7 +37,7 @@ struct Microscope3DExtractUniforms {
     float  cloudRadiusUm;
     float  sizeSpread;
     float  dSpanCh;
-    float  pad0;
+    float  isReversal;
 };
 
 struct Microscope3DRayGridUniforms {
@@ -120,11 +120,32 @@ kernel void m3d_extract_crystals(
             continue;
         }
 
-        // Sample local macro density at exact crystal coordinate.
+        // Extra deterministic 3D attributes (Z depth in sublayer + crystal orientation).
+        float jz = rand01(crng);
+        float yaw = rand01(crng) * 6.2831853f;
+        float tiltMax = (u.isBW != 0u) ? 1.05f : 0.42f;
+        float pitch = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
+        float roll = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
+
+        // Vertical placement within channel layer: Fast near top (0.68..0.96), Mid (0.34..0.68), Slow near bottom (0.04..0.34).
+        float subBandMin = (u.sublayer == 0u) ? 0.68f : ((u.sublayer == 1u) ? 0.34f : 0.04f);
+        float subBandMax = (u.sublayer == 0u) ? 0.96f : ((u.sublayer == 1u) ? 0.68f : 0.34f);
+        float localY = mix(subBandMin, subBandMax, jz);
+
+        // Sample local macro density at exact crystal coordinate + Beer-Lambert depth attenuation through emulsion thickness
+        // (top of layer localY=1 receives stronger actinic flux than bottom localY=0; normalized mean == 1.0).
         float2 uv = float2(gx / max(u.filmWidthUm, 1.0f), gy / max(u.filmHeightUm, 1.0f));
         float3 dMacro = max(macroDensityTex.sample(linSampler, uv).rgb, float3(0.0f));
         float q = clamp(dMacro[u.channel] / max(u.dSpanCh, 0.1f), 0.0f, 1.0f);
-        float pDev = (q > 1e-6f) ? sampleSublayerProbs(probLUT, q)[u.sublayer] : 0.0f;
+        float depthAtten = exp(-0.35f * (1.0f - localY)) * 1.18440f;
+        float pDev;
+        if (u.isReversal > 0.5f) {
+            float pFirst = clamp(sampleSublayerProbs(probLUT, 1.0f - q)[u.sublayer] * depthAtten, 0.0f, 1.0f);
+            pDev = max(0.0f, 1.0f - pFirst);
+        } else {
+            float pDevBase = (q > 1e-6f) ? sampleSublayerProbs(probLUT, q)[u.sublayer] : 0.0f;
+            pDev = clamp(pDevBase * depthAtten, 0.0f, 1.0f);
+        }
         uint isDev = (uDev < pDev) ? 1u : 0u;
 
         // Track uncapped physical counts.
@@ -132,13 +153,6 @@ kernel void m3d_extract_crystals(
         if (isDev != 0u) {
             atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);
         }
-
-        // Extra deterministic 3D attributes (Z depth in sublayer + crystal orientation).
-        float jz = rand01(crng);
-        float yaw = rand01(crng) * 6.2831853f;
-        float tiltMax = (u.isBW != 0u) ? 1.05f : 0.42f;
-        float pitch = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
-        float roll = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
 
         float zNorm = clamp(log(max(uSize, 1e-4f) / max(1.0f - uSize, 1e-4f)) * 0.55f, -2.8f, 2.8f);
         float areaMult = exp(u.sizeSpread * zNorm - 0.5f * u.sizeSpread * u.sizeSpread);
@@ -155,11 +169,6 @@ kernel void m3d_extract_crystals(
         uint slot = (isDev != 0u)
             ? atomic_fetch_add_explicit(&stats[4], 1u, memory_order_relaxed)
             : (u.maxInstances - 1u - atomic_fetch_add_explicit(&stats[5], 1u, memory_order_relaxed));
-
-        // Vertical placement within channel layer: Fast near top (0.68..0.96), Mid (0.34..0.68), Slow near bottom (0.04..0.34).
-        float subBandMin = (u.sublayer == 0u) ? 0.68f : ((u.sublayer == 1u) ? 0.34f : 0.04f);
-        float subBandMax = (u.sublayer == 0u) ? 0.96f : ((u.sublayer == 1u) ? 0.68f : 0.34f);
-        float localY = mix(subBandMin, subBandMax, jz);
 
         Crystal3DInstance inst;
         inst.posAndRadius = float4(

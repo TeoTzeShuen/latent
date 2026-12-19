@@ -71,13 +71,15 @@ public enum RawHighlightMode: String, Codable, Sendable, CaseIterable {
     case blend = "blend"
     /// LibRaw `highlight = 5`: full chromatic highlight reconstruction with WB-normalized >1.0 linear headroom.
     case reconstruct = "reconstruct"
+    /// Pure-Metal GPU Bayer opposed-color / guided-Laplacian highlight reconstruction (+1.0..2.5 EV headroom).
+    case gpuBayer = "gpu-bayer"
 
     public var libRawCode: Int32 {
         switch self {
         case .clip: return 0
         case .unclip: return 1
         case .blend: return 2
-        case .reconstruct: return 5
+        case .reconstruct, .gpuBayer: return 5
         }
     }
 
@@ -87,6 +89,7 @@ public enum RawHighlightMode: String, Codable, Sendable, CaseIterable {
         case .unclip: return "Unclip"
         case .blend: return "Blend HDR"
         case .reconstruct: return "Reconstruct"
+        case .gpuBayer: return "GPU Bayer HDR"
         }
     }
 }

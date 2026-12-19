@@ -23,6 +23,7 @@ struct RollFrame: Identifiable, Sendable {
     let id: UUID
     let name: String
     let sourceURL: URL?
+    var bracketURLs: [URL]? = nil
     var fullWidth: Int
     var fullHeight: Int
     var isDeveloped: Bool = false
@@ -84,6 +85,7 @@ private actor RenderWorker {
         frameID: UUID,
         generation: UInt64,
         url: URL?,
+        bracketURLs: [URL]? = nil,
         decodeMode: RawDecodeMode,
         highlightMode: RawHighlightMode,
         proxyMaxEdge: Int,
@@ -93,7 +95,14 @@ private actor RenderWorker {
         latestLoadGeneration = generation
 
         let img: LinearImage
-        if let url {
+        if let brackets = bracketURLs, brackets.count >= 2 {
+            img = try RawLoader.mergeExposureBrackets(
+                urls: brackets,
+                colorSpace: .linearDisplayP3,
+                decodeMode: decodeMode,
+                highlightMode: highlightMode
+            )
+        } else if let url {
             img = try RawLoader.load(
                 url: url,
                 colorSpace: .linearDisplayP3,
@@ -381,6 +390,8 @@ final class DarkroomViewModel {
     var viewingKelvin: Float? = nil { didSet { onParameterChanged() } }
     var scanContrast: Float = 1.0 { didSet { onParameterChanged() } }
     var halationScale: Float = 1.0 { didSet { onParameterChanged() } }
+    var halationModel: HalationModel = .fresnelFFT { didSet { onParameterChanged() } }
+    var chiefRayTilt: Bool = false { didSet { onParameterChanged() } }
     var enableDIR: Bool = true { didSet { onParameterChanged() } }
     var developerExhaustion: Float = 0.0 { didSet { onParameterChanged() } }
     var useAutoShutter: Bool = true { didSet { onParameterChanged() } }
@@ -394,8 +405,11 @@ final class DarkroomViewModel {
     var scannerProfile: ScannerProfile = .statusM { didSet { onParameterChanged() } }
     var lutInputSpace: CubeLUTInputSpace = .srgb { didSet { onParameterChanged() } }
     var callierSpecularity: Float = 0.0 { didSet { onParameterChanged() } }
+    var enlargerMtfSigmaMm: Float = 0.0 { didSet { onParameterChanged() } }
+    var enlargerFlare: Float = 0.0 { didSet { onParameterChanged() } }
     var previewGrainMode: GrainMode = .fast { didSet { onParameterChanged() } }
     var grainScale: Float = 1.0 { didSet { onParameterChanged() } }
+    var microDirStrength: Float = 0.0 { didSet { onParameterChanged() } }
     var seed: UInt32 = 42 { didSet { onParameterChanged() } }
 
     // Internal worker & single-flight coalescing
@@ -606,6 +620,8 @@ final class DarkroomViewModel {
         viewingKelvin = recipe.viewingKelvin
         scanContrast = recipe.scanContrast
         halationScale = recipe.halationScale
+        halationModel = recipe.halationModel ?? .fresnelFFT
+        chiefRayTilt = recipe.chiefRayTilt ?? false
         enableDIR = recipe.enableDIR
         developerExhaustion = recipe.developerExhaustion ?? 0.0
         if let sh = recipe.shutterSeconds {
@@ -618,7 +634,10 @@ final class DarkroomViewModel {
         scannerProfile = recipe.scannerProfile ?? .statusM
         lutInputSpace = recipe.lutInputSpace ?? .srgb
         callierSpecularity = recipe.callierSpecularity ?? 0.0
+        enlargerMtfSigmaMm = recipe.enlargerMtfSigmaMm ?? 0.0
+        enlargerFlare = recipe.enlargerFlare ?? 0.0
         grainScale = recipe.grainScale
+        microDirStrength = recipe.microDirStrength ?? 0.0
         if let s = recipe.seed {
             seed = s
         }
@@ -666,6 +685,8 @@ final class DarkroomViewModel {
             viewingKelvin: viewingKelvin,
             scanContrast: scanContrast,
             halationScale: halationScale,
+            halationModel: halationModel == .fresnelFFT ? nil : halationModel,
+            chiefRayTilt: chiefRayTilt ? true : nil,
             enableDIR: enableDIR,
             developerExhaustion: developerExhaustion > 1e-4 ? developerExhaustion : nil,
             shutterSeconds: useAutoShutter ? nil : manualShutterSeconds,
@@ -673,7 +694,10 @@ final class DarkroomViewModel {
             scannerProfile: scannerProfile == .statusM ? nil : scannerProfile,
             lutInputSpace: lutInputSpace == .srgb ? nil : lutInputSpace,
             callierSpecularity: callierSpecularity > 1e-4 ? callierSpecularity : nil,
+            enlargerMtfSigmaMm: enlargerMtfSigmaMm > 1e-5 ? enlargerMtfSigmaMm : nil,
+            enlargerFlare: enlargerFlare > 1e-5 ? enlargerFlare : nil,
             grainScale: grainScale,
+            microDirStrength: microDirStrength > 1e-4 ? microDirStrength : nil,
             seed: seed
         )
 
@@ -739,6 +763,8 @@ final class DarkroomViewModel {
             opticalFilter: opticalFilter,
             viewingKelvin: viewingKelvin,
             halationScale: halationScale,
+            halationModel: halationModel,
+            chiefRayTilt: chiefRayTilt,
             gauge: gauge,
             enableDIR: enableDIR,
             developerExhaustion: developerExhaustion,
@@ -747,9 +773,12 @@ final class DarkroomViewModel {
             scannerProfile: scannerProfile,
             lutInputSpace: lutInputSpace,
             callierSpecularity: callierSpecularity,
+            enlargerMtfSigmaMm: enlargerMtfSigmaMm,
+            enlargerFlare: enlargerFlare,
             scanContrast: scanContrast,
             grainMode: previewGrainMode == .crystal ? .fast : previewGrainMode,
             grainScale: grainScale,
+            microDirStrength: microDirStrength,
             seed: seed
         )
     }
@@ -958,6 +987,7 @@ final class DarkroomViewModel {
             }
 
             let url = frames[idx].sourceURL
+            let brackets = frames[idx].bracketURLs
             let opts = currentPreviewOptions
             let mode = decodeMode
             let hlMode = highlightMode
@@ -967,6 +997,7 @@ final class DarkroomViewModel {
                     frameID: frameID,
                     generation: gen,
                     url: url,
+                    bracketURLs: brackets,
                     decodeMode: mode,
                     highlightMode: hlMode,
                     proxyMaxEdge: 1400,
@@ -1007,6 +1038,42 @@ final class DarkroomViewModel {
                 self.errorMessage = "Failed to load frame: \(error.localizedDescription)"
             }
         }
+    }
+
+    func presentMergeBracketsPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Merge Exposure-Bracketed RAW / HDR Files"
+        panel.message = "Select 2 or more exposure-bracketed shots of the same scene to merge into an unbounded Float32 HDR frame."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        let rawTypes = ["dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw", "iiq", "exr", "tif", "tiff"]
+            .compactMap { UTType(filenameExtension: $0) }
+        if !rawTypes.isEmpty {
+            panel.allowedContentTypes = rawTypes
+        }
+        if panel.runModal() == .OK {
+            mergeBracketFiles(urls: panel.urls)
+        }
+    }
+
+    func mergeBracketFiles(urls: [URL]) {
+        guard urls.count >= 2 else {
+            errorMessage = "Select at least 2 exposure-bracketed files to merge into HDR."
+            return
+        }
+        let stem = urls[0].deletingPathExtension().lastPathComponent
+        let frame = RollFrame(
+            id: UUID(),
+            name: "\(stem) (HDR ×\(urls.count))",
+            sourceURL: urls[0],
+            bracketURLs: urls,
+            fullWidth: 0,
+            fullHeight: 0
+        )
+        frames.append(frame)
+        statusNotice = "Merging \(urls.count) exposure brackets into unbounded HDR…"
+        selectFrame(frame.id)
     }
 
     func presentOpenPanel() {

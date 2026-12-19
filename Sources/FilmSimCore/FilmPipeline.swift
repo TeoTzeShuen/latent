@@ -23,6 +23,10 @@ public struct RenderOptions: Sendable, Equatable {
     /// Optical print viewing illuminant Kelvin; `nil` uses the print paper's `viewingKelvin`.
     public var viewingKelvin: Float?
     public var halationScale: Float
+    /// Halation optical model (`.fresnelFFT` exact DePalma-Gasper Fresnel-TIR 2D Metal FFT or `.gaussianMultiBounce`).
+    public var halationModel: HalationModel
+    /// Optional EXIF field-angle chief-ray tilt shifting corner halation rings radially outward (default false).
+    public var chiefRayTilt: Bool
     public var gauge: FilmGauge
     public var enableDIR: Bool
     /// Macro developer exhaustion / stand-development highlight compensation in [0, 1] (0 = off / byte-identical).
@@ -37,9 +41,15 @@ public struct RenderOptions: Sendable, Equatable {
     public var lutInputSpace: CubeLUTInputSpace
     /// B&W condenser-to-diffuser Callier Q-factor specularity in `0.0...1.0` (0.0 = diffused / byte-identical, 1.0 = condenser).
     public var callierSpecularity: Float
+    /// Optional post-grain enlarger lens MTF blur sigma (mm on negative plane, 0.0 = sharp/off) for optical print readout.
+    public var enlargerMtfSigmaMm: Float
+    /// Optional post-grain enlarger optical veiling flare fraction in `0.0...0.05` (0.0 = off) for optical print readout.
+    public var enlargerFlare: Float
     public var scanContrast: Float
     public var grainMode: GrainMode
     public var grainScale: Float
+    /// Optional post-grain micro-DIR grain suppression (Jarvis 1997) in `0...1` (0.0 = off / byte-identical).
+    public var microDirStrength: Float
     public var seed: UInt32
 
     public init(
@@ -52,6 +62,8 @@ public struct RenderOptions: Sendable, Equatable {
         opticalFilter: OpticalFilter = .none,
         viewingKelvin: Float? = nil,
         halationScale: Float = 1.0,
+        halationModel: HalationModel = .fresnelFFT,
+        chiefRayTilt: Bool = false,
         gauge: FilmGauge = .fullFrame35mm,
         enableDIR: Bool = true,
         developerExhaustion: Float = 0.0,
@@ -60,9 +72,12 @@ public struct RenderOptions: Sendable, Equatable {
         scannerProfile: ScannerProfile = .statusM,
         lutInputSpace: CubeLUTInputSpace = .srgb,
         callierSpecularity: Float = 0.0,
+        enlargerMtfSigmaMm: Float = 0.0,
+        enlargerFlare: Float = 0.0,
         scanContrast: Float = 1.0,
         grainMode: GrainMode = .fast,
         grainScale: Float = 1.0,
+        microDirStrength: Float = 0.0,
         seed: UInt32 = 42
     ) {
         self.stockID = stockID
@@ -74,6 +89,8 @@ public struct RenderOptions: Sendable, Equatable {
         self.opticalFilter = opticalFilter
         self.viewingKelvin = viewingKelvin
         self.halationScale = halationScale
+        self.halationModel = halationModel
+        self.chiefRayTilt = chiefRayTilt
         self.gauge = gauge
         self.enableDIR = enableDIR
         self.developerExhaustion = developerExhaustion
@@ -82,9 +99,12 @@ public struct RenderOptions: Sendable, Equatable {
         self.scannerProfile = scannerProfile
         self.lutInputSpace = lutInputSpace
         self.callierSpecularity = callierSpecularity
+        self.enlargerMtfSigmaMm = enlargerMtfSigmaMm
+        self.enlargerFlare = enlargerFlare
         self.scanContrast = scanContrast
         self.grainMode = grainMode
         self.grainScale = grainScale
+        self.microDirStrength = microDirStrength
         self.seed = seed
     }
 }
@@ -148,6 +168,30 @@ private struct CombineOpticsUniforms {
     var invHaloGridSize: SIMD4<Float>
     var mtfCoreWeights: SIMD4<Float>
     var mtfFlareWeights: SIMD4<Float>
+    var chiefRayParams: SIMD4<Float>
+}
+
+private struct FFTUniforms {
+    var imgW: UInt32
+    var imgH: UInt32
+    var fftW: UInt32
+    var fftH: UInt32
+    var log2W: UInt32
+    var log2H: UInt32
+    var padR: UInt32
+    var pad0: UInt32 = 0
+    var maxRadiusPx: Float
+    var psfNorm: Float
+    var pad1: Float = 0
+    var pad2: Float = 0
+}
+
+private struct CachedPSFKey: Equatable {
+    let fftW: Int
+    let fftH: Int
+    let padR: Int
+    let radiusPxQuant: Int
+    let decayQuant: Int
 }
 
 private struct HDUniforms {
@@ -165,6 +209,11 @@ private struct HDUniforms {
     var rlfExponents: SIMD4<Float>
     var rlfTiming: SIMD4<Float>
     var rlfHighExponents: SIMD4<Float>
+    var reversalSpan: SIMD4<Float>
+}
+
+private struct EnlargerOpticsUniforms {
+    var invFlareGrid: SIMD4<Float>
 }
 
 struct ReadoutUniforms {
@@ -207,6 +256,8 @@ private struct GrainUniforms {
     var crystalsPerSqUm: SIMD4<Float>
     var cloudRadiusUm: SIMD4<Float>
     var cellSizeUm: SIMD4<Float>
+    var channelCrystalScale: SIMD4<Float>
+    var channelRadiusScale: SIMD4<Float>
 }
 
 private struct MicroscopeUniforms {
@@ -231,6 +282,8 @@ private struct MicroscopeUniforms {
     var crystalsPerSqUm: SIMD4<Float>
     var cloudRadiusUm: SIMD4<Float>
     var cellSizeUm: SIMD4<Float>
+    var channelCrystalScale: SIMD4<Float>
+    var channelRadiusScale: SIMD4<Float>
 }
 
 struct ResolvedGrainParams {
@@ -248,6 +301,8 @@ struct ResolvedGrainParams {
     let subWeights: SIMD4<Float>
     let dSpan: SIMD4<Float>
     let cloudRadiusUm: SIMD4<Float>
+    let channelCrystalScale: SIMD3<Float>
+    let channelRadiusScale: SIMD3<Float>
     let maxRadiusScale: Float
     let rCutMax: SIMD4<Float>
     let totalNPerSqUm: Double
@@ -275,6 +330,7 @@ struct PreparedStock {
     let precompHD: BakedHDTable
     let midGrayNetD: SIMD3<Float>
     let readoutUniforms: ReadoutUniforms
+    let printMidGrayScale: Float
     let rawHDBuf: MTLBuffer
     let precompHDBuf: MTLBuffer
     let negBaseDyeBuf: MTLBuffer
@@ -299,10 +355,17 @@ public final class FilmPipeline: @unchecked Sendable {
     private let blurVPSO: MTLComputePipelineState
     private let blurHRGBPSO: MTLComputePipelineState
     private let blurVRGBPSO: MTLComputePipelineState
+    private let fftPSFRowsPSO: MTLComputePipelineState
+    private let fftPSFColsPSO: MTLComputePipelineState
+    private let fftImgRowsFwdPSO: MTLComputePipelineState
+    private let fftImgColsConvPSO: MTLComputePipelineState
+    private let fftImgRowsInvPSO: MTLComputePipelineState
     private let combineOpticsPSO: MTLComputePipelineState
     private let hdInitialPSO: MTLComputePipelineState
     private let hdDIRPSO: MTLComputePipelineState
     private let readoutPSO: MTLComputePipelineState
+    private let enlargerExposePSO: MTLComputePipelineState
+    private let readoutPrintIrradPSO: MTLComputePipelineState
     private let crystalTiledPSO: MTLComputePipelineState
     private let crystalMicroscopePSO: MTLComputePipelineState
     let microscope3DExtractPSO: MTLComputePipelineState
@@ -312,6 +375,9 @@ public final class FilmPipeline: @unchecked Sendable {
     private let dummyLUT3DTex: MTLTexture
     /// 1x1 placeholder bound to the halation slots of `combine_optics` when halation is off (never sampled).
     private let dummyHaloTex: MTLTexture
+    private let psfCacheLock = NSLock()
+    private var cachedPSFKey: CachedPSFKey?
+    private var cachedPSFBuf: MTLBuffer?
 
     public init(context: MetalContext, addons: AddonLibrary = .shared) throws {
         self.context = context
@@ -324,10 +390,17 @@ public final class FilmPipeline: @unchecked Sendable {
         self.blurVPSO = try context.makeComputePipeline(functionName: "separable_blur_v", serialize: false)
         self.blurHRGBPSO = try context.makeComputePipeline(functionName: "separable_blur_h_rgb", serialize: false)
         self.blurVRGBPSO = try context.makeComputePipeline(functionName: "separable_blur_v_rgb", serialize: false)
+        self.fftPSFRowsPSO = try context.makeComputePipeline(functionName: "fft_psf_rows_fwd", serialize: false)
+        self.fftPSFColsPSO = try context.makeComputePipeline(functionName: "fft_psf_cols_fwd", serialize: false)
+        self.fftImgRowsFwdPSO = try context.makeComputePipeline(functionName: "fft_img_rows_fwd", serialize: false)
+        self.fftImgColsConvPSO = try context.makeComputePipeline(functionName: "fft_img_cols_convolve", serialize: false)
+        self.fftImgRowsInvPSO = try context.makeComputePipeline(functionName: "fft_img_rows_inv", serialize: false)
         self.combineOpticsPSO = try context.makeComputePipeline(functionName: "combine_optics", serialize: false)
         self.hdInitialPSO = try context.makeComputePipeline(functionName: "hd_initial_density", serialize: false)
         self.hdDIRPSO = try context.makeComputePipeline(functionName: "hd_dir_develop", serialize: false)
         self.readoutPSO = try context.makeComputePipeline(functionName: "readout_spectral", serialize: false)
+        self.enlargerExposePSO = try context.makeComputePipeline(functionName: "enlarger_expose_paper", serialize: false)
+        self.readoutPrintIrradPSO = try context.makeComputePipeline(functionName: "readout_print_from_irradiance", serialize: false)
         self.crystalTiledPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop", serialize: false)
         self.crystalMicroscopePSO = try context.makeComputePipeline(functionName: "crystal_microscope", serialize: false)
         self.microscope3DExtractPSO = try context.makeComputePipeline(functionName: "m3d_extract_crystals", serialize: false)
@@ -468,7 +541,8 @@ public final class FilmPipeline: @unchecked Sendable {
             prepared: prepared,
             options: options,
             ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient,
-            sourceShutterSeconds: input.metadata.shutterSeconds
+            sourceShutterSeconds: input.metadata.shutterSeconds,
+            sourceFocalLengthMm: input.metadata.focalLengthMm
         )
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
@@ -505,6 +579,9 @@ public final class FilmPipeline: @unchecked Sendable {
             densityTex: finalDensityTex,
             prepared: prepared,
             scanContrast: options.scanContrast,
+            enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
+            enlargerFlare: options.enlargerFlare,
+            pxPerMm: FilmPipeline.pxPerMm(width: input.width, height: input.height, gauge: options.gauge),
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -547,7 +624,8 @@ public final class FilmPipeline: @unchecked Sendable {
             prepared: prepared,
             options: options,
             ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient,
-            sourceShutterSeconds: input.metadata.shutterSeconds
+            sourceShutterSeconds: input.metadata.shutterSeconds,
+            sourceFocalLengthMm: input.metadata.focalLengthMm
         )
         let (microDensityTex, microMs, crystalsInPatch, microCmdCount) = try runMicroscopePass(
             macroDensityTex: macroDensityTex,
@@ -564,6 +642,9 @@ public final class FilmPipeline: @unchecked Sendable {
             densityTex: microDensityTex,
             prepared: prepared,
             scanContrast: options.scanContrast,
+            enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
+            enlargerFlare: options.enlargerFlare,
+            pxPerMm: Float(outputSize) / max(fovMm.isFinite ? fovMm : 0.4, 0.05),
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -692,15 +773,19 @@ public final class FilmPipeline: @unchecked Sendable {
             grain.cloudRadiusUm[2] * radiusMult,
             0.0
         )
+        let chNScale = isBW ? SIMD3<Float>(1, 1, 1) : grain.resolvedChannelCrystalScale
+        let chRScale = isBW ? SIMD3<Float>(1, 1, 1) : grain.resolvedChannelRadiusScale
+        let maxChR = max(chRScale.x, max(chRScale.y, chRScale.z))
         let maxRadiusScale = sqrtf(expf(2.8 * grain.sizeSpread - 0.5 * grain.sizeSpread * grain.sizeSpread))
         let rCutFactor: Float = isBW ? 1.35 : 2.6
         let rCutMax = SIMD4<Float>(
-            rCutFactor * cloudRadiusUm.x * maxRadiusScale,
-            rCutFactor * cloudRadiusUm.y * maxRadiusScale,
-            rCutFactor * cloudRadiusUm.z * maxRadiusScale,
+            rCutFactor * cloudRadiusUm.x * maxChR * maxRadiusScale,
+            rCutFactor * cloudRadiusUm.y * maxChR * maxRadiusScale,
+            rCutFactor * cloudRadiusUm.z * maxChR * maxRadiusScale,
             0.0
         )
-        let totalNPerSqUm = Double(effN.x + effN.y + effN.z) * Double(channelCount)
+        let chNSum: Double = isBW ? 1.0 : Double(chNScale.x + chNScale.y + chNScale.z)
+        let totalNPerSqUm = Double(effN.x + effN.y + effN.z) * chNSum
         let hasCrystals = grain.crystalsPerSqUm.reduce(0, +) > 0
         return ResolvedGrainParams(
             isBW: isBW,
@@ -717,6 +802,8 @@ public final class FilmPipeline: @unchecked Sendable {
             subWeights: subW,
             dSpan: dSpan,
             cloudRadiusUm: cloudRadiusUm,
+            channelCrystalScale: chNScale,
+            channelRadiusScale: chRScale,
             maxRadiusScale: maxRadiusScale,
             rCutMax: rCutMax,
             totalNPerSqUm: totalNPerSqUm
@@ -792,6 +879,8 @@ public final class FilmPipeline: @unchecked Sendable {
                     throw FilmPipelineError.commandBufferFailed("Could not create grain command buffer")
                 }
 
+                let microDir = FilmPipeline.clampFloat(options.microDirStrength, 0.0, 1.0, fallback: 0.0)
+                let isRevFlag: Float = (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0
                 var gu = GrainUniforms(
                     width: UInt32(w),
                     height: UInt32(h),
@@ -810,7 +899,9 @@ public final class FilmPipeline: @unchecked Sendable {
                     subWeights: gp.subWeights,
                     crystalsPerSqUm: gp.effN,
                     cloudRadiusUm: gp.cloudRadiusUm,
-                    cellSizeUm: gp.cellSize
+                    cellSizeUm: gp.cellSize,
+                    channelCrystalScale: SIMD4<Float>(gp.channelCrystalScale.x, gp.channelCrystalScale.y, gp.channelCrystalScale.z, microDir),
+                    channelRadiusScale: SIMD4<Float>(gp.channelRadiusScale.x, gp.channelRadiusScale.y, gp.channelRadiusScale.z, isRevFlag)
                 )
 
                 enc.setComputePipelineState(crystalTiledPSO)
@@ -920,7 +1011,9 @@ public final class FilmPipeline: @unchecked Sendable {
                 subWeights: gp.subWeights,
                 crystalsPerSqUm: gp.effN,
                 cloudRadiusUm: gp.cloudRadiusUm,
-                cellSizeUm: gp.cellSize
+                cellSizeUm: gp.cellSize,
+                channelCrystalScale: SIMD4<Float>(gp.channelCrystalScale.x, gp.channelCrystalScale.y, gp.channelCrystalScale.z, 0.0),
+                channelRadiusScale: SIMD4<Float>(gp.channelRadiusScale.x, gp.channelRadiusScale.y, gp.channelRadiusScale.z, (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0)
             )
 
             enc.setComputePipelineState(crystalMicroscopePSO)
@@ -947,6 +1040,7 @@ public final class FilmPipeline: @unchecked Sendable {
     func prepareStock(options: RenderOptions, colorSpace: WorkingColorSpace) throws -> PreparedStock {
         let stock = try addons.stock(id: options.stockID)
         let isBW: UInt32 = (stock.kind == .bwNegative) ? 1 : 0
+        let isReversal = (stock.kind == .colorReversal)
 
         let printPaper: PrintPaperProfile
         let isOpticalPrint: Bool
@@ -972,14 +1066,23 @@ public final class FilmPipeline: @unchecked Sendable {
 
         let integralRawHD = FilmStockLibrary.bakeHD(logE: stock.hdLogE, density: stock.hdDensity, resolution: 512)
         let normalRawHD: BakedHDTable
-        if stock.kind == .bwNegative {
+        switch stock.kind {
+        case .bwNegative:
             normalRawHD = integralRawHD
-        } else {
+        case .colorNegative:
             normalRawHD = FilmStockLibrary.bakeAnalyticalHD(
                 rawTable: integralRawHD,
                 baseDensity: stock.baseDensity,
                 dyeDensity: stock.dyeDensity,
                 statusFilters: Spectral.statusMFilters()
+            )
+        case .colorReversal:
+            // E-6 reversal slides are measured in ISO 5-3 Status A (transparency projection standard).
+            normalRawHD = FilmStockLibrary.bakeAnalyticalHD(
+                rawTable: integralRawHD,
+                baseDensity: stock.baseDensity,
+                dyeDensity: stock.dyeDensity,
+                statusFilters: Spectral.statusAFilters()
             )
         }
         let rawHD = FilmStockLibrary.applyPushPullKinetics(
@@ -1005,7 +1108,15 @@ public final class FilmPipeline: @unchecked Sendable {
         let callierSpec = (isBW != 0) ? FilmPipeline.clampFloat(options.callierSpecularity, 0.0, 1.0, fallback: 0.0) : 0.0
         let useAdx16Matrix = (isBW == 0) && (options.scannerProfile == .adx16)
         let enlargerLamp = Spectral.illuminantSpectrum(kelvin: printPaper.enlargerKelvin)
-        let effectiveViewingKelvin = isOpticalPrint ? (options.viewingKelvin ?? printPaper.viewingKelvin) : 6500.0
+        let effectiveViewingKelvin: Float
+        if isOpticalPrint {
+            effectiveViewingKelvin = options.viewingKelvin ?? printPaper.viewingKelvin
+        } else if isReversal {
+            // Standard ISO 3664 D50 (5000 K) transparency light table unless user overrides viewingKelvin.
+            effectiveViewingKelvin = options.viewingKelvin ?? 5000.0
+        } else {
+            effectiveViewingKelvin = 6500.0
+        }
         let viewLamp = Spectral.illuminantSpectrum(kelvin: effectiveViewingKelvin)
 
         var filterOrPrintSens = [SIMD4<Float>](repeating: .zero, count: Spectral.bandCount)
@@ -1155,6 +1266,11 @@ public final class FilmPipeline: @unchecked Sendable {
             paperWhiteY += refl * viewCMF[i].y
         }
         let paperWhiteNorm: Float = paperWhiteY > 1e-6 ? (1.0 / paperWhiteY) : 1.0
+        var slideWhiteY: Float = 0.0
+        for i in 0..<Spectral.bandCount {
+            slideWhiteY += expf(-2.302585093 * max(stock.baseDensity[i], 0.0)) * viewCMF[i].y
+        }
+        let slideWhiteNorm: Float = slideWhiteY > 1e-6 ? (1.0 / slideWhiteY) : 1.0
 
         let viewWhite = Spectral.whitePointXYZ(spectrum: viewLamp)
         let d65White = Spectral.whitePointXYZ(spectrum: SpectralTables.cieD65)
@@ -1162,11 +1278,13 @@ public final class FilmPipeline: @unchecked Sendable {
         let xyzToWork = Spectral.matMul3(Spectral.xyzToWorkingMatrix(colorSpace), catMatrix)
         let modeCode: UInt32
         switch options.readout {
-        case .scanner: modeCode = 0
+        case .scanner: modeCode = isReversal ? 4 : 0
         case .print: modeCode = 1
-        case .negative: modeCode = 2
-        case .lut: modeCode = 3
+        case .negative: modeCode = isReversal ? 4 : 2
+        case .lut: modeCode = isReversal ? 5 : 3
         }
+        let whiteNorm = (isReversal && !isOpticalPrint) ? slideWhiteNorm : paperWhiteNorm
+        let printMidGrayScale: Float = 1.0 / max(powf(10.0, printPaper.midGrayLogE[1]), 1e-6)
 
         let wcUniform: SIMD4<Float>
         if let wc = wcParams {
@@ -1184,7 +1302,7 @@ public final class FilmPipeline: @unchecked Sendable {
             scanMidD: SIMD4<Float>(scanMidD.x, scanMidD.y, scanMidD.z, useAdx16Matrix ? 1.0 : 0.0),
             // w (scan contrast) is set per readout in `runSpectralReadoutToTexture`, so it is not part of the stock cache.
             scanGamma: SIMD4<Float>(scanGamma.x, scanGamma.y, scanGamma.z, 1.0),
-            enlargerBalance: SIMD4<Float>(enlargerBal.x, enlargerBal.y, enlargerBal.z, paperWhiteNorm),
+            enlargerBalance: SIMD4<Float>(enlargerBal.x, enlargerBal.y, enlargerBal.z, whiteNorm),
             printDMin: SIMD4<Float>(printHD.dMin[0], printHD.dMin[1], printHD.dMin[2], options.lutInputSpace.shaderCode),
             xyzToWorkRow0: SIMD4<Float>(xyzToWork[0], xyzToWork[1], xyzToWork[2], 0),
             xyzToWorkRow1: SIMD4<Float>(xyzToWork[3], xyzToWork[4], xyzToWork[5], 0),
@@ -1202,6 +1320,7 @@ public final class FilmPipeline: @unchecked Sendable {
             precompHD: precompHD,
             midGrayNetD: midNetD,
             readoutUniforms: readU,
+            printMidGrayScale: printMidGrayScale,
             rawHDBuf: try makeBuffer(rawHD.values),
             precompHDBuf: try makeBuffer(precompHD.values),
             // The readout shader evaluates 10^-D as exp2(-D * log2(10)), so the dye tables are premultiplied.
@@ -1221,7 +1340,8 @@ public final class FilmPipeline: @unchecked Sendable {
         prepared: PreparedStock,
         options: RenderOptions,
         ambientReferenceD65: Bool = false,
-        sourceShutterSeconds: Float? = nil
+        sourceShutterSeconds: Float? = nil,
+        sourceFocalLengthMm: Float? = nil
     ) throws -> (texture: MTLTexture, gpuMs: Double) {
         let stock = prepared.stock
         let isBW: UInt32 = (stock.kind == .bwNegative) ? 1 : 0
@@ -1355,64 +1475,95 @@ public final class FilmPipeline: @unchecked Sendable {
         // Halation pyramid textures are only allocated when halation is active.
         var haloTex1 = dummyHaloTex, haloTex2 = dummyHaloTex, haloTex3 = dummyHaloTex
         var invHaloGridSize = SIMD4<Float>(0, 0, 0, 0)
+        let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
+        var bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
         if useHalation {
-            var curTex = expRawTex
-            var curW = w
-            var curH = h
-            var haloScale: Float = 1.0
-            var haloSigma = stock.optics.halationRadiusMm * pxPerMm
-
-            // Always downsample at least 4x (matching standard quarter-res halation); add extra 4x pyramid
-            // octaves whenever sigma at the current level would exceed 32 px so huge radii on 42–100 MP
-            // frames stay fast and completely uncapped without kernel truncation.
-            repeat {
-                let nextW = max(1, (curW + 3) / 4)
-                let nextH = max(1, (curH + 3) / 4)
-                let nextTex = try makeTexture(width: nextW, height: nextH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-                enc.setComputePipelineState(downsample4xPSO)
-                enc.setTexture(curTex, index: 0)
-                enc.setTexture(nextTex, index: 1)
-                dispatch2D(encoder: enc, pso: downsample4xPSO, width: nextW, height: nextH)
-                curTex = nextTex
-                curW = nextW
-                curH = nextH
-                haloScale *= 4.0
-                haloSigma *= 0.25
-            } while haloSigma > 32.0 && curW > 4 && curH > 4
-
-            let qBase = curTex
-            let qTemp = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo1 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo2 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo3 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-
-            // Bounces at sigma, sqrt(2)*sigma, sqrt(3)*sigma via Gaussian semigroup cascade for sigma >= 1 px.
-            haloTex1 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloSigma, width: curW, height: curH)
-            if haloSigma >= 1.0 {
-                haloTex2 = encodeSeparableBlur(encoder: enc, src: haloTex1, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma, width: curW, height: curH)
-                haloTex3 = encodeSeparableBlur(encoder: enc, src: haloTex2, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma, width: curW, height: curH)
+            let b0: Float = 1.0, b1: Float = decay, b2: Float = decay * decay
+            let bSum = b0 + b1 + b2
+            if options.halationModel == .fresnelFFT {
+                let (fftOut, invGrid) = try encodeFresnelFFTHalation(
+                    encoder: enc,
+                    expRawTex: expRawTex,
+                    width: w,
+                    height: h,
+                    radiusMm: stock.optics.halationRadiusMm,
+                    decay: decay,
+                    pxPerMm: pxPerMm
+                )
+                haloTex1 = fftOut
+                invHaloGridSize = SIMD4<Float>(invGrid.x, invGrid.y, 0.0, 0.0)
+                bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
             } else {
-                haloTex2 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma * sqrtf(2.0), width: curW, height: curH)
-                haloTex3 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma * sqrtf(3.0), width: curW, height: curH)
+                var curTex = expRawTex
+                var curW = w
+                var curH = h
+                var haloScale: Float = 1.0
+                var haloSigma = stock.optics.halationRadiusMm * pxPerMm
+
+                // Always downsample at least 4x (matching standard quarter-res halation); add extra 4x pyramid
+                // octaves whenever sigma at the current level would exceed 32 px so huge radii on 42–100 MP
+                // frames stay fast and completely uncapped without kernel truncation.
+                repeat {
+                    let nextW = max(1, (curW + 3) / 4)
+                    let nextH = max(1, (curH + 3) / 4)
+                    let nextTex = try makeTexture(width: nextW, height: nextH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+                    enc.setComputePipelineState(downsample4xPSO)
+                    enc.setTexture(curTex, index: 0)
+                    enc.setTexture(nextTex, index: 1)
+                    dispatch2D(encoder: enc, pso: downsample4xPSO, width: nextW, height: nextH)
+                    curTex = nextTex
+                    curW = nextW
+                    curH = nextH
+                    haloScale *= 4.0
+                    haloSigma *= 0.25
+                } while haloSigma > 32.0 && curW > 4 && curH > 4
+
+                let qBase = curTex
+                let qTemp = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+                let qHalo1 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+                let qHalo2 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+                let qHalo3 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+
+                // Bounces at sigma, sqrt(2)*sigma, sqrt(3)*sigma via Gaussian semigroup cascade for sigma >= 1 px.
+                haloTex1 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloSigma, width: curW, height: curH)
+                if haloSigma >= 1.0 {
+                    haloTex2 = encodeSeparableBlur(encoder: enc, src: haloTex1, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma, width: curW, height: curH)
+                    haloTex3 = encodeSeparableBlur(encoder: enc, src: haloTex2, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma, width: curW, height: curH)
+                } else {
+                    haloTex2 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma * sqrtf(2.0), width: curW, height: curH)
+                    haloTex3 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma * sqrtf(3.0), width: curW, height: curH)
+                }
+                invHaloGridSize = SIMD4<Float>(
+                    1.0 / (Float(curW) * haloScale),
+                    1.0 / (Float(curH) * haloScale),
+                    0.0,
+                    0.0
+                )
+                bounceWeightsVec = SIMD4<Float>(b0 / bSum, b1 / bSum, b2 / bSum, 1.0)
             }
-            invHaloGridSize = SIMD4<Float>(
-                1.0 / (Float(curW) * haloScale),
-                1.0 / (Float(curH) * haloScale),
-                0.0,
-                0.0
-            )
         }
 
-        let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
-        let b0: Float = 1.0, b1: Float = decay, b2: Float = decay * decay
-        let bSum = b0 + b1 + b2
         let coreW = SIMD3<Float>(repeating: stock.optics.mtfScatterWeight)
+        let chiefRayVec: SIMD4<Float>
+        if useHalation && options.chiefRayTilt {
+            let nBase: Float = 1.49
+            let rCriticalMm = 0.54 * stock.optics.halationRadiusMm
+            let twoBaseDepthMm = rCriticalMm * sqrtf(nBase * nBase - 1.0)
+            let focalMm = FilmPipeline.clampFloat(sourceFocalLengthMm ?? 35.0, 10.0, 400.0, fallback: 35.0)
+            let longPx = Float(max(w, h))
+            let filmW = (Float(w) / longPx) * options.gauge.longEdgeMm
+            let filmH = (Float(h) / longPx) * options.gauge.longEdgeMm
+            chiefRayVec = SIMD4<Float>(twoBaseDepthMm, focalMm, filmW, filmH)
+        } else {
+            chiefRayVec = .zero
+        }
         var combU = CombineOpticsUniforms(
             halationStrength: SIMD4<Float>(haloStr.x, haloStr.y, haloStr.z, 0.0),
-            bounceWeights: SIMD4<Float>(b0 / bSum, b1 / bSum, b2 / bSum, useHalation ? 1.0 : 0.0),
+            bounceWeights: bounceWeightsVec,
             invHaloGridSize: SIMD4<Float>(invHaloGridSize.x, invHaloGridSize.y, invFlareGrid.x, invFlareGrid.y),
             mtfCoreWeights: SIMD4<Float>(coreW.x, coreW.y, coreW.z, useFlare ? 1.0 : 0.0),
-            mtfFlareWeights: SIMD4<Float>(mtfFlareW.x, mtfFlareW.y, mtfFlareW.z, 0.0)
+            mtfFlareWeights: SIMD4<Float>(mtfFlareW.x, mtfFlareW.y, mtfFlareW.z, 0.0),
+            chiefRayParams: chiefRayVec
         )
         enc.setComputePipelineState(combineOpticsPSO)
         enc.setTexture(expRawTex, index: 0)
@@ -1482,6 +1633,12 @@ public final class FilmPipeline: @unchecked Sendable {
         let rlfTiming = SIMD4<Float>(lowTimeLog, lowRamp, hiTimeLog, hiRamp)
         let rlfHighExponents = SIMD4<Float>(hiExp[0], hiExp[1], hiExp[2], 0.0)
 
+        let revSpan = SIMD4<Float>(
+            max(prepared.rawHD.dMax[0] - prepared.rawHD.dMin[0], 0.1),
+            max(prepared.rawHD.dMax[1] - prepared.rawHD.dMin[1], 0.1),
+            max(prepared.rawHD.dMax[2] - prepared.rawHD.dMin[2], 0.1),
+            (stock.kind == .colorReversal) ? 1.0 : 0.0
+        )
         var rawHDU = HDUniforms(
             minLogE: prepared.rawHD.minLogE,
             invLogERange: 1.0 / max(prepared.rawHD.maxLogE - prepared.rawHD.minLogE, 1e-6),
@@ -1496,7 +1653,8 @@ public final class FilmPipeline: @unchecked Sendable {
             invGridSizes: .zero,
             rlfExponents: rlfExponents,
             rlfTiming: rlfTiming,
-            rlfHighExponents: rlfHighExponents
+            rlfHighExponents: rlfHighExponents,
+            reversalSpan: revSpan
         )
 
         var densityTex: MTLTexture = expRawTex
@@ -1641,6 +1799,9 @@ public final class FilmPipeline: @unchecked Sendable {
         densityTex: MTLTexture,
         prepared: PreparedStock,
         scanContrast: Float,
+        enlargerMtfSigmaMm: Float = 0.0,
+        enlargerFlare: Float = 0.0,
+        pxPerMm: Float = 0.0,
         pixelFormat: MTLPixelFormat,
         storage: MTLStorageMode
     ) throws -> (texture: MTLTexture, gpuMs: Double) {
@@ -1660,17 +1821,71 @@ public final class FilmPipeline: @unchecked Sendable {
 
         var readU = prepared.readoutUniforms
         readU.scanGamma.w = scanContrast
-        enc.setComputePipelineState(readoutPSO)
-        enc.setTexture(densityTex, index: 0)
-        enc.setTexture(outTex, index: 1)
-        enc.setTexture(prepared.lut3DTex ?? dummyLUT3DTex, index: 2)
-        enc.setBytes(&readU, length: MemoryLayout<ReadoutUniforms>.stride, index: 0)
-        enc.setBuffer(prepared.negBaseDyeBuf, offset: 0, index: 1)
-        enc.setBuffer(prepared.filterBuf, offset: 0, index: 2)
-        enc.setBuffer(prepared.printBaseDyeBuf, offset: 0, index: 3)
-        enc.setBuffer(prepared.viewCMFBuf, offset: 0, index: 4)
-        enc.setBuffer(prepared.printHDBuf, offset: 0, index: 5)
-        dispatch2D(encoder: enc, pso: readoutPSO, width: width, height: height)
+        let mtfMm = FilmPipeline.clampFloat(enlargerMtfSigmaMm, 0.0, 0.05, fallback: 0.0)
+        let flareAmt = FilmPipeline.clampFloat(enlargerFlare, 0.0, 0.05, fallback: 0.0)
+        let useEnlargerOptics = (readU.mode == 1) && ((mtfMm * pxPerMm > 0.05) || (flareAmt > 1e-5))
+
+        if useEnlargerOptics {
+            let irradTex = try makeTexture(width: width, height: height, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let tmpTex = try makeTexture(width: width, height: height, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let dstTex = try makeTexture(width: width, height: height, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+
+            var eu = EnlargerOpticsUniforms(invFlareGrid: SIMD4<Float>(0, 0, flareAmt, prepared.printMidGrayScale))
+            enc.setComputePipelineState(enlargerExposePSO)
+            enc.setTexture(densityTex, index: 0)
+            enc.setTexture(irradTex, index: 1)
+            enc.setBytes(&readU, length: MemoryLayout<ReadoutUniforms>.stride, index: 0)
+            enc.setBuffer(prepared.negBaseDyeBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.filterBuf, offset: 0, index: 2)
+            enc.setBytes(&eu, length: MemoryLayout<EnlargerOpticsUniforms>.stride, index: 3)
+            dispatch2D(encoder: enc, pso: enlargerExposePSO, width: width, height: height)
+
+            let mtfSigmaPx = mtfMm * pxPerMm
+            let mtfTex = (mtfSigmaPx > 0.05)
+                ? encodeSeparableBlur(encoder: enc, src: irradTex, tmp: tmpTex, dst: dstTex, sigmaPx: mtfSigmaPx, width: width, height: height)
+                : irradTex
+
+            var flareTex: MTLTexture = dummyHaloTex
+            if flareAmt > 1e-5 {
+                let flareSigmaPx = max(1.8 * max(pxPerMm, 1.0), 8.0)
+                let flareTmp = (mtfTex === dstTex) ? irradTex : dstTex
+                let (fTex, fInv) = try encodeScaledBlur(
+                    encoder: enc,
+                    src: mtfTex,
+                    tmpFull: tmpTex,
+                    dstFull: flareTmp,
+                    sigmaPx: flareSigmaPx,
+                    width: width,
+                    height: height
+                )
+                flareTex = fTex
+                eu.invFlareGrid.x = fInv.x
+                eu.invFlareGrid.y = fInv.y
+            }
+
+            enc.setComputePipelineState(readoutPrintIrradPSO)
+            enc.setTexture(mtfTex, index: 0)
+            enc.setTexture(flareTex, index: 1)
+            enc.setTexture(outTex, index: 2)
+            enc.setBytes(&readU, length: MemoryLayout<ReadoutUniforms>.stride, index: 0)
+            enc.setBuffer(prepared.printBaseDyeBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.viewCMFBuf, offset: 0, index: 2)
+            enc.setBuffer(prepared.printHDBuf, offset: 0, index: 3)
+            enc.setBytes(&eu, length: MemoryLayout<EnlargerOpticsUniforms>.stride, index: 4)
+            dispatch2D(encoder: enc, pso: readoutPrintIrradPSO, width: width, height: height)
+        } else {
+            enc.setComputePipelineState(readoutPSO)
+            enc.setTexture(densityTex, index: 0)
+            enc.setTexture(outTex, index: 1)
+            enc.setTexture(prepared.lut3DTex ?? dummyLUT3DTex, index: 2)
+            enc.setBytes(&readU, length: MemoryLayout<ReadoutUniforms>.stride, index: 0)
+            enc.setBuffer(prepared.negBaseDyeBuf, offset: 0, index: 1)
+            enc.setBuffer(prepared.filterBuf, offset: 0, index: 2)
+            enc.setBuffer(prepared.printBaseDyeBuf, offset: 0, index: 3)
+            enc.setBuffer(prepared.viewCMFBuf, offset: 0, index: 4)
+            enc.setBuffer(prepared.printHDBuf, offset: 0, index: 5)
+            dispatch2D(encoder: enc, pso: readoutPSO, width: width, height: height)
+        }
 
         enc.endEncoding()
         cmdBuf.commit()
@@ -1679,6 +1894,248 @@ public final class FilmPipeline: @unchecked Sendable {
             throw FilmPipelineError.commandBufferFailed(err.localizedDescription)
         }
         return (outTex, max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0))
+    }
+
+    /// Builds the 1D radial Fresnel Total-Internal-Reflection + Beer–Lambert + emulsion Mie-scatter PSF LUT
+    /// (DePalma & Gasper 1972) on `[0, maxRadiusPx]` and computes the exact discrete 2D normalization factor
+    /// so `sum_{dx,dy} K(hypot(dx,dy)) * psfNorm == 1.0` identically.
+    public static func buildFresnelHalationPSF(
+        radiusPx: Float,
+        decay: Float,
+        maxRadiusPx: Float,
+        lutLength: Int = 512
+    ) -> (lut: [Float], psfNorm: Float) {
+        let rChar = max(Double(radiusPx), 0.25)
+        let rMax = max(Double(maxRadiusPx), rChar * 2.0)
+        let nBase = 1.49
+        // Critical TIR onset radius r_c = 2*d*tan(theta_c) ≈ 0.54 * halationRadiusMm (0.227 mm for 0.42 mm stock).
+        let rCrit = 0.54 * rChar
+        let baseDepth = 0.5 * rCrit * sqrt(nBase * nBase - 1.0)
+        let muAbs = 0.14 / rChar
+        let dec = max(0.0, min(0.95, Double(decay)))
+
+        func fresnelReflectance(sinTheta: Double, cosTheta: Double) -> Double {
+            let sinT = nBase * sinTheta
+            if sinT >= 1.0 {
+                return 1.0 // Total Internal Reflection (TIR)
+            }
+            let cosT = sqrt(max(0.0, 1.0 - sinT * sinT))
+            let rs = (nBase * cosTheta - cosT) / max(nBase * cosTheta + cosT, 1e-12)
+            let rp = (cosTheta - nBase * cosT) / max(cosTheta + nBase * cosT, 1e-12)
+            return 0.5 * (rs * rs + rp * rp)
+        }
+
+        // 1. Evaluate raw radial bounce flux density over k = 1, 2, 3 bounces.
+        var raw = [Double](repeating: 0.0, count: lutLength)
+        for i in 0..<lutLength {
+            let r = rMax * Double(i) / Double(lutLength - 1)
+            var sumK = 0.0
+            for k in 1...3 {
+                let twoKD = 2.0 * Double(k) * baseDepth
+                let tanT = r / max(twoKD, 1e-9)
+                let cosT = 1.0 / sqrt(1.0 + tanT * tanT)
+                let sinT = tanT * cosT
+                let rf = fresnelReflectance(sinTheta: sinT, cosTheta: cosT)
+                let rfPow = pow(rf, Double(k))
+                let wK = pow(dec, Double(k - 1))
+                let geom = (cosT * cosT * cosT * cosT) / max(twoKD * twoKD, 1e-9)
+                let absTerm = exp(-muAbs * twoKD / max(cosT, 1e-4))
+                sumK += wK * rfPow * geom * absTerm
+            }
+            raw[i] = sumK
+        }
+
+        // 2. Smooth radially with emulsion Mie scatter sigma (~0.12 * rChar) so the TIR ring onset is physical.
+        let dr = rMax / Double(lutLength - 1)
+        let mieSigma = max(0.12 * rChar, dr * 1.1)
+        let halfW = min(lutLength - 1, max(1, Int(ceil(3.0 * mieSigma / max(dr, 1e-9)))))
+        var smooth = [Double](repeating: 0.0, count: lutLength)
+        for i in 0..<lutLength {
+            var acc = 0.0
+            var wSum = 0.0
+            for j in -halfW...halfW {
+                let idx = abs(i + j) // even mirror across r = 0
+                if idx < lutLength {
+                    let dist = Double(j) * dr
+                    let w = exp(-0.5 * (dist * dist) / (mieSigma * mieSigma))
+                    acc += raw[idx] * w
+                    wSum += w
+                }
+            }
+            // Smooth Hann window taper over [0.85*rMax .. rMax] -> strictly 0 at rMax (compact support!).
+            let frac = Double(i) / Double(lutLength - 1)
+            let win: Double
+            if frac >= 1.0 {
+                win = 0.0
+            } else if frac > 0.85 {
+                let u = (frac - 0.85) / 0.15
+                win = 0.5 * (1.0 + cos(Double.pi * u))
+            } else {
+                win = 1.0
+            }
+            smooth[i] = (wSum > 0 ? acc / wSum : 0.0) * win
+        }
+        smooth[lutLength - 1] = 0.0
+
+        // 3. Exact discrete 2D sum over [-padR..padR]^2 for machine-precision energy conservation.
+        let lutF = smooth.map { Float($0) }
+        let rInt = Int(ceil(rMax))
+        var sum2D = 0.0
+        for dy in -rInt...rInt {
+            for dx in -rInt...rInt {
+                let r = hypot(Double(dx), Double(dy))
+                if r < rMax {
+                    let t = (r / rMax) * Double(lutLength - 1)
+                    let i0 = min(Int(t), lutLength - 1)
+                    let i1 = min(i0 + 1, lutLength - 1)
+                    let frac = t - Double(i0)
+                    sum2D += Double(lutF[i0]) * (1.0 - frac) + Double(lutF[i1]) * frac
+                }
+            }
+        }
+        let psfNorm = sum2D > 1e-12 ? Float(1.0 / sum2D) : 1.0
+        return (lutF, psfNorm)
+    }
+
+    private static func nextPow2(_ n: Int, minValue: Int = 16) -> Int {
+        var v = max(minValue, 1)
+        while v < n { v <<= 1 }
+        return v
+    }
+
+    /// Convolves `expRawTex.a` (spectral base irradiance) with the exact 2D Fresnel-TIR halation PSF
+    /// at quarter-res (or 8x if needed to stay within 2048-pt threadgroup SRAM) via 3-pass pure Metal FFT.
+    private func encodeFresnelFFTHalation(
+        encoder: MTLComputeCommandEncoder,
+        expRawTex: MTLTexture,
+        width: Int,
+        height: Int,
+        radiusMm: Float,
+        decay: Float,
+        pxPerMm: Float
+    ) throws -> (texture: MTLTexture, invGridSize: SIMD2<Float>) {
+        // Always start at quarter-res (4x box downsample).
+        var curW = max(1, (width + 3) / 4)
+        var curH = max(1, (height + 3) / 4)
+        var curTex = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+        encoder.setComputePipelineState(downsample4xPSO)
+        encoder.setTexture(expRawTex, index: 0)
+        encoder.setTexture(curTex, index: 1)
+        dispatch2D(encoder: encoder, pso: downsample4xPSO, width: curW, height: curH)
+
+        var haloScale: Float = 4.0
+        var radiusPx = radiusMm * pxPerMm * 0.25
+        var padR = min(max(8, Int(ceilf(4.2 * radiusPx))), 256)
+
+        // Ensure curDim + 2*padR <= 2048 and radiusPx <= 60 (so 4.2*radiusPx fits within padR <= 256 without truncation).
+        while (curW + 2 * padR > 2048 || curH + 2 * padR > 2048 || radiusPx > 60.0) && curW > 16 && curH > 16 {
+            let nextW = max(1, (curW + 1) / 2)
+            let nextH = max(1, (curH + 1) / 2)
+            let nextTex = try makeTexture(width: nextW, height: nextH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            encoder.setComputePipelineState(downsample2xPSO)
+            encoder.setTexture(curTex, index: 0)
+            encoder.setTexture(nextTex, index: 1)
+            dispatch2D(encoder: encoder, pso: downsample2xPSO, width: nextW, height: nextH)
+            curTex = nextTex
+            curW = nextW
+            curH = nextH
+            haloScale *= 2.0
+            radiusPx *= 0.5
+            padR = min(max(8, Int(ceilf(4.2 * radiusPx))), 256)
+        }
+
+        let fftW = min(2048, FilmPipeline.nextPow2(curW + 2 * padR, minValue: 32))
+        let fftH = min(2048, FilmPipeline.nextPow2(curH + 2 * padR, minValue: 32))
+        let effPadR = min(padR, min(max(1, (fftW - curW) / 2), max(1, (fftH - curH) / 2)))
+        let log2W = UInt32(fftW.trailingZeroBitCount)
+        let log2H = UInt32(fftH.trailingZeroBitCount)
+
+        let psfKey = CachedPSFKey(
+            fftW: fftW,
+            fftH: fftH,
+            padR: effPadR,
+            radiusPxQuant: Int((radiusPx * 100.0).rounded()),
+            decayQuant: Int((decay * 1000.0).rounded())
+        )
+        let complexBytes = fftW * fftH * MemoryLayout<SIMD2<Float>>.stride
+        var psfBuf: MTLBuffer? = psfCacheLock.withLock {
+            cachedPSFKey == psfKey ? cachedPSFBuf : nil
+        }
+
+        var fftU = FFTUniforms(
+            imgW: UInt32(curW),
+            imgH: UInt32(curH),
+            fftW: UInt32(fftW),
+            fftH: UInt32(fftH),
+            log2W: log2W,
+            log2H: log2H,
+            padR: UInt32(effPadR),
+            maxRadiusPx: Float(effPadR),
+            psfNorm: 1.0
+        )
+
+        if psfBuf == nil {
+            let (psfLUT, psfNorm) = FilmPipeline.buildFresnelHalationPSF(
+                radiusPx: radiusPx,
+                decay: decay,
+                maxRadiusPx: Float(effPadR),
+                lutLength: 512
+            )
+            fftU.psfNorm = psfNorm
+            guard let newPSF = context.device.makeBuffer(length: complexBytes, options: .storageModePrivate) else {
+                throw FilmPipelineError.bufferAllocationFailed
+            }
+            let tgRow = min(256, max(1, fftW / 2))
+            let tgCol = min(256, max(1, fftH / 2))
+            encoder.setComputePipelineState(fftPSFRowsPSO)
+            encoder.setBuffer(newPSF, offset: 0, index: 0)
+            encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
+            psfLUT.withUnsafeBytes { ptr in
+                encoder.setBytes(ptr.baseAddress!, length: ptr.count, index: 2)
+            }
+            encoder.dispatchThreadgroups(MTLSize(width: fftH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
+
+            encoder.setComputePipelineState(fftPSFColsPSO)
+            encoder.setBuffer(newPSF, offset: 0, index: 0)
+            encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
+            encoder.dispatchThreadgroups(MTLSize(width: fftW, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgCol, height: 1, depth: 1))
+
+            psfBuf = newPSF
+            psfCacheLock.withLock {
+                cachedPSFKey = psfKey
+                cachedPSFBuf = newPSF
+            }
+        }
+
+        guard let imgBuf = context.device.makeBuffer(length: complexBytes, options: .storageModePrivate) else {
+            throw FilmPipelineError.bufferAllocationFailed
+        }
+        let haloOut = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+        let tgRow = min(256, max(1, fftW / 2))
+        let tgCol = min(256, max(1, fftH / 2))
+
+        // Pass 1: Image rows forward FFT
+        encoder.setComputePipelineState(fftImgRowsFwdPSO)
+        encoder.setTexture(curTex, index: 0)
+        encoder.setBuffer(imgBuf, offset: 0, index: 0)
+        encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
+        encoder.dispatchThreadgroups(MTLSize(width: fftH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
+
+        // Pass 2: Fused columns forward FFT -> complex multiply by PSF -> columns inverse FFT
+        encoder.setComputePipelineState(fftImgColsConvPSO)
+        encoder.setBuffer(imgBuf, offset: 0, index: 0)
+        encoder.setBuffer(psfBuf!, offset: 0, index: 1)
+        encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 2)
+        encoder.dispatchThreadgroups(MTLSize(width: fftW, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgCol, height: 1, depth: 1))
+
+        // Pass 3: Image rows inverse FFT -> haloOut.a
+        encoder.setComputePipelineState(fftImgRowsInvPSO)
+        encoder.setBuffer(imgBuf, offset: 0, index: 0)
+        encoder.setTexture(haloOut, index: 0)
+        encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
+        encoder.dispatchThreadgroups(MTLSize(width: curH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
+
+        return (haloOut, SIMD2<Float>(1.0 / (Float(curW) * haloScale), 1.0 / (Float(curH) * haloScale)))
     }
 
     static let log2Of10 = Float(log2(10.0))

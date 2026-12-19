@@ -295,7 +295,7 @@ public enum Spectral {
         for i in 0..<bandCount {
             let wl = Double(SpectralTables.minWavelengthNm) + Double(i) * Double(SpectralTables.stepWavelengthNm)
             switch kind {
-            case .colorNegative:
+            case .colorNegative, .colorReversal:
                 // Carey Lea yellow filter optical density (~2.5 below 470 nm, sharp transition near 492 nm).
                 let dCareyLea = 2.5 / (1.0 + exp((wl - 492.0) / 11.0))
                 let tCareyLea = pow(10.0, -dCareyLea)

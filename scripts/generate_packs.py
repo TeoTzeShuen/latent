@@ -165,7 +165,7 @@ def install_stub_modules(source_root: pathlib.Path) -> type:
     sys.modules["spectral_film_lut.data"] = data_pkg
     sys.modules["spectral_film_lut.data.film_data"] = fd_mod
 
-    for sub in ("negative_film", "bw_negative_film", "print_film", "bw_print_film"):
+    for sub in ("negative_film", "bw_negative_film", "reversal_film", "positive_film", "print_film", "bw_print_film"):
         sub_pkg = types.ModuleType(f"spectral_film_lut.data.{sub}")
         sub_pkg.__path__ = [str(data_root / sub)]
         sys.modules[f"spectral_film_lut.data.{sub}"] = sub_pkg
@@ -359,7 +359,12 @@ def fit_frieser_eberhard_mtf(
     )
 
 
-def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
+def calibrate_grain(
+    rms: float | None,
+    iso: int,
+    is_bw: bool,
+    rms_curve: list[dict[float, float]] | None = None,
+) -> dict[str, Any]:
     if rms is not None and rms > 0:
         target_rms = float(rms * 1000.0 if rms < 1.0 else rms)
     else:
@@ -369,11 +374,44 @@ def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
             target_rms = 4.2 * ((max(iso, 25) / 100.0) ** 0.28)
     target_rms = round(float(np.clip(target_rms, 2.5, 24.0)), 1)
 
+    rms_slope: float | None = None
+    channel_crystal_scale = [1.0, 1.0, 1.0]
+    channel_radius_scale = [1.0, 1.0, 1.0]
+
+    if rms_curve and isinstance(rms_curve, list):
+        non_empty = [c for c in rms_curve if isinstance(c, dict) and len(c) >= 2]
+        if non_empty:
+            # Estimate density slope d(log10 RMS)/dD from the primary/green curve.
+            ref_curve = non_empty[1] if len(non_empty) >= 3 else non_empty[0]
+            xs = np.array(sorted(ref_curve.keys()), dtype=np.float64)
+            ys = np.array([ref_curve[k] for k in xs], dtype=np.float64)
+            ys = np.where(ys < 1.0, ys * 1000.0, ys)
+            if len(xs) >= 2 and (xs[-1] - xs[0]) > 1e-4 and np.all(ys > 0):
+                slope = float(np.polyfit(xs, np.log10(ys), 1)[0])
+                rms_slope = round(float(np.clip(slope, -0.5, 1.0)), 4)
+
+        if not is_bw and len(rms_curve) >= 3 and all(isinstance(c, dict) and len(c) >= 1 for c in rms_curve[:3]):
+            meds = []
+            for c in rms_curve[:3]:
+                vals = np.array(list(c.values()), dtype=np.float64)
+                vals = np.where(vals < 1.0, vals * 1000.0, vals)
+                meds.append(float(np.median(vals)))
+            ref_g = max(meds[1], 1e-3)
+            channel_crystal_scale = [round(float(np.clip((ref_g / max(m, 1e-3)) ** 2, 0.45, 2.2)), 3) for m in meds]
+            channel_radius_scale = [round(float(np.clip((max(m, 1e-3) / ref_g) ** 0.25, 0.80, 1.25)), 3) for m in meds]
+        elif not is_bw:
+            # Physical multi-layer stratification: top blue-sensitive yellow layer is slightly coarser.
+            channel_crystal_scale = [1.04, 1.0, 0.88]
+            channel_radius_scale = [0.98, 1.0, 1.08]
+    elif not is_bw:
+        channel_crystal_scale = [1.04, 1.0, 0.88]
+        channel_radius_scale = [0.98, 1.0, 1.08]
+
     if is_bw:
         # Calibrated against Tri-X 400 (RMS 17.0 -> [0.14, 0.38, 0.65] crystals/um^2)
         density_scale = float(np.clip((17.0 / target_rms) ** 2, 0.25, 16.0))
         rad_scale = float(np.clip((target_rms / 17.0) ** 0.25, 0.65, 1.35))
-        return {
+        grain_dict: dict[str, Any] = {
             "targetRMS48": target_rms,
             "sublayerWeights": [0.25, 0.45, 0.30],
             "sublayerSpeeds": [3.6, 1.0, 0.28],
@@ -381,12 +419,14 @@ def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
             "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.35, 0.85, 0.52)],
             "couplerPoolRatio": 0.0,
             "sizeSpread": 0.35,
+            "channelCrystalScale": [1.0, 1.0, 1.0],
+            "channelRadiusScale": [1.0, 1.0, 1.0],
         }
     else:
         # Calibrated against Vision3 500T (RMS 6.5 -> [0.7, 2.1, 3.0] crystals/um^2)
         density_scale = float(np.clip((6.5 / target_rms) ** 2, 0.15, 6.0))
         rad_scale = float(np.clip((target_rms / 6.5) ** 0.25, 0.72, 1.35))
-        return {
+        grain_dict = {
             "targetRMS48": target_rms,
             "sublayerWeights": [0.22, 0.45, 0.33],
             "sublayerSpeeds": [3.9, 1.0, 0.26],
@@ -394,11 +434,16 @@ def calibrate_grain(rms: float | None, iso: int, is_bw: bool) -> dict[str, Any]:
             "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.65, 1.40, 1.15)],
             "couplerPoolRatio": 2.5,
             "sizeSpread": 0.26,
+            "channelCrystalScale": channel_crystal_scale,
+            "channelRadiusScale": channel_radius_scale,
         }
+    if rms_slope is not None:
+        grain_dict["rmsDensitySlope"] = rms_slope
+    return grain_dict
 
 
 def build_stock_profile(fd: Any) -> dict[str, Any] | None:
-    if fd.stage != "camera" or fd.film_type != "negative":
+    if fd.stage != "camera" or fd.film_type not in ("negative", "positive", "reversal"):
         return None
     if not fd.sensiometric_curve or not fd.log_sensitivity:
         return None
@@ -407,6 +452,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         return None
 
     is_bw = fd.density_measure == "bw" or len(fd.sensiometric_curve) == 1
+    is_reversal = (fd.film_type in ("positive", "reversal")) and (not is_bw)
     iso = int(fd.iso) if fd.iso else 200
     balanced_k = float(fd.exposure_kelvin or 5500)
     ref_log_e_iso = math.log10(12.5 / max(iso, 1))
@@ -443,14 +489,20 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             hd_log_e.append(xs)
             hd_density.append(ys)
 
-    # 3. Mid-gray logE: target net density ~0.75 on green (or luminance for B&W)
+    # 3. Mid-gray logE: target net density ~0.75 on green (or 0.745 for 18% slide transmission)
     g_xs = np.array(hd_log_e[1], dtype=np.float64)
     g_ys = np.array(hd_density[1], dtype=np.float64)
-    d_min_g = float(g_ys[0])
-    d_span_g = max(float(g_ys[-1] - d_min_g), 0.2)
-    target_d = d_min_g + min(0.75, 0.42 * d_span_g)
-    # np.interp needs increasing sample points: make the density curve monotone before inverting it.
-    mid_gray_log_e = round(float(np.interp(target_d, np.maximum.accumulate(g_ys), g_xs)), 4)
+    if is_reversal or (len(g_ys) >= 2 and g_ys[0] > g_ys[-1]):
+        is_reversal = not is_bw
+        d_min_g = float(np.min(g_ys))
+        target_d = d_min_g + 0.745
+        mid_gray_log_e = round(float(np.interp(target_d, np.maximum.accumulate(g_ys[::-1]), g_xs[::-1])), 4)
+    else:
+        d_min_g = float(g_ys[0])
+        d_span_g = max(float(g_ys[-1] - d_min_g), 0.2)
+        target_d = d_min_g + min(0.75, 0.42 * d_span_g)
+        # np.interp needs increasing sample points: make the density curve monotone before inverting it.
+        mid_gray_log_e = round(float(np.interp(target_d, np.maximum.accumulate(g_ys), g_xs)), 4)
 
     # 4. Base & Dye spectral densities [81] and [3][81]
     if is_bw:
@@ -531,7 +583,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             "intraDiffusionSigmaMm": intra_sigma,
         }
 
-    grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw)
+    grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw, rms_curve=fd.rms_curve)
     stock_id = sanitize_id(fd.name)
 
     return {
@@ -541,7 +593,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
         "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
         "license": "MIT",
-        "kind": "bwNegative" if is_bw else "colorNegative",
+        "kind": "bwNegative" if is_bw else ("colorReversal" if is_reversal else "colorNegative"),
         "iso": iso,
         "balancedKelvin": balanced_k,
         "midGrayLogE": mid_gray_log_e,

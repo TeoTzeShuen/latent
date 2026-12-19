@@ -1,10 +1,11 @@
 # Kodak Starter Pack for Latent
 
-Optional add-on pack containing 3 classic film stocks and 2 optical print papers:
+Optional add-on pack containing 4 classic film stocks and 2 optical print papers:
 
 - **Stocks (`Stocks/`):**
   - `vision3_500t.latentstock` — Kodak Vision3 500T (5219)
   - `portra_400.latentstock` — Kodak Portra 400
+  - `ektachrome_e100.latentstock` — Kodak Ektachrome E100 (E-6 Color Reversal Slide)
   - `trix_400.latentstock` — Kodak Tri-X 400 (D-76 7 min)
 - **Print Papers (`Papers/`):**
   - `kodak_2383.latentpaper` — Kodak Vision 2383 Cinema Print

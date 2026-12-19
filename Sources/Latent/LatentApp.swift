@@ -95,6 +95,11 @@ struct LatentApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
+                Button("Merge HDR Brackets…") {
+                    model.presentMergeBracketsPanel()
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
                 Button("Load HDR Test Chart") {
                     model.loadSyntheticChart()
                 }

@@ -58,6 +58,8 @@ public final class MetalContext: @unchecked Sendable {
     public static let defaultShaderNames: [String] = [
         "Passthrough",
         "FilmMacro",
+        "HalationFFT",
+        "BayerHDR",
         "SilverHalide",
         "DisplayBlit",
         "Microscope3D"

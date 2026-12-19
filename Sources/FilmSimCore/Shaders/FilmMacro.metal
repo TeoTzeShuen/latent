@@ -29,6 +29,7 @@ struct CombineOpticsUniforms {
     float4 invHaloGridSize;  // xy = 1.0 / (haloW * scale, haloH * scale), zw = 1.0 / (flareW * scale, flareH * scale)
     float4 mtfCoreWeights;   // rgb = per-channel Frieser core scatter weights, w = useFlare (0/1)
     float4 mtfFlareWeights;  // rgb = per-channel Frieser wide turbidity flare weights
+    float4 chiefRayParams;   // x = 2 * d_base_mm (0 = disabled), y = focalLengthMm, z = filmWidthMm, w = filmHeightMm
 };
 
 struct HDUniforms {
@@ -46,17 +47,18 @@ struct HDUniforms {
     float4 rlfExponents;     // xyz = low-intensity Kron-Halm exponents [R, G, B], w = irradiance coupling alpha
     float4 rlfTiming;        // x = lowTimeLog, y = lowRamp (0 = bypass), z = hiTimeLog, w = hiRamp (0 = bypass)
     float4 rlfHighExponents; // xyz = high-intensity exponents [R, G, B]
+    float4 reversalSpan;     // xyz = reversal dSpan (dMax - dMin), w = isReversal (0/1)
 };
 
 struct ReadoutUniforms {
-    uint mode; // 0 = scanner, 1 = optical print, 2 = physical negative, 3 = scanner + 3D .cube LUT
+    uint mode; // 0 = scanner, 1 = optical print, 2 = physical negative, 3 = scanner + LUT, 4 = E-6 slide light table, 5 = E-6 slide + LUT
     uint isBW;
     float printMinLogE;
     float printInvLogERange;
     float4 scanBaseT;       // rgb = transmitted light through unexposed base, w = Callier Q-factor specularity [0..1]
     float4 scanMidD;        // rgb = mid-gray printing density above base, w = useAdx16Matrix (0/1)
     float4 scanGamma;       // rgb = effective gamma slope for scanner inversion, w = contrast
-    float4 enlargerBalance; // rgb = dichroic CMY enlarger gains, w = paperWhiteNorm
+    float4 enlargerBalance; // rgb = dichroic CMY enlarger gains, w = paperWhiteNorm (or slideWhiteNorm)
     float4 printDMin;       // rgb = print paper D_min, w = lutInputSpace (0=srgb, 1=cineonLog, 2=adx10, 3=linear)
     float4 xyzToWorkRow0;
     float4 xyzToWorkRow1;
@@ -64,6 +66,10 @@ struct ReadoutUniforms {
     float4 lutDomainMin;    // xyz = DOMAIN_MIN, w = float(LUT_3D_SIZE)
     float4 lutDomainMax;    // xyz = DOMAIN_MAX, w = unused
     float4 wcParams;        // x = isReflective (0/1), y = (1-r1)*(1-r2), z = r2, w = rSpec
+};
+
+struct EnlargerOpticsUniforms {
+    float4 invFlareGrid;    // xy = 1.0 / (flareW * scale, flareH * scale), z = enlargerFlare [0..0.05], w = irradScale (for fp16 headroom)
 };
 
 inline float3 linearToSRGBTransfer(float3 c) {
@@ -374,12 +380,30 @@ kernel void combine_optics(
 
     if (u.bounceWeights.w > 0.5f) {
         float2 uv = (float2(gid) + 0.5f) * u.invHaloGridSize.xy;
+        if (u.chiefRayParams.x > 1e-5f) {
+            // EXIF field-angle chief-ray tilt: off-axis rays enter the acetate base tilted outward from
+            // the optical axis (Snell n_base = 1.49), shifting corner halation rings radially outward.
+            float2 filmDim = u.chiefRayParams.zw;
+            float2 pMm = ((float2(gid) + 0.5f) / float2(float(w), float(h)) - 0.5f) * filmDim;
+            float rMm = length(pMm);
+            if (rMm > 1e-4f) {
+                float fMm = max(u.chiefRayParams.y, 10.0f);
+                float sinPhiBase = (rMm * rsqrt(rMm * rMm + fMm * fMm)) * (1.0f / 1.49f);
+                float tanPhiBase = sinPhiBase * rsqrt(max(1.0f - sinPhiBase * sinPhiBase, 1e-4f));
+                float2 deltaMm = (u.chiefRayParams.x * tanPhiBase / rMm) * pMm;
+                float2 deltaPx = deltaMm * (float2(float(w), float(h)) / max(filmDim, float2(1e-3f)));
+                uv -= deltaPx * u.invHaloGridSize.xy;
+            }
+        }
         // Exact spectral base irradiance E_base (including Carey Lea yellow filter <500 nm absorption)
-        // carried in the .a channel through downsample & multi-bounce Gaussian halation.
-        float baseLight =
-            halo1.sample(linSampler, uv).a * u.bounceWeights.x +
-            halo2.sample(linSampler, uv).a * u.bounceWeights.y +
-            halo3.sample(linSampler, uv).a * u.bounceWeights.z;
+        // carried in the .a channel through downsample & halation PSF (Fresnel-TIR FFT or Gaussian bounces).
+        float baseLight = halo1.sample(linSampler, uv).a * u.bounceWeights.x;
+        if (u.bounceWeights.y > 1e-5f) {
+            baseLight += halo2.sample(linSampler, uv).a * u.bounceWeights.y;
+        }
+        if (u.bounceWeights.z > 1e-5f) {
+            baseLight += halo3.sample(linSampler, uv).a * u.bounceWeights.z;
+        }
         exposed += u.halationStrength.rgb * float3(baseLight);
     }
 
@@ -453,24 +477,30 @@ kernel void hd_dir_develop(
     float3 logE = logERel + u.midGrayLogE;
 
     float3 inhib = float3(0.0f);
+    bool isReversal = (u.reversalSpan.w > 0.5f);
+    float3 revSpan = u.reversalSpan.xyz;
     if (u.dirRow0.w > 0.5f) {
         float3 dInter = dInterTex.read(gid).rgb;
+        float3 dSrc = isReversal ? max(float3(0.0f), revSpan - dInter) : dInter;
         inhib += float3(
-            dot(u.dirRow0.xyz, dInter),
-            dot(u.dirRow1.xyz, dInter),
-            dot(u.dirRow2.xyz, dInter)
+            dot(u.dirRow0.xyz, dSrc),
+            dot(u.dirRow1.xyz, dSrc),
+            dot(u.dirRow2.xyz, dSrc)
         );
     }
     constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     if (u.dirRow1.w > 0.5f) {
         float2 uvIntra = (float2(gid) + 0.5f) * u.invGridSizes.xy;
         float3 dIntra = dIntraTex.sample(linSampler, uvIntra).rgb;
-        inhib += u.intraDiag.xyz * dIntra;
+        float3 dSrc = isReversal ? max(float3(0.0f), revSpan - dIntra) : dIntra;
+        inhib += u.intraDiag.xyz * dSrc;
     }
     if (u.exhaustion.x > 1e-4f) {
         float2 uvMacro = (float2(gid) + 0.5f) * u.invGridSizes.zw;
         float3 dMacro = dMacroTex.sample(linSampler, uvMacro).rgb;
-        float3 excess = max(float3(0.0f), dMacro - u.exhaustion.yzw);
+        float3 dSrc = isReversal ? max(float3(0.0f), revSpan - dMacro) : dMacro;
+        float3 dRef = isReversal ? max(float3(0.0f), revSpan - u.exhaustion.yzw) : u.exhaustion.yzw;
+        float3 excess = max(float3(0.0f), dSrc - dRef);
         if (u.isBW != 0) {
             inhib.r += u.exhaustion.x * 0.45f * excess.r;
         } else {
@@ -638,6 +668,38 @@ kernel void readout_spectral(
             // Exact luminance: CIE Y maps to equal RGB in any D65-white working space (P3, Rec.2020, sRGB).
             outRGB = float3(max(xyz.y, 0.0f));
         }
+    } else if (u.mode == 4 || u.mode == 5) {
+        // E-6 Color Reversal (Positive Slide Film) Direct Light-Table Projection with Bradford CAT.
+        float3 xyz = float3(0.0f);
+        for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+            float4 bd = negBaseDye[i];
+            float Dslide = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
+            float trans = exp2(-max(Dslide, 0.0f));
+            xyz = fma(float3(trans), viewCMF[i].xyz, xyz);
+        }
+        xyz *= u.enlargerBalance.w; // normalize clear transparency base white to Y = 1.0
+        outRGB = float3(
+            dot(u.xyzToWorkRow0.xyz, xyz),
+            dot(u.xyzToWorkRow1.xyz, xyz),
+            dot(u.xyzToWorkRow2.xyz, xyz)
+        );
+        outRGB = max(outRGB, float3(0.0f));
+        if (abs(u.scanGamma.w - 1.0f) > 1e-4f) {
+            outRGB = 0.18f * pow(max(outRGB / 0.18f, float3(1e-7f)), float3(u.scanGamma.w));
+        }
+        if (u.mode == 5) {
+            uint lutSpace = uint(u.printDMin.w + 0.5f);
+            float3 enc = (lutSpace == 3)
+                ? clamp(outRGB, u.lutDomainMin.xyz, u.lutDomainMax.xyz)
+                : linearToSRGBTransfer(clamp(outRGB, float3(0.0f), float3(1.0f)));
+            float3 domSpan = max(u.lutDomainMax.xyz - u.lutDomainMin.xyz, float3(1e-6f));
+            float3 normCoord = clamp((enc - u.lutDomainMin.xyz) / domSpan, float3(0.0f), float3(1.0f));
+            float lutN = max(u.lutDomainMin.w, 2.0f);
+            float3 uvw = (normCoord * (lutN - 1.0f) + 0.5f) / lutN;
+            constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+            float3 lutOut = lut3d.sample(lutSampler, uvw).rgb;
+            outRGB = (lutSpace == 3) ? max(lutOut, float3(0.0f)) : srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
+        }
     } else {
         // Physical Uninverted Negative on D65 Light Table (shows real orange mask!).
         float3 xyz = float3(0.0f);
@@ -655,5 +717,95 @@ kernel void readout_spectral(
         outRGB = max(outRGB, float3(0.0f));
     }
 
+    outTex.write(float4(outRGB, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Enlarger Optical Veiling Flare & Lens MTF Split Pass (used only when active in Mode 1)
+// ---------------------------------------------------------------------------
+kernel void enlarger_expose_paper(
+    texture2d<float, access::read> densityTex [[texture(0)]],
+    texture2d<float, access::write> paperIrradTex [[texture(1)]],
+    constant ReadoutUniforms &u [[buffer(0)]],
+    constant float4 *negBaseDye [[buffer(1)]],
+    constant float4 *printSens [[buffer(2)]],
+    constant EnlargerOpticsUniforms &eu [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= paperIrradTex.get_width() || gid.y >= paperIrradTex.get_height()) {
+        return;
+    }
+    float3 d = densityTex.read(gid).rgb;
+    d = max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
+    if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
+        float d0 = d.x;
+        d.x = d0 * (1.0f + u.scanBaseT.w * 0.55f * (d0 / (d0 + 0.45f)));
+    }
+    float3 Epaper = float3(0.0f);
+    for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+        float4 bd = negBaseDye[i];
+        float Dneg = bd.x + d.x * bd.y + d.y * bd.z + d.z * bd.w;
+        float trans = exp2(-max(Dneg, 0.0f));
+        Epaper = fma(float3(trans), printSens[i].rgb, Epaper);
+    }
+    // Scale into fp16-centered irradiance units (mid-gray ~ 1.0) so blur/downsample preserves 8+ decades.
+    float3 scaled = clamp(Epaper * u.enlargerBalance.rgb * eu.invFlareGrid.w, float3(1e-4f), float3(60000.0f));
+    paperIrradTex.write(float4(scaled, 1.0f), gid);
+}
+
+kernel void readout_print_from_irradiance(
+    texture2d<float, access::read> mtfIrradTex [[texture(0)]],
+    texture2d<float, access::sample> flareIrradTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant ReadoutUniforms &u [[buffer(0)]],
+    constant float4 *printBaseDye [[buffer(1)]],
+    constant float4 *viewCMF [[buffer(2)]],
+    constant float *printHD [[buffer(3)]],
+    constant EnlargerOpticsUniforms &eu [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) {
+        return;
+    }
+    float3 Escaled = max(mtfIrradTex.read(gid).rgb, float3(1e-7f));
+    float flareAmt = eu.invFlareGrid.z;
+    if (flareAmt > 1e-5f) {
+        constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 uv = (float2(gid) + 0.5f) * eu.invFlareGrid.xy;
+        float3 Eflare = max(flareIrradTex.sample(linSampler, uv).rgb, float3(0.0f));
+        Escaled = mix(Escaled, Eflare, flareAmt);
+    }
+    float3 Epaper = max(Escaled / max(eu.invFlareGrid.w, 1e-10f), float3(1e-10f));
+    float3 logEp = log10(Epaper);
+
+    float dpC = max(0.0f, sampleHD(printHD, 0, logEp.r, u.printMinLogE, u.printInvLogERange) - u.printDMin.r);
+    float dpM = max(0.0f, sampleHD(printHD, 1, logEp.g, u.printMinLogE, u.printInvLogERange) - u.printDMin.g);
+    float dpY = max(0.0f, sampleHD(printHD, 2, logEp.b, u.printMinLogE, u.printInvLogERange) - u.printDMin.b);
+
+    float3 xyz = float3(0.0f);
+    bool isReflective = (u.wcParams.x > 0.5f);
+    for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+        float4 pbd = printBaseDye[i];
+        float refl;
+        if (isReflective) {
+            float twoD = max(dpC * pbd.y + dpM * pbd.z + dpY * pbd.w, 0.0f);
+            float uRefl = pbd.x * exp2(-twoD);
+            refl = u.wcParams.w + (u.wcParams.y * uRefl) / max(1.0f - u.wcParams.z * uRefl, 1e-4f);
+        } else {
+            float Dp = pbd.x + dpC * pbd.y + dpM * pbd.z + dpY * pbd.w;
+            refl = exp2(-max(Dp, 0.0f));
+        }
+        xyz = fma(float3(refl), viewCMF[i].xyz, xyz);
+    }
+    xyz *= u.enlargerBalance.w;
+    float3 outRGB = float3(
+        dot(u.xyzToWorkRow0.xyz, xyz),
+        dot(u.xyzToWorkRow1.xyz, xyz),
+        dot(u.xyzToWorkRow2.xyz, xyz)
+    );
+    outRGB = max(outRGB, float3(0.0f));
+    if (u.isBW != 0) {
+        outRGB = float3(max(xyz.y, 0.0f));
+    }
     outTex.write(float4(outRGB, 1.0f), gid);
 }

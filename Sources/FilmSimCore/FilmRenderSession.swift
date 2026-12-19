@@ -75,6 +75,8 @@ public final class FilmRenderSession: @unchecked Sendable {
         let illuminantPreset: SceneIlluminantPreset
         let opticalFilter: OpticalFilter
         let halationScale: Float
+        let halationModel: HalationModel
+        let chiefRayTilt: Bool
         let gauge: FilmGauge
         let enableDIR: Bool
         let developerExhaustion: Float
@@ -88,6 +90,7 @@ public final class FilmRenderSession: @unchecked Sendable {
         let macro: MacroCacheKey
         let grainMode: GrainMode
         let grainScale: Float
+        let microDirStrength: Float
         let seed: UInt32
     }
 
@@ -153,6 +156,9 @@ public final class FilmRenderSession: @unchecked Sendable {
             densityTex: finalDensityTex,
             prepared: prepared,
             scanContrast: options.scanContrast,
+            enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
+            enlargerFlare: options.enlargerFlare,
+            pxPerMm: FilmPipeline.pxPerMm(width: width, height: height, gauge: options.gauge),
             pixelFormat: .rgba16Float,
             storage: .private
         )
@@ -206,6 +212,9 @@ public final class FilmRenderSession: @unchecked Sendable {
             densityTex: finalDensityTex,
             prepared: prepared,
             scanContrast: options.scanContrast,
+            enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
+            enlargerFlare: options.enlargerFlare,
+            pxPerMm: FilmPipeline.pxPerMm(width: width, height: height, gauge: options.gauge),
             pixelFormat: .rgba32Float,
             storage: .shared
         )
@@ -257,6 +266,9 @@ public final class FilmRenderSession: @unchecked Sendable {
             densityTex: microDensityTex,
             prepared: prepared,
             scanContrast: options.scanContrast,
+            enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
+            enlargerFlare: options.enlargerFlare,
+            pxPerMm: Float(outputSize) / max(fovMm.isFinite ? fovMm : 0.35, 0.05),
             pixelFormat: .rgba16Float,
             storage: .private
         )
@@ -312,6 +324,8 @@ public final class FilmRenderSession: @unchecked Sendable {
             illuminantPreset: options.illuminantPreset,
             opticalFilter: options.opticalFilter,
             halationScale: options.halationScale,
+            halationModel: options.halationModel,
+            chiefRayTilt: options.chiefRayTilt,
             gauge: options.gauge,
             enableDIR: options.enableDIR,
             developerExhaustion: options.developerExhaustion,
@@ -338,7 +352,8 @@ public final class FilmRenderSession: @unchecked Sendable {
             prepared: prepared,
             options: options,
             ambientReferenceD65: metadata.decodeMode == .physicalAmbient,
-            sourceShutterSeconds: metadata.shutterSeconds
+            sourceShutterSeconds: metadata.shutterSeconds,
+            sourceFocalLengthMm: metadata.focalLengthMm
         )
         cacheLock.withLock {
             cachedMacroKey = key
@@ -364,6 +379,7 @@ public final class FilmRenderSession: @unchecked Sendable {
             macro: macroCacheKey(options: options),
             grainMode: options.grainMode,
             grainScale: options.grainScale,
+            microDirStrength: options.microDirStrength,
             seed: options.seed
         )
         let cached = cacheLock.withLock {

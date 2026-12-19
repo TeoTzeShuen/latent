@@ -8,6 +8,7 @@ func printUsage() {
       filmsim-cli stocks
       filmsim-cli render <input.(raw|exr|tif) | --synthetic> -o <output> [options]
       filmsim-cli microscope <input.(raw|exr|tif) | --synthetic> -o <output> [options]
+      filmsim-cli merge <bracket1> <bracket2> [bracket3 ...] -o <output.tiff> [--decode-wb ...] [--highlights ...] [--space ...]
 
     Common Options:
       -o, --output <path>              Output file path (required)
@@ -16,11 +17,13 @@ func printUsage() {
       --scanner <status_m|apd|adx16|gaussian> Virtual scanner spectral profile (default: status_m)
       --lut-space <srgb|cineon_log|adx10|linear> Input encoding for 3D .cube LUTs (default: srgb)
       --callier <float>                B&W condenser Callier Q-factor specularity in 0...1 (default: 0.0)
+      --enlarger-mtf <float>           Optical print enlarger lens MTF blur sigma in mm, 0...0.05 (default: 0.0)
+      --enlarger-flare <float>         Optical print enlarger veiling flare fraction in 0...0.05 (default: 0.0)
       --recipe <id|path>               Apply a saved .latentrecipe before CLI flag overrides
       --addons-dir <path>              Override user add-ons directory (default: ~/Library/Application Support/Latent/Addons)
       --ev <float>                     Camera exposure adjustment in stops (default: 0.0)
       --decode-wb <camera|auto|ambient> RAW decode WB mode (default: camera; ambient preserves real light color)
-      --highlights <clip|unclip|blend|reconstruct> RAW highlight headroom mode (default: clip)
+      --highlights <clip|unclip|blend|reconstruct|gpu-bayer> RAW highlight headroom mode (default: clip)
       --wb <auto|raw|kelvin>           Scene illuminant Kelvin, e.g. 3200, 5500, raw, auto (default: auto)
       --duv <float>                    Scene illuminant CIE 1960 Δuv tint in -0.03...0.03 (+ green, - magenta)
       --illuminant <auto|f2|f7|f11|led_warm|led_cool|led_rgb|hps|metal_halide>
@@ -28,6 +31,8 @@ func printUsage() {
       --filter <none|85b|85|80a|81ef|82c> Physical on-lens color-conversion filter (default: none)
       --view-wb <auto|kelvin>          Optical print viewing illuminant Kelvin, e.g. 5000, 6500, auto (default: auto)
       --halation <float>               Halation strength multiplier (default: 1.0)
+      --halation-model <fresnel_fft|gaussian> Physical halation PSF model (default: fresnel_fft)
+      --chief-ray-tilt                 Apply EXIF field-angle chief-ray corner halation tilt
       --gauge <half|35mm|120|4x5>      Physical film format for optics/grain scaling (default: 35mm)
       --contrast <float>               Scanner contrast multiplier (default: 1.0)
       --no-dir                         Disable DIR interlayer couplers
@@ -36,6 +41,7 @@ func printUsage() {
       --push-pull <stops>              Kinetic push/pull development stops in -2.0...3.0 (default: 0.0)
       --grain-mode <none|fast|crystal> Silver halide grain simulation mode (default: fast)
       --grain-scale <float>            Grain RMS multiplier (default: 1.0)
+      --micro-dir <float>              Post-grain micro-DIR grain suppression in 0...1 (default: 0.0)
       --seed <uint32>                  Deterministic crystal hash seed (default: 42)
       --format <tiff16|tiff32|png16>   Output file format (default: tiff16)
       --space <srgb|p3|rec2020>        Linear working color space (default: p3)
@@ -80,12 +86,12 @@ struct ParsedArgs {
 }
 
 let renderValueFlags: Set<String> = [
-    "-o", "--output", "--stock", "--readout", "--scanner", "--lut-space", "--callier", "--recipe", "--addons-dir", "--ev", "--decode-wb", "--highlights",
-    "--wb", "--duv", "--illuminant", "--filter", "--view-wb", "--halation",
-    "--gauge", "--contrast", "--exhaustion", "--shutter", "--push-pull", "--grain-mode", "--grain-scale", "--seed", "--format", "--space",
+    "-o", "--output", "--stock", "--readout", "--scanner", "--lut-space", "--callier", "--enlarger-mtf", "--enlarger-flare", "--recipe", "--addons-dir", "--ev", "--decode-wb", "--highlights",
+    "--wb", "--duv", "--illuminant", "--filter", "--view-wb", "--halation", "--halation-model",
+    "--gauge", "--contrast", "--exhaustion", "--shutter", "--push-pull", "--grain-mode", "--grain-scale", "--micro-dir", "--seed", "--format", "--space",
     "--width", "--height", "--x", "--y", "--fov-mm", "--size"
 ]
-let renderBoolFlags: Set<String> = ["--synthetic", "--no-dir"]
+let renderBoolFlags: Set<String> = ["--synthetic", "--no-dir", "--chief-ray-tilt"]
 
 /// Splits arguments into known flags (value flags consume the next argument, which may start with `-`,
 /// e.g. `--ev -1.5`) and positionals. Rejects unknown flags, missing values, and extra positionals.
@@ -233,6 +239,8 @@ do {
         var opticalFilter: OpticalFilter = .none
         var viewKelvin: Float? = nil
         var halation: Float = 1.0
+        var halationModel: HalationModel = .fresnelFFT
+        var chiefRayTilt = false
         var gauge: FilmGauge = .fullFrame35mm
         var contrast: Float = 1.0
         var enableDIR = true
@@ -242,8 +250,11 @@ do {
         var scannerProfile: ScannerProfile = .statusM
         var lutInputSpace: CubeLUTInputSpace = .srgb
         var callierSpecularity: Float = 0.0
+        var enlargerMtfSigmaMm: Float = 0.0
+        var enlargerFlare: Float = 0.0
         var grainMode: GrainMode = .fast
         var grainScale: Float = 1.0
+        var microDirStrength: Float = 0.0
         var seed: UInt32 = 42
 
         // The recipe is applied first so explicit CLI flags override it, regardless of argument order.
@@ -267,6 +278,8 @@ do {
             viewKelvin = recipe.viewingKelvin
             contrast = recipe.scanContrast
             halation = recipe.halationScale
+            if let hm = recipe.halationModel { halationModel = hm }
+            if let crt = recipe.chiefRayTilt { chiefRayTilt = crt }
             enableDIR = recipe.enableDIR
             if let exh = recipe.developerExhaustion { developerExhaustion = exh }
             shutterSeconds = recipe.shutterSeconds
@@ -274,7 +287,10 @@ do {
             if let sp = recipe.scannerProfile { scannerProfile = sp }
             if let ls = recipe.lutInputSpace { lutInputSpace = ls }
             if let cal = recipe.callierSpecularity { callierSpecularity = cal }
+            if let emtf = recipe.enlargerMtfSigmaMm { enlargerMtfSigmaMm = emtf }
+            if let efl = recipe.enlargerFlare { enlargerFlare = efl }
             grainScale = recipe.grainScale
+            if let mdir = recipe.microDirStrength { microDirStrength = mdir }
             if let s = recipe.seed { seed = s }
         }
         var format: ExportFormat = .tiff16
@@ -293,6 +309,8 @@ do {
                 synthetic = true
             case "--no-dir":
                 enableDIR = false
+            case "--chief-ray-tilt":
+                chiefRayTilt = true
             case "-o", "--output":
                 outputPath = v
             case "--stock":
@@ -316,6 +334,10 @@ do {
                 lutInputSpace = ls
             case "--callier":
                 callierSpecularity = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
+            case "--enlarger-mtf":
+                enlargerMtfSigmaMm = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
+            case "--enlarger-flare":
+                enlargerFlare = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
             case "--ev":
                 ev = try parseFloat(flag, v)
             case "--decode-wb":
@@ -325,7 +347,7 @@ do {
                 decodeMode = m
             case "--highlights":
                 guard let h = RawHighlightMode(rawValue: v.lowercased()) else {
-                    throw CLIError("Invalid --highlights (use clip, unclip, blend, reconstruct)")
+                    throw CLIError("Invalid --highlights (use clip, unclip, blend, reconstruct, gpu-bayer)")
                 }
                 highlightMode = h
             case "--wb":
@@ -359,6 +381,11 @@ do {
                 }
             case "--halation":
                 halation = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
+            case "--halation-model":
+                guard let hm = HalationModel(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --halation-model (use fresnel_fft, gaussian)")
+                }
+                halationModel = hm
             case "--gauge":
                 guard let g = FilmGauge(rawValue: v) else { throw CLIError("Invalid --gauge (use half, 35mm, 120, 4x5)") }
                 gauge = g
@@ -387,6 +414,8 @@ do {
                 grainMode = gm
             case "--grain-scale":
                 grainScale = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
+            case "--micro-dir":
+                microDirStrength = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
             case "--seed":
                 guard let sv = UInt32(v) else { throw CLIError("Invalid --seed value '\(v)' (must be 0...\(UInt32.max))") }
                 seed = sv
@@ -458,6 +487,8 @@ do {
                 opticalFilter: opticalFilter,
                 viewingKelvin: viewKelvin,
                 halationScale: halation,
+                halationModel: halationModel,
+                chiefRayTilt: chiefRayTilt,
                 gauge: gauge,
                 enableDIR: enableDIR,
                 developerExhaustion: developerExhaustion,
@@ -466,9 +497,12 @@ do {
                 scannerProfile: scannerProfile,
                 lutInputSpace: lutInputSpace,
                 callierSpecularity: callierSpecularity,
+                enlargerMtfSigmaMm: enlargerMtfSigmaMm,
+                enlargerFlare: enlargerFlare,
                 scanContrast: contrast,
                 grainMode: .crystal,
                 grainScale: grainScale,
+                microDirStrength: microDirStrength,
                 seed: seed
             )
             (outputImage, metrics) = try pipeline.renderMicroscope(
@@ -507,6 +541,8 @@ do {
                     opticalFilter: opticalFilter,
                     viewingKelvin: viewKelvin,
                     halationScale: halation,
+                    halationModel: halationModel,
+                    chiefRayTilt: chiefRayTilt,
                     gauge: gauge,
                     enableDIR: enableDIR,
                     developerExhaustion: developerExhaustion,
@@ -515,9 +551,12 @@ do {
                     scannerProfile: scannerProfile,
                     lutInputSpace: lutInputSpace,
                     callierSpecularity: callierSpecularity,
+                    enlargerMtfSigmaMm: enlargerMtfSigmaMm,
+                    enlargerFlare: enlargerFlare,
                     scanContrast: contrast,
                     grainMode: grainMode,
                     grainScale: grainScale,
+                    microDirStrength: microDirStrength,
                     seed: seed
                 )
                 (outputImage, metrics) = try pipeline.render(inputImage, options: opts)
@@ -538,6 +577,64 @@ do {
                 outPath
             ))
         }
+
+    case "merge":
+        let parsed = try parseArgs(
+            args.dropFirst(),
+            valueFlags: ["-o", "--output", "--decode-wb", "--highlights", "--space"],
+            boolFlags: [],
+            maxPositionals: 16
+        )
+        if parsed.wantsHelp { printUsage(); exit(0) }
+        guard parsed.positionals.count >= 2, let outPath = parsed.lastValue(of: "-o") ?? parsed.lastValue(of: "--output") else {
+            throw CLIError("Usage: filmsim-cli merge <bracket1> <bracket2> [bracket3 ...] -o <output.tiff>")
+        }
+        var decodeMode: RawDecodeMode = .cameraWB
+        var highlightMode: RawHighlightMode = .clip
+        var colorSpace: WorkingColorSpace = .linearDisplayP3
+        for (flag, value) in parsed.flags {
+            let v = value ?? ""
+            switch flag {
+            case "-o", "--output":
+                break
+            case "--decode-wb":
+                guard let m = RawDecodeMode(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --decode-wb (use camera, auto, ambient)")
+                }
+                decodeMode = m
+            case "--highlights":
+                guard let h = RawHighlightMode(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --highlights (use clip, unclip, blend, reconstruct, gpu-bayer)")
+                }
+                highlightMode = h
+            case "--space":
+                guard let cs = WorkingColorSpace(rawValue: v) else {
+                    throw CLIError("Invalid --space (use srgb, p3, rec2020)")
+                }
+                colorSpace = cs
+            default:
+                break
+            }
+        }
+        let urls = parsed.positionals.map { URL(fileURLWithPath: $0) }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let merged = try RawLoader.mergeExposureBrackets(
+            urls: urls,
+            colorSpace: colorSpace,
+            decodeMode: decodeMode,
+            highlightMode: highlightMode
+        )
+        try ImageExporter.export(merged, to: URL(fileURLWithPath: outPath), format: .tiff32)
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        print(String(
+            format: "Merged %d exposure brackets -> %dx%d Float32 HDR (peak %.2f) in %.1f ms -> %@",
+            urls.count,
+            merged.width,
+            merged.height,
+            merged.metadata.peakLinearValue ?? 1.0,
+            ms,
+            outPath
+        ))
 
     default:
         printUsage()
