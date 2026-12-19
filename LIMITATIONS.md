@@ -1,49 +1,51 @@
 # Physical & Modeling Limitations
 
-Latent models analog film using digitized 81-band Kodak datasheet curves, Beer–Lambert dye spectroscopy, multi-bounce exposure-space halation, and multi-sublayer silver-halide crystal statistics. Compared against shooting the same scene on real film and optically printing it onto Kodak 2383 or RA-4 Endura paper, the simulation is physically grounded—but several real-world optical, sensor, and chemical limits remain.
+Latent models analog film using digitized 81-band datasheet curves, Beer–Lambert dye spectroscopy, Fresnel/total-internal-reflection halation, and multi-sublayer silver-halide crystal statistics. Compared against shooting the same scene on real film and scanning it, optically printing it onto Kodak 2383 or RA-4 Endura paper, or projecting an E-6 slide, the simulation is physically grounded—but several real-world optical, sensor, and chemical limits remain.
 
 ---
 
 ## 1. Metamerism (3-Channel RGB Input vs. True Light Spectra)
 
-Even an ideal, noise-free digital RAW file only records three broadband sensor channels (R, G, B), not the continuous 380–780 nm spectrum of the scene. Latent uses a clean-room Jakob–Hanika `rgb2spec` table to reconstruct the *smoothest* reflectance spectrum matching each pixel's RGB value.
+Even an ideal, noise-free digital RAW file only records three broadband sensor channels (R, G, B), not the continuous 380–780 nm spectrum of the scene. Latent uses clean-room Jakob–Hanika `rgb2spec` tables (Display P3 and Rec.2020) to reconstruct the *smoothest* reflectance spectrum matching each pixel's RGB value.
 
 - **Close to real film:** Broadband daylight, tungsten, and natural reflectances (skin, foliage, sky, fabric).
-- **Diverges from real film:** Spiky narrowband light sources (RGB LEDs, neon signage, fluorescent tubes, sodium/mercury vapor streetlamps) and strong UV-reflecting pigments, where real emulsion spectral peaks respond differently than a smooth upsampled spectrum. Eliminating metamerism entirely requires hyperspectral capture.
+- **Partially recoverable:** When the scene is lit by a single known source, the **Illuminant** preset (`--illuminant f2|f7|f11|led_warm|led_cool|led_rgb|hps|metal_halide`) swaps in a measured CIE 15 lamp SPD so the film sees the lamp's real spectral spikes.
+- **Diverges from real film:** Mixed or unknown narrowband emitters (RGB LEDs, neon signage, mixed fluorescent/sodium streetlamps) and strong UV-reflecting pigments. Recovering these per pixel from a 3-channel RAW is mathematically underdetermined; eliminating metamerism entirely requires hyperspectral capture.
 
 ## 2. Digital RAW Highlight Clipping vs. Film Overexposure Headroom
 
-Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and `RawLoader` currently decodes with hard highlight clipping (`libraw_set_highlight(lr, 0)`).
+Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and `RawLoader` decodes with hard highlight clipping by default (`--highlights clip`).
 
-- Bright specular sources (sun, bare bulbs, car headlights) arrive clipped before entering the emulsion model.
-- As a result, highlight shoulder roll-off and physical halation bloom are weaker on single-frame digital RAWs than on real film unless fed HDR headroom (e.g., exposure-bracketed merges or unclipped HDR inputs).
+- **More headroom from one RAW:** `--highlights unclip|blend|reconstruct` use LibRaw's highlight modes, and `--highlights gpu-bayer` runs Latent's GPU Bayer highlight reconstruction. Reconstructed highlights are estimates, not measured scene radiance.
+- **Real headroom:** Merge an exposure bracket with `filmsim-cli merge <bracket1> <bracket2> … -o merged.tiff`, or feed an unclipped float EXR/TIFF. With true HDR input, the shoulder roll-off and halation bloom behave like real film.
+- With clipped single-frame input, bright specular sources (sun, bare bulbs, headlights) arrive clipped, so roll-off and halation are weaker than on real film.
 
 ## 3. Camera White Balance Pre-Neutralization
 
-`RawLoader` applies `use_camera_wb = 1` by default, which neutralizes the scene's ambient illuminant before Latent exposes the virtual film.
+By default (`--decode-wb camera`), `RawLoader` applies the camera's white balance, which neutralizes the scene's ambient illuminant before Latent exposes the virtual film.
 
 - On real film, shooting tungsten-balanced stock (3200 K) in daylight (5500 K) produces a strong blue shift unless filtered.
-- In Latent, disabling **Native Stock Balance** and setting **Scene Light** to the actual ambient Kelvin re-introduces that physical color-temperature mismatch.
+- `--decode-wb ambient` keeps the real light color in the decoded RAW, so the stock's native balance (and any on-lens conversion filter, `--filter 85b|85|80a|81ef|82c`) produces the physical mismatch. In the GUI, disabling **Native Stock Balance** and setting **Scene Light** to the actual ambient Kelvin has the same effect.
 
 ## 4. Virtual Scanner vs. Lab Scanners (Frontier / Noritsu)
 
-Latent's `print2383` and `print_ra4` readouts directly model optical enlarger transmission through the negative onto real print paper H&D and dye curves. By contrast, the built-in `scanner` mode is a clean, neutral physical densitometer inversion.
+Latent's `print2383` and `print_ra4` readouts model optical enlarger transmission through the negative onto real print paper H&D and dye curves (including enlarger lens MTF, veiling flare, and Williams–Clapper multiple internal reflection in RA-4 paper). The `scanner` readout is a neutral physical densitometer inversion with selectable spectral responses (`--scanner status_m|apd|adx16|gaussian`).
 
-- Commercial lab scanners (e.g., Fujifilm Frontier SP-3000, Noritsu HS-1800) apply proprietary scanner lamp/filter matrices, auto-density curves, sharpening, and operator color-timing that differ substantially from a neutral densitometric inversion.
+- Commercial lab scanners (e.g., Fujifilm Frontier SP-3000, Noritsu HS-1800) apply proprietary scanner lamp/filter matrices, auto-density curves, sharpening, and operator color-timing that differ substantially from a neutral densitometric inversion. Exact matching would require scanning physical IT8/ColorChecker film targets through those machines.
 - Use custom **`.cube` 3D LUT** readouts or custom print paper add-ons to match specific lab-scanner aesthetics on top of Latent's physical negative.
 
 ## 5. Simplified Optics & Development Chemistry
 
-Several emulsion phenomena are approximated for interactive Apple Silicon GPU execution or because manufacturers do not publish exact measurements:
+Several emulsion phenomena are approximated for interactive GPU execution or because manufacturers do not publish exact measurements:
 
-- **DIR Interlayer Couplers:** Kodak datasheets do not publish exact 3×3 DIR inhibition matrices or lateral diffusion kernels. Latent uses physically motivated estimates and does not model developer exhaustion or agitation-dependent Eberhard edge effects.
-- **Halation PSF:** Modeled as three isotropic Gaussian bounces driven by a weighted base luminance (`0.55 R + 0.35 G + 0.10 B`), rather than wavelength- and angle-dependent Fresnel reflection across the 125 µm film base (which varies slightly with lens exit-pupil angle).
-- **Reciprocity Failure & Push/Pull Chemistry:** Exposure adjustments shift cleanly along the stock's base H&D curve. Multi-second Schwarzschild reciprocity failure (low-intensity color crossover) and chemical push/pull changes in contrast gamma and grain clumping are not separately modeled.
-- **Lens & Film-Plane MTF:** Emulsion turbidity is modeled as an isotropic Gaussian scatter kernel (`mtfCoreSigmaMm`) without lens aberrations, chromatic aberration, or film-gate curvature.
+- **DIR Interlayer Couplers & Edge Effects:** Latent models a 3×3 DIR inhibition matrix with intra-layer Eberhard edge effects, macro developer exhaustion (`--exhaustion`), and an optional post-grain micro-DIR term (`--micro-dir`). Kodak datasheets do not publish exact off-diagonal DIR matrices or diffusion kernels, so these values are physically motivated estimates rather than measured data.
+- **Halation PSF:** The default `fresnel_fft` model computes a 2D Fresnel/total-internal-reflection halation kernel across the film base via FFT, with optional EXIF field-angle chief-ray tilt (`--chief-ray-tilt`). It still assumes an idealized base thickness and backing per stock; real backings and anti-halation layers vary between coatings and batches.
+- **Reciprocity Failure & Push/Pull:** Kron–Halm reciprocity failure is applied per pixel from EXIF shutter time (`--shutter`), and push/pull (`--push-pull`, −2 to +3 stops) interpolates multi-time datasheet curves where available, falling back to first-order development kinetics with fog rise and grain growth. The fitted coefficients approximate published tables; they are not lab measurements of a specific developer, temperature, or agitation scheme.
+- **Lens & Film-Plane MTF:** Emulsion turbidity is modeled as a scatter kernel in physical millimetres, without taking-lens aberrations, chromatic aberration, or film-gate curvature.
 
 ## 6. Microscopic Emulsion Structure
 
 Real modern color emulsions are coated in 10–15+ discrete sublayers with tabular-grain depth scattering and slight interlayer dye diffusion. Latent models three calibrated sublayers (Fast, Mid, Slow) per color channel using 4-photon Poisson latent-image probabilities and Jarvis exponential dye clouds (or Nutting metallic silver disks for B&W).
 
 - Macro granularity statistics (48 µm RMS scaling, tone-dependent grain peak, and gauge scaling across Half / 35mm / 120 / 4×5) closely track physical behavior.
-- At sub-micron microscope magnification (2D and 3D Cutaway), the crystals are a physically calibrated statistical twin rather than a literal scan of an individual emulsion coating.
+- At sub-micron microscope magnification (2D and 3D Cutaway), the crystals are a physically calibrated statistical twin rather than a literal scan of an individual emulsion coating. Exact manufacturer sublayer formulations are unpublished trade secrets.

@@ -6,7 +6,7 @@ A physically-based analog film and silver halide crystal simulator built nativel
 
 Instead of LUT filters or baked grain overlays, the engine models physical photographic emulsion on Apple Silicon GPUs using a two-scale Metal compute pipeline:
 
-1. **Macro Optical & Chemical Passes** (`rgba16Float` textures) — Linear scene-referred RAW decoding (`LibRaw`), 81-band spectral upsampling (`380–780 nm`), emulsion MTF turbidity, multi-bounce halation (including remjet-removed cinema stocks), monotone PCHIP H&D curves, lateral DIR couplers, and Beer–Lambert dye transmittance (`scanner`, optical print papers, `.cube` 3D LUTs, or uninverted `negative`).
+1. **Macro Optical & Chemical Passes** (`rgba16Float` textures) — Linear scene-referred RAW decoding (`LibRaw`), 81-band spectral upsampling (`380–780 nm`), emulsion MTF turbidity, 2D Fresnel/total-internal-reflection halation (including remjet-removed cinema stocks), monotone PCHIP H&D curves with reciprocity failure and push/pull development, DIR couplers with Eberhard edge effects, and Beer–Lambert dye transmittance (`scanner` with Status M / APD / ADX16 responses, optical print papers, E-6 slide projection, `.cube` 3D LUTs, or uninverted `negative`).
 2. **Micro Silver-Halide Crystal Fields** (zero persistent crystal DRAM) — Deterministic hash-seeded multi-sublayer crystals evaluated on-the-fly in GPU registers and threadgroup SRAM, powering full-res crystal development, a live 2D Grain Microscope, and a real-time 3D Emulsion Cutaway window.
 
 See [LIMITATIONS.md](LIMITATIONS.md) for an honest breakdown of physical approximations and differences versus shooting real film.
@@ -22,12 +22,12 @@ Latent ships cleanly with **1 original built-in film stock** (`liminal_640t`, a 
 | **Film Stock** | `.latentstock` / `.json` | Full 81-band spectral sensitivity, H&D curves, dye spectra, optics/halation, DIR couplers, and grain profile |
 | **Print Paper** | `.latentpaper` / `.json` | Optical enlarger print paper sensitivity, H&D curves, and dye absorption spectra (e.g., Kodak 2383, RA-4 Endura, Fuji Crystal Archive) |
 | **3D Print / Scanner LUT** | `.cube` | Standard Adobe/DaVinci 3D LUT (`2³–65³`) applied on top of Latent's physical scanner readout on GPU |
-| **Darkroom Recipe** | `.latentrecipe` | Shareable preset saving stock, readout, gauge, exposure, WB, contrast, halation, DIR, grain scale, and seed |
+| **Darkroom Recipe** | `.latentrecipe` | Shareable preset saving the stock, readout, and all render settings (exposure, WB/illuminant, filters, halation, DIR, reciprocity, push/pull, scanner, grain, seed, …) |
 
 ### Installing Packs
 
 - **Drag & drop** an entire pack folder (such as [Packs/KodakStarterPack](Packs/KodakStarterPack)) or individual `.latentstock` / `.latentpaper` / `.cube` / `.latentrecipe` files directly onto the **Latent** window, or
-- Use **File → Import Add-on…** (`⇧⌘I`), or
+- Use **File → Import Add-on (Stock / Paper / LUT / Recipe)…** (`⇧⌘I`), or
 - Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and click **Reload** in the Film Stock panel.
 - Right-click any stock in the Inspector and choose **Export as `.latentstock` Template…** to create your own custom stock.
 
@@ -76,4 +76,31 @@ swift run filmsim-cli render photo.dng -o out/photo.tiff --format tiff32
 swift run filmsim-cli render photo.dng -o out/print.tiff \
   --addons-dir Packs/KodakStarterPack \
   --stock vision3_500t --readout print2383 --grain-mode crystal
+
+# Recover highlight headroom: GPU Bayer reconstruction, or merge an exposure bracket
+swift run filmsim-cli render photo.dng -o out/hdr.tiff --highlights gpu-bayer
+swift run filmsim-cli merge under.dng normal.dng over.dng -o out/merged.tiff
+
+# Grain Microscope: a 0.35 mm film patch at sub-micron resolution
+swift run filmsim-cli microscope photo.dng -o out/micro.tiff --fov-mm 0.35 --size 1024
 ```
+
+### Key CLI Options
+
+Run `swift run filmsim-cli --help` for the full list.
+
+| Option | What it does |
+| :--- | :--- |
+| `--readout scanner\|print2383\|print_ra4\|lut:<id>\|negative` | Scan the negative, print it optically, apply a `.cube` LUT, or view the raw negative |
+| `--scanner status_m\|apd\|adx16\|gaussian` | Virtual scanner spectral response |
+| `--decode-wb camera\|auto\|ambient` | RAW white balance; `ambient` keeps the real light color for the film to react to |
+| `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode |
+| `--wb`, `--duv`, `--illuminant`, `--filter` | Scene light (Kelvin, tint, measured CIE lamp SPDs) and on-lens conversion filters |
+| `--halation-model fresnel_fft\|gaussian`, `--chief-ray-tilt` | Halation PSF model |
+| `--shutter`, `--push-pull` | Reciprocity failure (auto from EXIF) and push/pull development |
+| `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation |
+| `--gauge half\|35mm\|120\|4x5` | Physical film format for optics and grain scaling |
+| `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format |
+| `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags |
+
+E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render as a projected slide, with no negative inversion.
