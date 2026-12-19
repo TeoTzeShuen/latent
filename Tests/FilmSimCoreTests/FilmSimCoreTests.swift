@@ -1,3 +1,5 @@
+import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import Metal
@@ -1748,4 +1750,466 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     changedOpts.exposureEV = 1.0
     exportCache.invalidateIfOptionsDiffer(from: changedOpts)
     #expect(exportCache.image == nil)
+}
+
+// MARK: - Phase 5 P0 Physics Tests (Items 5.1 – 5.5)
+
+@Test func statusMAndStatusAAnalyticalDyeSolverRoundTrip() throws {
+    let addons = makeStarterPackAddons()
+    let statusM = Spectral.statusMFilters()
+    let statusA = Spectral.statusAFilters()
+
+    // ISO 5-3 filters must sum to 1.0 and peak at their canonical wavelengths.
+    for ch in 0..<3 {
+        #expect(abs(statusM[ch].reduce(0, +) - 1.0) < 1e-4)
+        #expect(abs(statusA[ch].reduce(0, +) - 1.0) < 1e-4)
+    }
+    let peakWl: ([Float]) -> Float = { arr in
+        let idx = arr.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0
+        return SpectralTables.minWavelengthNm + Float(idx) * SpectralTables.stepWavelengthNm
+    }
+    #expect(peakWl(statusM[0]) == 640.0)
+    #expect(peakWl(statusM[1]) == 540.0)
+    #expect(peakWl(statusM[2]) == 450.0)
+    #expect(peakWl(statusA[0]) == 620.0)
+    #expect(peakWl(statusA[1]) == 530.0)
+    #expect(peakWl(statusA[2]) == 440.0)
+
+    // Verify Status M round-trip on color negative stocks (liminal_640t, portra_400, vision3_500t).
+    for stockID in ["liminal_640t", "portra_400", "vision3_500t"] {
+        let stock = try addons.stock(id: stockID)
+        let integral = FilmStockLibrary.bakeHD(logE: stock.hdLogE, density: stock.hdDensity, resolution: 256)
+        let analytical = FilmStockLibrary.bakeAnalyticalHD(
+            rawTable: integral,
+            baseDensity: stock.baseDensity,
+            dyeDensity: stock.dyeDensity,
+            statusFilters: statusM
+        )
+        #expect(analytical.dMin == [0, 0, 0])
+
+        let dBase = Spectral.measureIntegralDensity(
+            baseDensity: stock.baseDensity,
+            dyeDensity: stock.dyeDensity,
+            concentrations: .zero,
+            filters: statusM
+        )
+        var maxMidHighErr = 0.0
+        for i in 32..<256 {
+            let c = SIMD3<Double>(
+                Double(analytical.values[0 * 256 + i]),
+                Double(analytical.values[1 * 256 + i]),
+                Double(analytical.values[2 * 256 + i])
+            )
+            // Non-negative and non-decreasing along exposure
+            #expect(c.x >= 0 && c.y >= 0 && c.z >= 0)
+            #expect(c.x >= Double(analytical.values[0 * 256 + i - 1]) - 1e-6)
+            #expect(c.y >= Double(analytical.values[1 * 256 + i - 1]) - 1e-6)
+            #expect(c.z >= Double(analytical.values[2 * 256 + i - 1]) - 1e-6)
+
+            let targetNet = SIMD3<Double>(
+                max(0.0, Double(integral.values[0 * 256 + i] - integral.dMin[0])),
+                max(0.0, Double(integral.values[1 * 256 + i] - integral.dMin[1])),
+                max(0.0, Double(integral.values[2 * 256 + i] - integral.dMin[2]))
+            )
+            let measuredNet = Spectral.measureIntegralDensity(
+                baseDensity: stock.baseDensity,
+                dyeDensity: stock.dyeDensity,
+                concentrations: c,
+                filters: statusM
+            ) - dBase
+            let err = max(abs(measuredNet.x - targetNet.x), max(abs(measuredNet.y - targetNet.y), abs(measuredNet.z - targetNet.z)))
+            maxMidHighErr = max(maxMidHighErr, err)
+        }
+        #expect(maxMidHighErr < 2e-3, "Status M round-trip error too high on \(stockID): \(maxMidHighErr)")
+    }
+
+    // Verify Status A round-trip on print papers and neutral RA-4 gray balance.
+    for paperID in ["kodak_2383", "ra4_endura"] {
+        let paper = try addons.printPaper(id: paperID)
+        let integral = FilmStockLibrary.bakeHD(logE: paper.hdLogE, density: paper.hdDensity, resolution: 256)
+        let analytical = FilmStockLibrary.bakeAnalyticalHD(
+            rawTable: integral,
+            baseDensity: paper.baseDensity,
+            dyeDensity: paper.dyeDensity,
+            statusFilters: statusA
+        )
+        let dBase = Spectral.measureIntegralDensity(
+            baseDensity: paper.baseDensity,
+            dyeDensity: paper.dyeDensity,
+            concentrations: .zero,
+            filters: statusA
+        )
+        var maxErr = 0.0
+        for i in 16..<250 {
+            let c = SIMD3<Double>(
+                Double(analytical.values[0 * 256 + i]),
+                Double(analytical.values[1 * 256 + i]),
+                Double(analytical.values[2 * 256 + i])
+            )
+            let targetNet = SIMD3<Double>(
+                max(0.0, Double(integral.values[0 * 256 + i] - integral.dMin[0])),
+                max(0.0, Double(integral.values[1 * 256 + i] - integral.dMin[1])),
+                max(0.0, Double(integral.values[2 * 256 + i] - integral.dMin[2]))
+            )
+            let measuredNet = Spectral.measureIntegralDensity(
+                baseDensity: paper.baseDensity,
+                dyeDensity: paper.dyeDensity,
+                concentrations: c,
+                filters: statusA
+            ) - dBase
+            let err = max(abs(measuredNet.x - targetNet.x), max(abs(measuredNet.y - targetNet.y), abs(measuredNet.z - targetNet.z)))
+            maxErr = max(maxErr, err)
+        }
+        #expect(maxErr < 1e-3, "Status A round-trip error too high on \(paperID): \(maxErr)")
+    }
+
+    // Degenerate zero-dye profile (placeholder) must fall back cleanly to rawTable without NaN.
+    let ph = PrintPaperProfile.neutralPlaceholder
+    let phRaw = FilmStockLibrary.bakeHD(logE: ph.hdLogE, density: ph.hdDensity, resolution: 64)
+    let phAnal = FilmStockLibrary.bakeAnalyticalHD(
+        rawTable: phRaw,
+        baseDensity: ph.baseDensity,
+        dyeDensity: ph.dyeDensity,
+        statusFilters: statusA
+    )
+    #expect(phAnal.values == phRaw.values)
+
+    // Verify neutral RA-4 print mid-gray on Portra 400 has no pink/magenta double-counting cast.
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: addons)
+    let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
+    let (ra4Out, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "portra_400",
+        readout: .printRA4,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let m = interiorStats(ra4Out).mean
+    #expect(abs(m.x / max(m.y, 1e-5) - 1.0) < 0.05, "Expected neutral RA-4 R/G near 1.0, got \(m)")
+    #expect(abs(m.z / max(m.y, 1e-5) - 1.0) < 0.05, "Expected neutral RA-4 B/G near 1.0, got \(m)")
+}
+
+@Test func bradfordChromaticAdaptationAndCIEDSeriesDaylight() throws {
+    // CIE D65 computed from Judd-MacAdam-Wyszecki (S0, S1, S2) must match canonical cieD65 table closely.
+    let d65Calc = Spectral.daylightSpectrum(kelvin: 6500.0)
+    var maxD65Diff: Float = 0.0
+    for i in 0..<Spectral.bandCount {
+        maxD65Diff = max(maxD65Diff, abs(d65Calc[i] - SpectralTables.cieD65[i]))
+    }
+    #expect(maxD65Diff < 1e-4, "CIE D65 basis reconstruction mismatch: \(maxD65Diff)")
+
+    // Verify D50 and D55 chromaticities match CIE 15 standards.
+    let d50White = Spectral.whitePointXYZ(spectrum: Spectral.daylightSpectrum(kelvin: 5000.0))
+    let d50Sum = d50White.x + d50White.y + d50White.z
+    #expect(abs(d50White.x / d50Sum - 0.34567) < 0.001)
+    #expect(abs(d50White.y / d50Sum - 0.35850) < 0.001)
+
+    let d55White = Spectral.whitePointXYZ(spectrum: Spectral.daylightSpectrum(kelvin: 5500.0))
+    let d55Sum = d55White.x + d55White.y + d55White.z
+    #expect(abs(d55White.x / d55Sum - 0.33242) < 0.001)
+    #expect(abs(d55White.y / d55Sum - 0.34743) < 0.001)
+
+    // Smoothness across 4000-4500 K Planckian -> CIE D-series blend, and exact Planckian <= 4000 K.
+    #expect(Spectral.illuminantSpectrum(kelvin: 3200.0) == Spectral.planckianSpectrum(kelvin: 3200.0))
+    let s4000 = Spectral.illuminantSpectrum(kelvin: 4000.0)
+    let s4250 = Spectral.illuminantSpectrum(kelvin: 4250.0)
+    let s4500 = Spectral.illuminantSpectrum(kelvin: 4500.0)
+    #expect(s4000 == Spectral.planckianSpectrum(kelvin: 4000.0))
+    #expect(s4500 == Spectral.daylightSpectrum(kelvin: 4500.0))
+    #expect(s4250.allSatisfy { $0.isFinite && $0 >= 0 })
+
+    // Bradford CAT must be identity for D65->D65 and map arbitrary viewing whitepoints cleanly to D65.
+    let d65W = Spectral.whitePointXYZ(spectrum: SpectralTables.cieD65)
+    let idMat = Spectral.bradfordAdaptationMatrix(from: d65W, to: d65W)
+    let expectedId: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    for i in 0..<9 {
+        #expect(abs(idMat[i] - expectedId[i]) < 1e-5)
+    }
+
+    let w3200 = Spectral.whitePointXYZ(spectrum: Spectral.illuminantSpectrum(kelvin: 3200.0))
+    let cat3200 = Spectral.bradfordAdaptationMatrix(from: w3200, to: d65W)
+    let mappedX = cat3200[0] * w3200.x + cat3200[1] * w3200.y + cat3200[2] * w3200.z
+    let mappedY = cat3200[3] * w3200.x + cat3200[4] * w3200.y + cat3200[5] * w3200.z
+    let mappedZ = cat3200[6] * w3200.x + cat3200[7] * w3200.y + cat3200[8] * w3200.z
+    #expect(abs(mappedX - d65W.x) < 1e-4 && abs(mappedY - d65W.y) < 1e-4 && abs(mappedZ - d65W.z) < 1e-4)
+
+    // End-to-end GPU optical print viewing at 3200 K and 5000 K must keep paper highlights chromatically adapted (neutral white).
+    let ctx = try MetalContext()
+    let pipeline = try makeStarterPackPipeline(context: ctx)
+    let brightWhite = makeUniformImage(width: 32, height: 32, value: 16.0)
+    for vk: Float in [3200.0, 5000.0, 6500.0] {
+        let (out, _) = try pipeline.render(brightWhite, options: RenderOptions(
+            stockID: "portra_400",
+            readout: .printRA4,
+            viewingKelvin: vk,
+            halationScale: 0.0,
+            grainMode: .none
+        ))
+        let mean = interiorStats(out).mean
+        #expect(mean.x > 0.7 && mean.y > 0.7 && mean.z > 0.7)
+        #expect(abs(mean.x - mean.y) < 0.03 && abs(mean.z - mean.y) < 0.03, "Unadapted paper white cast at \(vk)K: \(mean)")
+    }
+}
+
+@Test func rawAmbientCCTDuvAndOpticalConversionFilters() throws {
+    // Reference CIE illuminants -> Ohno (CCT, Duv) check.
+    let refs: [(String, [Float], Float, Float)] = [
+        ("2856K Planck", Spectral.planckianSpectrum(kelvin: 2856.0), 2856.0, 0.0),
+        ("D50", Spectral.daylightSpectrum(kelvin: 5000.0), 5003.0, 0.0032),
+        ("D55", Spectral.daylightSpectrum(kelvin: 5500.0), 5503.0, 0.0032),
+        ("D65", SpectralTables.cieD65, 6504.0, 0.0032),
+    ]
+    for (name, spd, expK, expDuv) in refs {
+        let w = Spectral.whitePointXYZ(spectrum: spd)
+        let est = try #require(Spectral.xyzToCCTDuv(SIMD3<Double>(Double(w.x), Double(w.y), Double(w.z))))
+        #expect(abs(est.kelvin - expK) < 15.0, "\(name) CCT mismatch: got \(est.kelvin), expected \(expK)")
+        #expect(abs(est.duv - expDuv) < 0.0005, "\(name) Duv mismatch: got \(est.duv), expected \(expDuv)")
+    }
+
+    // (CCT, Duv) illuminant round-trip accuracy and positivity.
+    for (targetK, targetDuv): (Float, Float) in [(3200, 0.008), (4414, -0.002), (6500, -0.010)] {
+        let spd = Spectral.illuminantSpectrum(kelvin: targetK, duv: targetDuv)
+        #expect(spd.allSatisfy { $0.isFinite && $0 > 0 })
+        let w = Spectral.whitePointXYZ(spectrum: spd)
+        let est = try #require(Spectral.xyzToCCTDuv(SIMD3<Double>(Double(w.x), Double(w.y), Double(w.z))))
+        #expect(abs(est.kelvin - targetK) < 5.0, "CCT roundtrip failed for (\(targetK), \(targetDuv)): got \(est.kelvin)")
+        #expect(abs(est.duv - targetDuv) < 0.0002, "Duv roundtrip failed for (\(targetK), \(targetDuv)): got \(est.duv)")
+    }
+
+    // Physical Wratten 85B filter must correct 5500 K daylight shot on 3200 K tungsten film back toward neutral.
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+    let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
+    let (unfiltered, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "liminal_640t",
+        whiteBalanceKelvin: 5500.0,
+        opticalFilter: .none,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let (with85B, _) = try pipeline.render(gray, options: RenderOptions(
+        stockID: "liminal_640t",
+        whiteBalanceKelvin: 5500.0,
+        opticalFilter: .wratten85B,
+        halationScale: 0.0,
+        grainMode: .none
+    ))
+    let mUnf = interiorStats(unfiltered).mean
+    let m85B = interiorStats(with85B).mean
+    #expect(mUnf.z > mUnf.x * 1.4, "Expected unfiltered daylight on 3200K film to be cool blue, got \(mUnf)")
+    let rbRatioUnf = abs(mUnf.z / max(mUnf.x, 1e-5) - 1.0)
+    let rbRatio85B = abs(m85B.z / max(m85B.x, 1e-5) - 1.0)
+    #expect(rbRatio85B < rbRatioUnf * 0.25, "Expected Wratten 85B to largely neutralize daylight->3200K shift: unf=\(mUnf) 85B=\(m85B)")
+
+    // If sampleiPhone.dng exists in the repo, verify real RAW metadata extraction and physicalAmbient mode.
+    let sampleDNG = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("samples/sampleiPhone.dng")
+    if FileManager.default.fileExists(atPath: sampleDNG.path) {
+        let camImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .cameraWB)
+        let ambImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .physicalAmbient)
+        #expect(camImg.metadata.decodeMode == .cameraWB)
+        #expect(ambImg.metadata.decodeMode == .physicalAmbient)
+        let cct = try #require(camImg.metadata.asShotKelvin)
+        #expect(cct > 2000 && cct < 15000, "Unexpected iPhone as-shot CCT: \(cct)")
+        #expect(camImg.metadata.asShotDuv != nil)
+        #expect(camImg.metadata.iso != nil && camImg.metadata.shutterSeconds != nil && camImg.metadata.focalLengthMm != nil)
+
+        // Verify ambient decode actually differs chromatically from camera-neutralized decode.
+        let camStats = interiorStats(camImg).mean
+        let ambStats = interiorStats(ambImg).mean
+        #expect(abs((ambStats.z / max(ambStats.x, 1e-5)) - (camStats.z / max(camStats.x, 1e-5))) > 0.05)
+    }
+}
+
+@Test func careyLeaSpectralBaseTransmittanceSuppressesBlueLEDHalationAndUncappedBlur() throws {
+    // Verify Carey Lea yellow filter strongly absorbs <470 nm for color negatives while panchromatic B&W transmits blue.
+    let colorBase = Spectral.baseTransmittanceSpectrum(kind: .colorNegative)
+    let bwBase = Spectral.baseTransmittanceSpectrum(kind: .bwNegative)
+    // Index 14 = 450 nm (blue LED), index 52 = 640 nm (red LED)
+    #expect(colorBase[14] < 0.01, "Expected Carey Lea filter to block 450 nm blue light (<1%), got \(colorBase[14])")
+    #expect(colorBase[52] > 0.80, "Expected high 640 nm red base transmittance, got \(colorBase[52])")
+    #expect(bwBase[14] > 0.50, "Expected panchromatic B&W to transmit 450 nm blue light to base, got \(bwBase[14])")
+
+    // Build a dark scene with a bright Red LED on the left and equally bright pure Blue LED on the right.
+    let w = 256, h = 128
+    var pixels = [Float](repeating: 0.002, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 4
+            let dR = hypot(Float(x - 64), Float(y - 64))
+            let dB = hypot(Float(x - 192), Float(y - 64))
+            if dR <= 8.0 {
+                pixels[idx] = 36.0; pixels[idx + 1] = 0.0; pixels[idx + 2] = 0.0
+            } else if dB <= 8.0 {
+                pixels[idx] = 0.0; pixels[idx + 1] = 0.0; pixels[idx + 2] = 36.0
+            }
+            pixels[idx + 3] = 1.0
+        }
+    }
+    let ledImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
+
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+    let (colorOut, _) = try pipeline.render(ledImg, options: RenderOptions(
+        stockID: "liminal_640t",
+        readout: .scanner,
+        halationScale: 1.5,
+        gauge: .fullFrame35mm,
+        enableDIR: false,
+        grainMode: .none
+    ))
+
+    // Sample halation halo ring 14 px outside each LED center (outside the 8 px disk, inside halation radius).
+    func ringRedMean(_ img: LinearImage, cx: Int, cy: Int, rIn: Float, rOut: Float) -> Float {
+        var sum = 0.0, cnt = 0.0
+        for y in max(0, cy - Int(rOut) - 1)...min(img.height - 1, cy + Int(rOut) + 1) {
+            for x in max(0, cx - Int(rOut) - 1)...min(img.width - 1, cx + Int(rOut) + 1) {
+                let d = hypot(Float(x - cx), Float(y - cy))
+                if d >= rIn && d <= rOut {
+                    sum += Double(img.pixels[(y * img.width + x) * 4])
+                    cnt += 1.0
+                }
+            }
+        }
+        return Float(sum / max(cnt, 1.0))
+    }
+    let bgRed = colorOut.pixels[(4 * w + 128) * 4]
+    let redLedHalo = ringRedMean(colorOut, cx: 64, cy: 64, rIn: 12, rOut: 18) - bgRed
+    let blueLedHalo = ringRedMean(colorOut, cx: 192, cy: 64, rIn: 12, rOut: 18) - bgRed
+    #expect(redLedHalo > 0.08, "Expected strong crimson halation around Red LED, got \(redLedHalo)")
+    #expect(redLedHalo > blueLedHalo * 8.0, "Carey Lea filter must suppress Blue-LED halation leak: redHalo=\(redLedHalo) blueHalo=\(blueLedHalo)")
+
+    // Also test extreme large-radius halation forcing multi-octave pyramid (sigma > 32 at quarter-res).
+    let fm = FileManager.default
+    let tempAddons = fm.temporaryDirectory.appendingPathComponent("latent-halo-octave-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: tempAddons) }
+    var bigHaloStock = try FilmStockLibrary.loadStock(id: "liminal_640t")
+    bigHaloStock.id = "big_halo_test"
+    bigHaloStock.optics.halationRadiusMm = 12.0 // forces multi-octave 16x downsample pyramid
+    let staging = tempAddons.appendingPathComponent("big_halo_test.latentstock")
+    try fm.createDirectory(at: tempAddons, withIntermediateDirectories: true)
+    try JSONEncoder().encode(bigHaloStock).write(to: staging)
+    let addons = AddonLibrary(userAddonsRoot: tempAddons)
+    _ = try addons.importAddon(from: staging)
+    let bigPipeline = try FilmPipeline(context: ctx, addons: addons)
+    let (bigOut, _) = try bigPipeline.render(ledImg, options: RenderOptions(
+        stockID: "big_halo_test",
+        halationScale: 1.0,
+        gauge: .halfFrame,
+        enableDIR: false,
+        grainMode: .none
+    ))
+    #expect(bigOut.pixels.allSatisfy { $0.isFinite })
+    let farHalo = ringRedMean(bigOut, cx: 64, cy: 64, rIn: 30, rOut: 40) - bigOut.pixels[(4 * w + 250) * 4]
+    #expect(farHalo > 0.01, "Expected uncapped wide halation bloom at 30-40 px radius, got \(farHalo)")
+}
+
+@Test func floatHDRIngestionEXRTIFF32AndLibRawHighlightHeadroom() throws {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory.appendingPathComponent("latent-hdr-test-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tempDir) }
+
+    // 1. Construct an unbounded HDR image with peak linear radiance 24.0 (>1.0) and verify Float32 TIFF & OpenEXR round-trip.
+    let w = 256, h = 256
+    var hdrPixels = [Float](repeating: 0.005, count: w * h * 4)
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 4
+            let d = hypot(Float(x - 128), Float(y - 128))
+            if d <= 12.0 {
+                hdrPixels[idx] = 24.0
+                hdrPixels[idx + 1] = 12.0
+                hdrPixels[idx + 2] = 4.0
+            } else {
+                hdrPixels[idx] = 0.005
+                hdrPixels[idx + 1] = 0.005
+                hdrPixels[idx + 2] = 0.005
+            }
+            hdrPixels[idx + 3] = 1.0
+        }
+    }
+    let hdrImage = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: hdrPixels)
+
+    // 32-bit float TIFF round-trip via RawLoader.load
+    let tiffURL = tempDir.appendingPathComponent("unbounded.tiff")
+    try ImageExporter.export(hdrImage, to: tiffURL, format: .tiff32)
+    let loadedTiff = try RawLoader.load(url: tiffURL, colorSpace: .linearDisplayP3)
+    #expect(loadedTiff.width == w && loadedTiff.height == h)
+    #expect(loadedTiff.metadata.isFloatHDRSource)
+    let tiffCenter = (128 * w + 128) * 4
+    #expect(abs(loadedTiff.pixels[tiffCenter] - 24.0) < 0.01, "Float32 TIFF clamped HDR peak: \(loadedTiff.pixels[tiffCenter])")
+    #expect(abs(loadedTiff.pixels[tiffCenter + 1] - 12.0) < 0.01)
+    #expect(abs(loadedTiff.pixels[tiffCenter + 2] - 4.0) < 0.01)
+
+    // OpenEXR round-trip via CoreImage writer + RawLoader.load
+    let exrURL = tempDir.appendingPathComponent("unbounded.exr")
+    let cs = WorkingColorSpace.linearDisplayP3.linearCGColorSpace
+    let ciCtx = CIContext(options: [.workingColorSpace: cs, .workingFormat: CIFormat.RGBAf])
+    let rawData = hdrPixels.withUnsafeBufferPointer { Data(buffer: $0) }
+    let ciIn = CIImage(bitmapData: rawData, bytesPerRow: w * 16, size: CGSize(width: w, height: h), format: .RGBAf, colorSpace: cs)
+    try ciCtx.writeOpenEXRRepresentation(of: ciIn, to: exrURL, options: [:])
+
+    let loadedEXR = try RawLoader.load(url: exrURL, colorSpace: .linearDisplayP3)
+    #expect(loadedEXR.width == w && loadedEXR.height == h)
+    #expect(loadedEXR.metadata.isFloatHDRSource)
+    #expect((loadedEXR.metadata.peakLinearValue ?? 0) > 20.0)
+    #expect(abs(loadedEXR.pixels[tiffCenter] - 24.0) < 0.1, "OpenEXR clamped HDR peak: \(loadedEXR.pixels[tiffCenter])")
+    #expect(abs(loadedEXR.pixels[tiffCenter + 1] - 12.0) < 0.1)
+
+    // Verify unbounded EXR drives stronger halation bloom in FilmPipeline than a [0, 1] clipped copy.
+    var sdrPixels = hdrPixels
+    for i in stride(from: 0, to: sdrPixels.count, by: 4) {
+        sdrPixels[i] = min(sdrPixels[i], 1.0)
+        sdrPixels[i + 1] = min(sdrPixels[i + 1], 1.0)
+        sdrPixels[i + 2] = min(sdrPixels[i + 2], 1.0)
+    }
+    let sdrImage = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: sdrPixels)
+    let ctx = try MetalContext()
+    let pipeline = try FilmPipeline(context: ctx)
+    let opts = RenderOptions(stockID: "liminal_640t", halationScale: 1.5, enableDIR: false, grainMode: .none)
+    let (hdrOut, _) = try pipeline.render(loadedEXR, options: opts)
+    let (sdrOut, _) = try pipeline.render(sdrImage, options: opts)
+    // Sample 18 px from specular center (6 px outside the 12 px disk): HDR halation must dramatically exceed SDR.
+    let probeIdx = (128 * w + 146) * 4
+    #expect(hdrOut.pixels[probeIdx] > sdrOut.pixels[probeIdx] * 1.5, "Expected HDR EXR halation bloom > SDR: hdr=\(hdrOut.pixels[probeIdx]) sdr=\(sdrOut.pixels[probeIdx])")
+
+    // 2. Verify unpackBitmap16 headroom scaling preserves >1.0 values accurately.
+    let sampleU16: [UInt16] = [65535, 32768, 16384]
+    let scaledImg = try sampleU16.withUnsafeBytes { raw in
+        try RawLoader.unpackBitmap16(
+            width: 1,
+            height: 1,
+            colors: 3,
+            dataSize: raw.count,
+            rawBytes: raw.baseAddress!,
+            colorSpace: .linearDisplayP3,
+            scale: 2.5
+        )
+    }
+    #expect(abs(scaledImg.pixels[0] - 2.5) < 1e-4)
+    #expect(abs(scaledImg.pixels[1] - 1.25) < 1e-3)
+
+    // 3. If sampleiPhone.dng exists, verify LibRaw highlight headroom (.blend) recovers >1.0 highlights while keeping midtones aligned.
+    let sampleDNG = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("samples/sampleiPhone.dng")
+    if fm.fileExists(atPath: sampleDNG.path) {
+        let clipImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .clip)
+        let blendImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .blend)
+        #expect(clipImg.metadata.highlightMode == .clip)
+        #expect(blendImg.metadata.highlightMode == .blend)
+        var maxClip: Float = 0, maxBlend: Float = 0
+        for i in stride(from: 0, to: clipImg.pixels.count, by: 4) {
+            maxClip = max(maxClip, max(clipImg.pixels[i], max(clipImg.pixels[i + 1], clipImg.pixels[i + 2])))
+            maxBlend = max(maxBlend, max(blendImg.pixels[i], max(blendImg.pixels[i + 1], blendImg.pixels[i + 2])))
+        }
+        #expect(maxClip <= 1.0001)
+        #expect(maxBlend > 1.01, "Expected LibRaw .blend headroom > 1.0 on clipped highlights, got \(maxBlend)")
+    }
 }

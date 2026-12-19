@@ -54,6 +54,36 @@ CIE_Y_81 = np.array(
     dtype=np.float64,
 )
 
+# ISO 5-3 Status A spectral products (R, G, B) for print-paper integral density calibration.
+_STATUS_A_LOG10 = [
+    {599: 2.298, 600: 2.568, 610: 4.638, 620: 5.000, 630: 4.871, 640: 4.604, 650: 4.286, 660: 3.900, 670: 3.551, 680: 3.165, 690: 2.776, 700: 2.383, 710: 1.970, 720: 1.551, 730: 1.141, 740: 0.741, 750: 0.341, 751: 0.301},
+    {499: 1.430, 500: 1.650, 510: 3.822, 520: 4.782, 530: 5.000, 540: 4.906, 550: 4.644, 560: 4.221, 570: 3.609, 580: 2.766, 590: 1.579, 591: 1.409},
+    {419: 3.222, 420: 3.602, 430: 4.819, 440: 5.000, 450: 4.912, 460: 4.620, 470: 4.040, 480: 2.989, 490: 1.566, 500: 0.165, 501: 0.015},
+]
+
+
+def _build_status_filters(raw_log10: list[dict[int, float]]) -> np.ndarray:
+    rows = []
+    for table in raw_log10:
+        xs = np.array(sorted(table.keys()), dtype=np.float64)
+        ys = np.array([table[k] for k in xs], dtype=np.float64)
+        sl = (ys[1] - ys[0]) / (xs[1] - xs[0])
+        sr = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+        vals = np.empty(BAND_COUNT, dtype=np.float64)
+        for i, wl in enumerate(WAVELENGTHS):
+            if wl < xs[0]:
+                lv = ys[0] + sl * (wl - xs[0])
+            elif wl > xs[-1]:
+                lv = ys[-1] + sr * (wl - xs[-1])
+            else:
+                lv = float(np.interp(wl, xs, ys))
+            vals[i] = 10.0 ** max(lv, -30.0) if lv > -20.0 else 0.0
+        rows.append(vals / max(float(np.sum(vals)), 1e-12))
+    return np.stack(rows, axis=0)
+
+
+STATUS_A_81 = _build_status_filters(_STATUS_A_LOG10)
+
 # Generic C-41 CMY analytical dye shapes used only if a datasheet omits isolated `spectral_density`
 # and provides only composite `d_ref_sd` + `d_min_sd`.
 def _gaussian(x: np.ndarray, mu: float, sigma: float) -> np.ndarray:
@@ -370,7 +400,8 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         if fd.spectral_density and len(fd.spectral_density) >= 3 and all(fd.spectral_density[c] for c in range(3)):
             dyes = []
             for c in range(3):
-                d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=True)
+                # Preserve negative colored-coupler bleaching regions present in Kodak color negative datasheets.
+                d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=False)
                 pk = max(float(np.max(d_arr)), 1e-6)
                 dyes.append(np.round(d_arr / pk, 5).tolist())
             dye_density = dyes
@@ -483,7 +514,9 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
     else:
         dye_mat = GENERIC_CMY_BASIS.copy()
 
-    # Solve neutral print mid-gray density scale s so viewing luminance Y / Y_white == 0.18
+    # Solve neutral print mid-gray analytical dye scale s so viewing luminance Y / Y_white == 0.18,
+    # then convert that analytical concentration into its ISO 5-3 Status A net integral density
+    # before inverting the datasheet integral H&D curve for midGrayLogE.
     view_k = float(fd.projection_kelvin or 6500)
     enlarger_k = 3200.0
     view_w = planckian_spectrum(view_k) * CIE_Y_81
@@ -498,13 +531,20 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
             lo = mid
         else:
             hi = mid
-    neutral_net_d = 0.5 * (lo + hi)
+    neutral_c = 0.5 * (lo + hi)
+
+    # ISO 5-3 Status A integral net density corresponding to analytical concentration (neutral_c, neutral_c, neutral_c)
+    t_base = np.power(10.0, -np.maximum(base_arr, 0.0))
+    d_base_a = -np.log10(np.maximum(STATUS_A_81 @ t_base, 1e-12))
+    t_mid = np.power(10.0, -np.maximum(base_arr + neutral_c * (dye_mat[0] + dye_mat[1] + dye_mat[2]), 0.0))
+    d_mid_a = -np.log10(np.maximum(STATUS_A_81 @ t_mid, 1e-12))
+    neutral_net_status_a = np.maximum(d_mid_a - d_base_a, 0.0)
 
     mid_gray_log_e: list[float] = []
     for c in range(3):
         ys = np.array(hd_density[c], dtype=np.float64)
         xs = np.array(hd_log_e[c], dtype=np.float64)
-        target_y = float(ys[0]) + neutral_net_d
+        target_y = float(ys[0]) + float(neutral_net_status_a[c])
         mid_gray_log_e.append(round(float(np.interp(target_y, np.maximum.accumulate(ys), xs)), 4))
 
     paper_id = sanitize_id(fd.name)

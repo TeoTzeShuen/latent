@@ -34,6 +34,7 @@ private struct LoadedFramePayload: Sendable {
     let fullHeight: Int
     let proxyWidth: Int
     let proxyHeight: Int
+    let metadata: RawImageMetadata
     let beforeTex: SendableTexture
     let afterTex: SendableTexture
     let metrics: RenderMetrics
@@ -83,6 +84,8 @@ private actor RenderWorker {
         frameID: UUID,
         generation: UInt64,
         url: URL?,
+        decodeMode: RawDecodeMode,
+        highlightMode: RawHighlightMode,
         proxyMaxEdge: Int,
         initialOptions: RenderOptions
     ) throws -> LoadedFramePayload? {
@@ -91,7 +94,12 @@ private actor RenderWorker {
 
         let img: LinearImage
         if let url {
-            img = try RawLoader.load(url: url, colorSpace: .linearDisplayP3, useCameraWB: true)
+            img = try RawLoader.load(
+                url: url,
+                colorSpace: .linearDisplayP3,
+                decodeMode: decodeMode,
+                highlightMode: highlightMode
+            )
         } else {
             img = RawLoader.makeSyntheticChart(width: 1440, height: 960, colorSpace: .linearDisplayP3)
         }
@@ -111,6 +119,7 @@ private actor RenderWorker {
             fullHeight: img.height,
             proxyWidth: proxy.width,
             proxyHeight: proxy.height,
+            metadata: img.metadata,
             beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
             afterTex: SendableTexture(texture: afterTex),
             metrics: metrics
@@ -240,7 +249,8 @@ private actor RenderWorker {
 @Observable
 final class DarkroomViewModel {
     static let supportedRawExtensions: Set<String> = [
-        "dng", "arw", "cr3", "cr2", "nef", "nrw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff", "raw"
+        "dng", "arw", "cr3", "cr2", "nef", "nrw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff", "raw",
+        "exr", "tif", "tiff"
     ]
 
     // Metal / catalog
@@ -270,6 +280,7 @@ final class DarkroomViewModel {
     var lastMetrics: RenderMetrics?
     var activeProxySize: (width: Int, height: Int) = (0, 0)
     var activeFullSize: (width: Int, height: Int) = (0, 0)
+    var activeMetadata: RawImageMetadata = RawImageMetadata()
 
     // Viewport state
     var showRollSidebar: Bool = true
@@ -331,10 +342,25 @@ final class DarkroomViewModel {
     var readout: ReadoutMode = .scanner { didSet { onParameterChanged() } }
     var gauge: FilmGauge = .fullFrame35mm { didSet { onParameterChanged() } }
     var exposureEV: Float = 0.0 { didSet { onParameterChanged() } }
+    var decodeMode: RawDecodeMode = .cameraWB {
+        didSet {
+            if oldValue != decodeMode, let id = activeFrameID, activeFrame?.sourceURL != nil {
+                reloadActiveFrameForDecodeChange(id)
+            }
+        }
+    }
+    var highlightMode: RawHighlightMode = .clip {
+        didSet {
+            if oldValue != highlightMode, let id = activeFrameID, activeFrame?.sourceURL != nil {
+                reloadActiveFrameForDecodeChange(id)
+            }
+        }
+    }
     var useNativeWB: Bool = true {
         didSet {
             if useNativeWB, let s = activeStock {
                 manualKelvin = s.balancedKelvin
+                manualDuv = 0.0
             }
             onParameterChanged()
         }
@@ -344,6 +370,14 @@ final class DarkroomViewModel {
             if !useNativeWB { onParameterChanged() }
         }
     }
+    var manualDuv: Float = 0.0 {
+        didSet {
+            if !useNativeWB { onParameterChanged() }
+        }
+    }
+    var opticalFilter: OpticalFilter = .none { didSet { onParameterChanged() } }
+    /// Optical print viewing illuminant Kelvin (`nil` = paper default, Bradford-adapted to D65).
+    var viewingKelvin: Float? = nil { didSet { onParameterChanged() } }
     var scanContrast: Float = 1.0 { didSet { onParameterChanged() } }
     var halationScale: Float = 1.0 { didSet { onParameterChanged() } }
     var enableDIR: Bool = true { didSet { onParameterChanged() } }
@@ -546,12 +580,16 @@ final class DarkroomViewModel {
         if let wb = recipe.whiteBalanceKelvin {
             useNativeWB = false
             manualKelvin = wb
+            manualDuv = recipe.whiteBalanceDuv ?? 0.0
         } else {
             useNativeWB = true
+            manualDuv = 0.0
             if let s = activeStock {
                 manualKelvin = s.balancedKelvin
             }
         }
+        opticalFilter = recipe.opticalFilter ?? .none
+        viewingKelvin = recipe.viewingKelvin
         scanContrast = recipe.scanContrast
         halationScale = recipe.halationScale
         enableDIR = recipe.enableDIR
@@ -597,6 +635,9 @@ final class DarkroomViewModel {
             gauge: gauge,
             exposureEV: exposureEV,
             whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
+            whiteBalanceDuv: useNativeWB ? nil : (abs(manualDuv) > 1e-5 ? manualDuv : nil),
+            opticalFilter: opticalFilter == .none ? nil : opticalFilter,
+            viewingKelvin: viewingKelvin,
             scanContrast: scanContrast,
             halationScale: halationScale,
             enableDIR: enableDIR,
@@ -661,6 +702,9 @@ final class DarkroomViewModel {
             readout: readout,
             exposureEV: exposureEV,
             whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
+            whiteBalanceDuv: useNativeWB ? nil : (abs(manualDuv) > 1e-5 ? manualDuv : nil),
+            opticalFilter: opticalFilter,
+            viewingKelvin: viewingKelvin,
             halationScale: halationScale,
             gauge: gauge,
             enableDIR: enableDIR,
@@ -813,6 +857,32 @@ final class DarkroomViewModel {
         }
     }
 
+    func applyRawAmbientWB() {
+        guard let cct = activeMetadata.asShotKelvin else { return }
+        suppressParameterRender = true
+        useNativeWB = false
+        manualKelvin = min(max(cct, 2400.0), 10000.0)
+        manualDuv = min(max(activeMetadata.asShotDuv ?? 0.0, -0.015), 0.015)
+        suppressParameterRender = false
+        onParameterChanged()
+    }
+
+    private func reloadActiveFrameForDecodeChange(_ frameID: UUID) {
+        guard worker != nil else { return }
+        cancelDevelop()
+        showingFullRes = false
+        isLoadingFrame = true
+        errorMessage = nil
+        statusNotice = nil
+        loadGeneration &+= 1
+        pendingLoadFrameID = frameID
+        guard !isLoadingLoopActive else { return }
+        isLoadingLoopActive = true
+        Task {
+            await runFrameLoadLoop()
+        }
+    }
+
     func selectFrame(_ frameID: UUID) {
         guard worker != nil, frames.contains(where: { $0.id == frameID }) else { return }
         cancelDevelop()
@@ -849,12 +919,16 @@ final class DarkroomViewModel {
 
             let url = frames[idx].sourceURL
             let opts = currentPreviewOptions
+            let mode = decodeMode
+            let hlMode = highlightMode
             let gen = loadGeneration
             do {
                 guard let payload = try await worker.loadFrame(
                     frameID: frameID,
                     generation: gen,
                     url: url,
+                    decodeMode: mode,
+                    highlightMode: hlMode,
                     proxyMaxEdge: 1400,
                     initialOptions: opts
                 ) else {
@@ -870,6 +944,7 @@ final class DarkroomViewModel {
                 }
                 self.activeFullSize = (payload.fullWidth, payload.fullHeight)
                 self.activeProxySize = (payload.proxyWidth, payload.proxyHeight)
+                self.activeMetadata = payload.metadata
                 self.displayedBeforeTexture = payload.beforeTex
                 self.displayedAfterTexture = payload.afterTex
                 self.lastMetrics = payload.metrics
@@ -896,7 +971,7 @@ final class DarkroomViewModel {
 
     func presentOpenPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Open Camera RAW"
+        panel.title = "Open Camera RAW or HDR (EXR / Float TIFF)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true

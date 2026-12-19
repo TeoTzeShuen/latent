@@ -146,6 +146,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
                 <string>com.fuji.raw-image</string>
                 <string>com.olympus.raw-image</string>
                 <string>com.panasonic.rw2-raw-image</string>
+                <string>com.ilm.openexr-image</string>
+                <string>public.tiff</string>
             </array>
         </dict>
     </array>

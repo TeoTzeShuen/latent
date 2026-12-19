@@ -779,6 +779,25 @@ private struct InspectorSidebar: View {
                     .frame(width: 165)
                 }
 
+                if case .print = model.readout {
+                    HStack {
+                        Text("Viewing Light")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("Viewing Light", selection: $model.viewingKelvin) {
+                            Text("Paper Default").tag(Optional<Float>.none)
+                            Divider()
+                            Text("D65 (6500K)").tag(Optional<Float>.some(6500))
+                            Text("D55 (5500K)").tag(Optional<Float>.some(5500))
+                            Text("D50 (5000K)").tag(Optional<Float>.some(5000))
+                            Text("Gallery (3200K)").tag(Optional<Float>.some(3200))
+                        }
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
+                }
+
                 Picker("Gauge", selection: $model.gauge) {
                     Text("Half").tag(FilmGauge.halfFrame)
                     Text("35mm").tag(FilmGauge.fullFrame35mm)
@@ -803,7 +822,76 @@ private struct InspectorSidebar: View {
                     defaultValue: 0.0
                 )
 
-                Toggle("Native Stock Balance (\(Int(model.activeStock?.balancedKelvin ?? 5500))K)", isOn: $model.useNativeWB)
+                if model.activeFrame?.sourceURL != nil {
+                    if model.activeMetadata.isFloatHDRSource {
+                        HStack(spacing: 6) {
+                            Text("FLOAT HDR")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(DarkroomTheme.amber, in: RoundedRectangle(cornerRadius: 3))
+                            if let peak = model.activeMetadata.peakLinearValue {
+                                Text(String(format: "Peak %.2f (%.1f EV)", peak, log2(max(peak, 0.01) / 0.18)))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    } else {
+                        HStack {
+                            Text("RAW WB")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("RAW WB", selection: $model.decodeMode) {
+                                Text("Camera").tag(RawDecodeMode.cameraWB)
+                                Text("Ambient").tag(RawDecodeMode.physicalAmbient)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
+
+                        HStack {
+                            Text("Highlights")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Highlights", selection: $model.highlightMode) {
+                                ForEach(RawHighlightMode.allCases, id: \.self) { m in
+                                    Text(m.displayName).tag(m)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 150)
+                        }
+                    }
+
+                    if let cct = model.activeMetadata.asShotKelvin {
+                        HStack(spacing: 6) {
+                            let duvStr = model.activeMetadata.asShotDuv.map { String(format: " Δuv %+.4f", $0) } ?? ""
+                            Text("Ambient \(Int(cct.rounded()))K\(duvStr)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            if model.decodeMode != .physicalAmbient {
+                                Button("Apply") {
+                                    model.applyRawAmbientWB()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .help("Set Scene Light to the camera's extracted ambient CCT and Δuv")
+                            }
+                        }
+                    }
+                }
+
+                let wbLabel = (model.decodeMode == .physicalAmbient && model.activeFrame?.sourceURL != nil)
+                    ? "Auto Ambient Reference (D65)"
+                    : "Native Stock Balance (\(Int(model.activeStock?.balancedKelvin ?? 5500))K)"
+                Toggle(wbLabel, isOn: $model.useNativeWB)
                     .font(.caption)
                     .tint(DarkroomTheme.amber)
 
@@ -812,10 +900,33 @@ private struct InspectorSidebar: View {
                         label: "Scene Light",
                         valueText: "\(Int(model.manualKelvin)) K",
                         value: $model.manualKelvin,
-                        range: 2400...8500,
+                        range: 2400...10000,
                         step: 50,
                         defaultValue: model.activeStock?.balancedKelvin ?? 5500
                     )
+
+                    SliderRow(
+                        label: "Tint (Δuv)",
+                        valueText: String(format: "%+.4f", model.manualDuv),
+                        value: $model.manualDuv,
+                        range: -0.015...0.015,
+                        step: 0.0005,
+                        defaultValue: 0.0
+                    )
+                }
+
+                HStack {
+                    Text("Lens Filter")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Lens Filter", selection: $model.opticalFilter) {
+                        ForEach(OpticalFilter.allCases, id: \.self) { f in
+                            Text(f.displayName).tag(f)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 165)
                 }
 
                 if model.readout.isScannerLike {

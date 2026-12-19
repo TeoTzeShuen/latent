@@ -5,6 +5,44 @@ public enum FilmKind: String, Codable, Sendable {
     case bwNegative
 }
 
+/// Physical on-lens color-conversion / light-balancing optical filter baked spectrally into `sensWeighted[81]`.
+public enum OpticalFilter: String, Codable, Sendable, CaseIterable {
+    case none = "none"
+    /// Kodak Wratten 85B amber conversion filter (+131 mireds: 5500 K daylight -> 3200 K tungsten).
+    case wratten85B = "85b"
+    /// Kodak Wratten 85 amber conversion filter (+112 mireds: 5500 K daylight -> 3400 K tungsten).
+    case wratten85 = "85"
+    /// Kodak Wratten 80A deep blue conversion filter (-131 mireds: 3200 K tungsten -> 5500 K daylight).
+    case wratten80A = "80a"
+    /// Kodak Wratten 81EF warming light-balancing filter (+52 mireds).
+    case wratten81EF = "81ef"
+    /// Kodak Wratten 82C cooling light-balancing filter (-45 mireds).
+    case wratten82C = "82c"
+
+    public var displayName: String {
+        switch self {
+        case .none: return "None"
+        case .wratten85B: return "Wratten 85B (Day→3200K)"
+        case .wratten85: return "Wratten 85 (Day→3400K)"
+        case .wratten80A: return "Wratten 80A (3200K→Day)"
+        case .wratten81EF: return "Wratten 81EF (Warm)"
+        case .wratten82C: return "Wratten 82C (Cool)"
+        }
+    }
+
+    /// Physical mired (MK^-1) color-temperature shift (+ warms / reduces K, - cools / raises K).
+    public var miredShift: Double {
+        switch self {
+        case .none: return 0.0
+        case .wratten85B: return 131.0
+        case .wratten85: return 112.0
+        case .wratten80A: return -131.0
+        case .wratten81EF: return 52.0
+        case .wratten82C: return -45.0
+        }
+    }
+}
+
 public enum FilmGauge: String, Codable, Sendable, CaseIterable {
     case halfFrame = "half"
     case fullFrame35mm = "35mm"
@@ -393,6 +431,208 @@ public enum FilmStockLibrary {
             }
         }
         return BakedHDTable(resolution: resolution, minLogE: minX, maxLogE: maxX, values: values, dMin: dMin, dMax: dMax)
+    }
+
+    /// Converts an integral Status M / Status A H&D table into analytical dye concentrations `(c_C, c_M, c_Y)`
+    /// above base (`dMin = [0, 0, 0]`) so re-measuring `D_base(λ) + c_C D_C(λ) + c_M D_M(λ) + c_Y D_Y(λ)` through
+    /// `statusFilters` reproduces the datasheet net integral H&D curves without double-counting secondary dye absorptions.
+    /// Returns `rawTable` unchanged for degenerate or zero-dye profiles.
+    public static func bakeAnalyticalHD(
+        rawTable: BakedHDTable,
+        baseDensity: [Float],
+        dyeDensity: [[Float]],
+        statusFilters: [[Float]]
+    ) -> BakedHDTable {
+        let bands = Spectral.bandCount
+        guard baseDensity.count == bands,
+              dyeDensity.count == 3, dyeDensity.allSatisfy({ $0.count == bands }),
+              statusFilters.count == 3, statusFilters.allSatisfy({ $0.count == bands }) else {
+            return rawTable
+        }
+
+        let baseD = baseDensity.map { Double($0) }
+        let dyeD = dyeDensity.map { $0.map { Double($0) } }
+        let filtD = statusFilters.map { $0.map { Double($0) } }
+
+        // Baseline integral status density at c = (0, 0, 0) and Jacobian validity check.
+        var tBase = [Double](repeating: 0.0, count: bands)
+        var sBase = SIMD3<Double>(repeating: 0.0)
+        for i in 0..<bands {
+            let t = pow(10.0, -max(baseD[i], 0.0))
+            tBase[i] = t
+            sBase.x += filtD[0][i] * t
+            sBase.y += filtD[1][i] * t
+            sBase.z += filtD[2][i] * t
+        }
+        guard sBase.x > 1e-12 && sBase.y > 1e-12 && sBase.z > 1e-12 else {
+            return rawTable
+        }
+        let dBaseStatus = SIMD3<Double>(-log10(sBase.x), -log10(sBase.y), -log10(sBase.z))
+
+        // Verify the 3x3 dye matrix is well-conditioned under statusFilters (skips neutralPlaceholder / monochrome).
+        var j0 = [Double](repeating: 0.0, count: 9)
+        for k in 0..<3 {
+            let invS = 1.0 / sBase[k]
+            for j in 0..<3 {
+                var sum = 0.0
+                for i in 0..<bands {
+                    sum += filtD[k][i] * tBase[i] * dyeD[j][i]
+                }
+                j0[k * 3 + j] = sum * invS
+            }
+        }
+        let det0 = det3x3(j0)
+        guard det0.isFinite && abs(det0) > 1e-6 && j0[0] > 0.05 && j0[4] > 0.05 && j0[8] > 0.05 else {
+            return rawTable
+        }
+
+        let res = rawTable.resolution
+        var values = [Float](repeating: 0.0, count: 3 * res)
+        var prevC = SIMD3<Double>(repeating: 0.0)
+        var dMax = [Float](repeating: 0.0, count: 3)
+
+        for idx in 0..<res {
+            let targetNet = SIMD3<Double>(
+                max(0.0, Double(rawTable.values[0 * res + idx] - rawTable.dMin[0])),
+                max(0.0, Double(rawTable.values[1 * res + idx] - rawTable.dMin[1])),
+                max(0.0, Double(rawTable.values[2 * res + idx] - rawTable.dMin[2]))
+            )
+            if max(targetNet.x, max(targetNet.y, targetNet.z)) < 1e-9 {
+                prevC = .zero
+                continue
+            }
+
+            let targetAbs = dBaseStatus + targetNet
+            var c = prevC
+            var jac = [Double](repeating: 0.0, count: 9)
+
+            for _ in 0..<18 {
+                var s = SIMD3<Double>(repeating: 0.0)
+                for k in 0..<9 { jac[k] = 0.0 }
+                for i in 0..<bands {
+                    let d = baseD[i] + c.x * dyeD[0][i] + c.y * dyeD[1][i] + c.z * dyeD[2][i]
+                    let active = d > 0.0 ? 1.0 : 0.0
+                    let t = pow(10.0, -max(d, 0.0))
+                    let ta = t * active
+                    let w0 = filtD[0][i], w1 = filtD[1][i], w2 = filtD[2][i]
+                    s.x += w0 * t
+                    s.y += w1 * t
+                    s.z += w2 * t
+                    if ta > 0.0 {
+                        let d0 = dyeD[0][i], d1 = dyeD[1][i], d2 = dyeD[2][i]
+                        jac[0] += w0 * ta * d0; jac[1] += w0 * ta * d1; jac[2] += w0 * ta * d2
+                        jac[3] += w1 * ta * d0; jac[4] += w1 * ta * d1; jac[5] += w1 * ta * d2
+                        jac[6] += w2 * ta * d0; jac[7] += w2 * ta * d1; jac[8] += w2 * ta * d2
+                    }
+                }
+                s = SIMD3<Double>(max(s.x, 1e-15), max(s.y, 1e-15), max(s.z, 1e-15))
+                let f = SIMD3<Double>(-log10(s.x), -log10(s.y), -log10(s.z)) - targetAbs
+                if max(abs(f.x), max(abs(f.y), abs(f.z))) < 1e-8 {
+                    break
+                }
+                for k in 0..<3 {
+                    let invS = 1.0 / s[k]
+                    jac[k * 3 + 0] *= invS
+                    jac[k * 3 + 1] *= invS
+                    jac[k * 3 + 2] *= invS
+                }
+
+                // Active-set projection for non-negative dye concentrations: if a channel is at 0 and
+                // residual f[k] > 0 (neighboring dye cross-talk already exceeds target), hold c[k] == 0
+                // and solve accurately on the remaining free channels.
+                var freeMask = (true, true, true)
+                let fullStep = solve3x3(jac, f)
+                if c.x <= 1e-12 && fullStep.x > 0 { freeMask.0 = false }
+                if c.y <= 1e-12 && fullStep.y > 0 { freeMask.1 = false }
+                if c.z <= 1e-12 && fullStep.z > 0 { freeMask.2 = false }
+
+                let step: SIMD3<Double>
+                if freeMask.0 && freeMask.1 && freeMask.2 {
+                    step = fullStep
+                } else {
+                    step = solveActiveSet3x3(jac, f, free: freeMask)
+                }
+
+                if !(step.x.isFinite && step.y.isFinite && step.z.isFinite) {
+                    break
+                }
+                let nextC = SIMD3<Double>(
+                    max(0.0, c.x - step.x),
+                    max(0.0, c.y - step.y),
+                    max(0.0, c.z - step.z)
+                )
+                let delta = max(abs(nextC.x - c.x), max(abs(nextC.y - c.y), abs(nextC.z - c.z)))
+                c = nextC
+                if delta < 1e-9 {
+                    break
+                }
+            }
+
+            // Guarantee non-decreasing monotone analytical dye concentrations across the curve.
+            c = SIMD3<Double>(max(c.x, prevC.x), max(c.y, prevC.y), max(c.z, prevC.z))
+            prevC = c
+            values[0 * res + idx] = Float(c.x)
+            values[1 * res + idx] = Float(c.y)
+            values[2 * res + idx] = Float(c.z)
+            dMax[0] = max(dMax[0], Float(c.x))
+            dMax[1] = max(dMax[1], Float(c.y))
+            dMax[2] = max(dMax[2], Float(c.z))
+        }
+
+        return BakedHDTable(
+            resolution: res,
+            minLogE: rawTable.minLogE,
+            maxLogE: rawTable.maxLogE,
+            values: values,
+            dMin: [0.0, 0.0, 0.0],
+            dMax: dMax
+        )
+    }
+
+    private static func det3x3(_ m: [Double]) -> Double {
+        m[0] * (m[4] * m[8] - m[5] * m[7])
+            - m[1] * (m[3] * m[8] - m[5] * m[6])
+            + m[2] * (m[3] * m[7] - m[4] * m[6])
+    }
+
+    private static func solve3x3(_ m: [Double], _ b: SIMD3<Double>) -> SIMD3<Double> {
+        let det = det3x3(m)
+        guard abs(det) > 1e-12 else {
+            return SIMD3<Double>(
+                m[0] > 1e-9 ? b.x / m[0] : 0.0,
+                m[4] > 1e-9 ? b.y / m[4] : 0.0,
+                m[8] > 1e-9 ? b.z / m[8] : 0.0
+            )
+        }
+        let invDet = 1.0 / det
+        let c00 = (m[4] * m[8] - m[5] * m[7]) * invDet
+        let c01 = (m[2] * m[7] - m[1] * m[8]) * invDet
+        let c02 = (m[1] * m[5] - m[2] * m[4]) * invDet
+        let c10 = (m[5] * m[6] - m[3] * m[8]) * invDet
+        let c11 = (m[0] * m[8] - m[2] * m[6]) * invDet
+        let c12 = (m[2] * m[3] - m[0] * m[5]) * invDet
+        let c20 = (m[3] * m[7] - m[4] * m[6]) * invDet
+        let c21 = (m[1] * m[6] - m[0] * m[7]) * invDet
+        let c22 = (m[0] * m[4] - m[1] * m[3]) * invDet
+        return SIMD3<Double>(
+            c00 * b.x + c01 * b.y + c02 * b.z,
+            c10 * b.x + c11 * b.y + c12 * b.z,
+            c20 * b.x + c21 * b.y + c22 * b.z
+        )
+    }
+
+    private static func solveActiveSet3x3(_ m: [Double], _ b: SIMD3<Double>, free: (Bool, Bool, Bool)) -> SIMD3<Double> {
+        let flags = [free.0, free.1, free.2]
+        var mod = m
+        var rhs = b
+        for k in 0..<3 where !flags[k] {
+            for j in 0..<3 {
+                mod[k * 3 + j] = (j == k) ? 1.0 : 0.0
+                mod[j * 3 + k] = (j == k) ? 1.0 : 0.0
+            }
+            rhs[k] = 0.0
+        }
+        return solve3x3(mod, rhs)
     }
 
     static func computeDIRShiftedKnots(

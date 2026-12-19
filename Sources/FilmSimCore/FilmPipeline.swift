@@ -12,8 +12,14 @@ public struct RenderOptions: Sendable, Equatable {
     public var stockID: String
     public var readout: ReadoutMode
     public var exposureEV: Float
-    /// Scene illuminant Kelvin; `nil` matches the film stock's native `balancedKelvin` (neutral balance).
+    /// Scene illuminant Kelvin; `nil` matches the film stock's native `balancedKelvin` (or D65 when input was decoded in `.physicalAmbient`).
     public var whiteBalanceKelvin: Float?
+    /// Scene illuminant CIE 1960 Δuv tint offset (+ greenish, - magenta); `nil` uses the canonical Planckian/D-series locus.
+    public var whiteBalanceDuv: Float?
+    /// Physical on-lens color-conversion / light-balancing filter (baked spectrally into `sensWeighted`, 0 ms GPU).
+    public var opticalFilter: OpticalFilter
+    /// Optical print viewing illuminant Kelvin; `nil` uses the print paper's `viewingKelvin`.
+    public var viewingKelvin: Float?
     public var halationScale: Float
     public var gauge: FilmGauge
     public var enableDIR: Bool
@@ -27,6 +33,9 @@ public struct RenderOptions: Sendable, Equatable {
         readout: ReadoutMode = .scanner,
         exposureEV: Float = 0.0,
         whiteBalanceKelvin: Float? = nil,
+        whiteBalanceDuv: Float? = nil,
+        opticalFilter: OpticalFilter = .none,
+        viewingKelvin: Float? = nil,
         halationScale: Float = 1.0,
         gauge: FilmGauge = .fullFrame35mm,
         enableDIR: Bool = true,
@@ -39,6 +48,9 @@ public struct RenderOptions: Sendable, Equatable {
         self.readout = readout
         self.exposureEV = exposureEV
         self.whiteBalanceKelvin = whiteBalanceKelvin
+        self.whiteBalanceDuv = whiteBalanceDuv
+        self.opticalFilter = opticalFilter
+        self.viewingKelvin = viewingKelvin
         self.halationScale = halationScale
         self.gauge = gauge
         self.enableDIR = enableDIR
@@ -90,7 +102,7 @@ private struct SpectralExposeUniforms {
     var calGain: SIMD4<Float>
     var isBW: UInt32
     var lutRes: UInt32
-    var pad0: UInt32 = 0
+    var exposureGain: Float
     var pad1: UInt32 = 0
     var halfSensSum: SIMD4<Float>
 }
@@ -105,6 +117,7 @@ private struct BlurUniforms {
 private struct CombineOpticsUniforms {
     var halationStrength: SIMD4<Float>
     var bounceWeights: SIMD4<Float>
+    var invHaloGridSize: SIMD4<Float>
 }
 
 private struct HDUniforms {
@@ -409,7 +422,8 @@ public final class FilmPipeline: @unchecked Sendable {
             inputTex: inTex,
             colorSpace: input.colorSpace,
             prepared: prepared,
-            options: options
+            options: options,
+            ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient
         )
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
@@ -486,7 +500,8 @@ public final class FilmPipeline: @unchecked Sendable {
             inputTex: inTex,
             colorSpace: input.colorSpace,
             prepared: prepared,
-            options: options
+            options: options,
+            ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient
         )
         let (microDensityTex, microMs, crystalsInPatch, microCmdCount) = try runMicroscopePass(
             macroDensityTex: macroDensityTex,
@@ -904,7 +919,18 @@ public final class FilmPipeline: @unchecked Sendable {
             isOpticalPrint = false
         }
 
-        let rawHD = FilmStockLibrary.bakeHD(logE: stock.hdLogE, density: stock.hdDensity, resolution: 512)
+        let integralRawHD = FilmStockLibrary.bakeHD(logE: stock.hdLogE, density: stock.hdDensity, resolution: 512)
+        let rawHD: BakedHDTable
+        if stock.kind == .bwNegative {
+            rawHD = integralRawHD
+        } else {
+            rawHD = FilmStockLibrary.bakeAnalyticalHD(
+                rawTable: integralRawHD,
+                baseDensity: stock.baseDensity,
+                dyeDensity: stock.dyeDensity,
+                statusFilters: Spectral.statusMFilters()
+            )
+        }
         let precompHD = options.enableDIR
             ? FilmStockLibrary.bakeDIRPrecompensatedHD(rawTable: rawHD, dirMatrix: stock.dirCouplers.matrix)
             : rawHD
@@ -921,7 +947,8 @@ public final class FilmPipeline: @unchecked Sendable {
 
         let scanFilters = Spectral.scannerFilterSpectra()
         let enlargerLamp = Spectral.illuminantSpectrum(kelvin: printPaper.enlargerKelvin)
-        let viewLamp = Spectral.illuminantSpectrum(kelvin: printPaper.viewingKelvin)
+        let effectiveViewingKelvin = isOpticalPrint ? (options.viewingKelvin ?? printPaper.viewingKelvin) : 6500.0
+        let viewLamp = Spectral.illuminantSpectrum(kelvin: effectiveViewingKelvin)
 
         var filterOrPrintSens = [SIMD4<Float>](repeating: .zero, count: Spectral.bandCount)
         var printBaseDye = [SIMD4<Float>](repeating: .zero, count: Spectral.bandCount)
@@ -1011,7 +1038,15 @@ public final class FilmPipeline: @unchecked Sendable {
         }
         scanGamma = simd_max(scanGamma, SIMD3<Float>(repeating: 0.25))
 
-        let printHD = FilmStockLibrary.bakeHD(logE: printPaper.hdLogE, density: printPaper.hdDensity, resolution: 512)
+        let integralPrintHD = FilmStockLibrary.bakeHD(logE: printPaper.hdLogE, density: printPaper.hdDensity, resolution: 512)
+        let printHD = isOpticalPrint
+            ? FilmStockLibrary.bakeAnalyticalHD(
+                rawTable: integralPrintHD,
+                baseDensity: printPaper.baseDensity,
+                dyeDensity: printPaper.dyeDensity,
+                statusFilters: Spectral.statusAFilters()
+            )
+            : integralPrintHD
         var enlargerBal = SIMD3<Float>(repeating: 1.0)
         for ch in 0..<3 {
             let targetEp = powf(10.0, printPaper.midGrayLogE[ch])
@@ -1024,7 +1059,10 @@ public final class FilmPipeline: @unchecked Sendable {
         }
         let paperWhiteNorm: Float = paperWhiteY > 1e-6 ? (1.0 / paperWhiteY) : 1.0
 
-        let xyzToWork = Spectral.xyzToWorkingMatrix(colorSpace)
+        let viewWhite = Spectral.whitePointXYZ(spectrum: viewLamp)
+        let d65White = Spectral.whitePointXYZ(spectrum: SpectralTables.cieD65)
+        let catMatrix = Spectral.bradfordAdaptationMatrix(from: viewWhite, to: d65White)
+        let xyzToWork = Spectral.matMul3(Spectral.xyzToWorkingMatrix(colorSpace), catMatrix)
         let modeCode: UInt32
         switch options.readout {
         case .scanner: modeCode = 0
@@ -1075,20 +1113,36 @@ public final class FilmPipeline: @unchecked Sendable {
         inputTex: MTLTexture,
         colorSpace: WorkingColorSpace,
         prepared: PreparedStock,
-        options: RenderOptions
+        options: RenderOptions,
+        ambientReferenceD65: Bool = false
     ) throws -> (texture: MTLTexture, gpuMs: Double) {
         let stock = prepared.stock
         let isBW: UInt32 = (stock.kind == .bwNegative) ? 1 : 0
         let w = inputTex.width
         let h = inputTex.height
-        let qW = max(1, (w + 3) / 4)
-        let qH = max(1, (h + 3) / 4)
 
         let balIlluminant = Spectral.illuminantSpectrum(kelvin: stock.balancedKelvin)
-        let sceneKelvin = options.whiteBalanceKelvin ?? stock.balancedKelvin
-        let sceneIlluminant = Spectral.illuminantSpectrum(kelvin: sceneKelvin)
+        let sceneKelvin = options.whiteBalanceKelvin ?? (ambientReferenceD65 ? 6500.0 : stock.balancedKelvin)
+        var sceneIlluminant = Spectral.illuminantSpectrum(kelvin: sceneKelvin, duv: options.whiteBalanceDuv)
+        if options.opticalFilter != .none {
+            let filterTrans = Spectral.opticalFilterTransmittance(options.opticalFilter)
+            var rawY = 0.0
+            var filtY = 0.0
+            for i in 0..<Spectral.bandCount {
+                let l = Double(sceneIlluminant[i])
+                let cy = Double(SpectralTables.cieY[i])
+                rawY += l * cy
+                filtY += l * Double(filterTrans[i]) * cy
+            }
+            // TTL exposure-compensated photopic normalization so filter shifts color temperature without plunging exposure.
+            let ttlGain = filtY > 1e-12 ? Float(rawY / filtY) : 1.0
+            for i in 0..<Spectral.bandCount {
+                sceneIlluminant[i] *= filterTrans[i] * ttlGain
+            }
+        }
 
-        var calGain = SIMD3<Float>(repeating: 1.0)
+        let baseTrans = Spectral.baseTransmittanceSpectrum(kind: stock.kind)
+        var calGain = SIMD4<Float>(repeating: 1.0)
         for ch in 0..<3 {
             var neutralIntegral: Float = 0.0
             for i in 0..<Spectral.bandCount {
@@ -1096,6 +1150,11 @@ public final class FilmPipeline: @unchecked Sendable {
             }
             calGain[ch] = 1.0 / max(neutralIntegral, 1e-10)
         }
+        var neutralBaseIntegral: Float = 0.0
+        for i in 0..<Spectral.bandCount {
+            neutralBaseIntegral += 0.18 * balIlluminant[i] * baseTrans[i]
+        }
+        calGain.w = 1.0 / max(neutralBaseIntegral, 1e-10)
 
         var sensWeighted = [SIMD4<Float>](repeating: .zero, count: Spectral.bandCount)
         for i in 0..<Spectral.bandCount {
@@ -1104,7 +1163,7 @@ public final class FilmPipeline: @unchecked Sendable {
                 l * stock.sensitivity[0][i],
                 l * stock.sensitivity[1][i],
                 l * stock.sensitivity[2][i],
-                0.0
+                l * baseTrans[i]
             )
         }
 
@@ -1137,9 +1196,10 @@ public final class FilmPipeline: @unchecked Sendable {
             toP3Row0: SIMD4<Float>(toP3[0], toP3[1], toP3[2], 0),
             toP3Row1: SIMD4<Float>(toP3[3], toP3[4], toP3[5], 0),
             toP3Row2: SIMD4<Float>(toP3[6], toP3[7], toP3[8], 0),
-            calGain: SIMD4<Float>(calGain.x, calGain.y, calGain.z, powf(2.0, options.exposureEV)),
+            calGain: calGain,
             isBW: isBW,
             lutRes: UInt32(SpectralTables.rgb2SpecResolution),
+            exposureGain: powf(2.0, options.exposureEV),
             halfSensSum: 0.5 * sensWeighted.reduce(SIMD4<Float>.zero, +)
         )
         enc.setComputePipelineState(spectralExposePSO)
@@ -1152,33 +1212,57 @@ public final class FilmPipeline: @unchecked Sendable {
         }
         dispatch2D(encoder: enc, pso: spectralExposePSO, width: w, height: h)
 
-        // Pass 2: Turbidity MTF + Halation
+        // Pass 2: Turbidity MTF + Halation (multi-octave pyramid when sigma is very large on high-MP frames)
         let mtfTex = encodeSeparableBlur(encoder: enc, src: expRawTex, tmp: scratchTexA, dst: scratchTexB, sigmaPx: mtfSigmaPx, width: w, height: h)
-        // Quarter-res halation textures are only allocated when halation is active.
+        // Halation pyramid textures are only allocated when halation is active.
         var haloTex1 = dummyHaloTex, haloTex2 = dummyHaloTex, haloTex3 = dummyHaloTex
+        var invHaloGridSize = SIMD4<Float>(0, 0, 0, 0)
         if useHalation {
-            let qBase = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qTemp = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo1 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo2 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
-            let qHalo3 = try makeTexture(width: qW, height: qH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            var curTex = expRawTex
+            var curW = w
+            var curH = h
+            var haloScale: Float = 1.0
+            var haloSigma = stock.optics.halationRadiusMm * pxPerMm
 
-            enc.setComputePipelineState(downsample4xPSO)
-            enc.setTexture(expRawTex, index: 0)
-            enc.setTexture(qBase, index: 1)
-            dispatch2D(encoder: enc, pso: downsample4xPSO, width: qW, height: qH)
+            // Always downsample at least 4x (matching standard quarter-res halation); add extra 4x pyramid
+            // octaves whenever sigma at the current level would exceed 32 px so huge radii on 42–100 MP
+            // frames stay fast and completely uncapped without kernel truncation.
+            repeat {
+                let nextW = max(1, (curW + 3) / 4)
+                let nextH = max(1, (curH + 3) / 4)
+                let nextTex = try makeTexture(width: nextW, height: nextH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+                enc.setComputePipelineState(downsample4xPSO)
+                enc.setTexture(curTex, index: 0)
+                enc.setTexture(nextTex, index: 1)
+                dispatch2D(encoder: enc, pso: downsample4xPSO, width: nextW, height: nextH)
+                curTex = nextTex
+                curW = nextW
+                curH = nextH
+                haloScale *= 4.0
+                haloSigma *= 0.25
+            } while haloSigma > 32.0 && curW > 4 && curH > 4
 
-            // Bounces at sigma, sqrt(2)*sigma, sqrt(3)*sigma. For sigma >= 1 px the sampled Gaussian obeys the
-            // semigroup identity G_a * G_b == G_sqrt(a^2+b^2) to within ~exp(-2*pi^2*sigma^2), so each bounce is
-            // the previous one blurred again by sigma. Below 1 px that identity breaks down, so blur directly.
-            haloTex1 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
-            if haloBaseSigmaQPx >= 1.0 {
-                haloTex2 = encodeSeparableBlur(encoder: enc, src: haloTex1, tmp: qTemp, dst: qHalo2, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
-                haloTex3 = encodeSeparableBlur(encoder: enc, src: haloTex2, tmp: qTemp, dst: qHalo3, sigmaPx: haloBaseSigmaQPx, width: qW, height: qH)
+            let qBase = curTex
+            let qTemp = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo1 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo2 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+            let qHalo3 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
+
+            // Bounces at sigma, sqrt(2)*sigma, sqrt(3)*sigma via Gaussian semigroup cascade for sigma >= 1 px.
+            haloTex1 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo1, sigmaPx: haloSigma, width: curW, height: curH)
+            if haloSigma >= 1.0 {
+                haloTex2 = encodeSeparableBlur(encoder: enc, src: haloTex1, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma, width: curW, height: curH)
+                haloTex3 = encodeSeparableBlur(encoder: enc, src: haloTex2, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma, width: curW, height: curH)
             } else {
-                haloTex2 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloBaseSigmaQPx * sqrtf(2.0), width: qW, height: qH)
-                haloTex3 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloBaseSigmaQPx * sqrtf(3.0), width: qW, height: qH)
+                haloTex2 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo2, sigmaPx: haloSigma * sqrtf(2.0), width: curW, height: curH)
+                haloTex3 = encodeSeparableBlur(encoder: enc, src: qBase, tmp: qTemp, dst: qHalo3, sigmaPx: haloSigma * sqrtf(3.0), width: curW, height: curH)
             }
+            invHaloGridSize = SIMD4<Float>(
+                1.0 / (Float(curW) * haloScale),
+                1.0 / (Float(curH) * haloScale),
+                0.0,
+                0.0
+            )
         }
 
         let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
@@ -1186,7 +1270,8 @@ public final class FilmPipeline: @unchecked Sendable {
         let bSum = b0 + b1 + b2
         var combU = CombineOpticsUniforms(
             halationStrength: SIMD4<Float>(haloStr.x, haloStr.y, haloStr.z, stock.optics.mtfScatterWeight),
-            bounceWeights: SIMD4<Float>(b0 / bSum, b1 / bSum, b2 / bSum, useHalation ? 1.0 : 0.0)
+            bounceWeights: SIMD4<Float>(b0 / bSum, b1 / bSum, b2 / bSum, useHalation ? 1.0 : 0.0),
+            invHaloGridSize: invHaloGridSize
         )
         enc.setComputePipelineState(combineOpticsPSO)
         enc.setTexture(expRawTex, index: 0)
@@ -1316,6 +1401,8 @@ public final class FilmPipeline: @unchecked Sendable {
 
     /// Encodes a separable Gaussian blur of `src` into `dst` (via `tmp`) and returns the texture holding the result:
     /// `dst`, or `src` itself when the blur is a no-op and both passes are skipped.
+    /// When `ceil(3 * sigmaPx) > maxBlurRadius`, automatically cascades `N` semigroup sub-blurs of `sigmaPx / sqrt(N)`
+    /// so arbitrarily large radii never truncate.
     private func encodeSeparableBlur(
         encoder: MTLComputeCommandEncoder,
         src: MTLTexture,
@@ -1325,24 +1412,31 @@ public final class FilmPipeline: @unchecked Sendable {
         width: Int,
         height: Int
     ) -> MTLTexture {
-        guard let weights = FilmPipeline.gaussianHalfKernel(sigmaPx: sigmaPx) else { return src }
-        var u = BlurUniforms(sigma: sigmaPx, radius: Int32(weights.count - 1))
+        guard sigmaPx.isFinite, sigmaPx > 1e-4 else { return src }
+        let maxSingleSigma = Float(FilmPipeline.maxBlurRadius) / 3.0
+        let passCount = max(1, Int(ceilf((sigmaPx / maxSingleSigma) * (sigmaPx / maxSingleSigma))))
+        let subSigma = sigmaPx / sqrtf(Float(passCount))
+        guard let weights = FilmPipeline.gaussianHalfKernel(sigmaPx: subSigma) else { return src }
+        var u = BlurUniforms(sigma: subSigma, radius: Int32(weights.count - 1))
         let weightBytes = weights.count * MemoryLayout<Float>.stride
 
         weights.withUnsafeBytes { wPtr in
-            encoder.setComputePipelineState(blurHPSO)
-            encoder.setTexture(src, index: 0)
-            encoder.setTexture(tmp, index: 1)
-            encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
-            encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
-            dispatch2D(encoder: encoder, pso: blurHPSO, width: width, height: height)
+            for passIdx in 0..<passCount {
+                let passSrc = (passIdx == 0) ? src : dst
+                encoder.setComputePipelineState(blurHPSO)
+                encoder.setTexture(passSrc, index: 0)
+                encoder.setTexture(tmp, index: 1)
+                encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
+                encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
+                dispatch2D(encoder: encoder, pso: blurHPSO, width: width, height: height)
 
-            encoder.setComputePipelineState(blurVPSO)
-            encoder.setTexture(tmp, index: 0)
-            encoder.setTexture(dst, index: 1)
-            encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
-            encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
-            dispatch2D(encoder: encoder, pso: blurVPSO, width: width, height: height)
+                encoder.setComputePipelineState(blurVPSO)
+                encoder.setTexture(tmp, index: 0)
+                encoder.setTexture(dst, index: 1)
+                encoder.setBytes(&u, length: MemoryLayout<BlurUniforms>.stride, index: 0)
+                encoder.setBytes(wPtr.baseAddress!, length: weightBytes, index: 1)
+                dispatch2D(encoder: encoder, pso: blurVPSO, width: width, height: height)
+            }
         }
         return dst
     }

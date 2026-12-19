@@ -6,8 +6,8 @@ func printUsage() {
     Usage:
       filmsim-cli info
       filmsim-cli stocks
-      filmsim-cli render <input.raw | --synthetic> -o <output> [options]
-      filmsim-cli microscope <input.raw | --synthetic> -o <output> [options]
+      filmsim-cli render <input.(raw|exr|tif) | --synthetic> -o <output> [options]
+      filmsim-cli microscope <input.(raw|exr|tif) | --synthetic> -o <output> [options]
 
     Common Options:
       -o, --output <path>              Output file path (required)
@@ -16,7 +16,12 @@ func printUsage() {
       --recipe <id|path>               Apply a saved .latentrecipe before CLI flag overrides
       --addons-dir <path>              Override user add-ons directory (default: ~/Library/Application Support/Latent/Addons)
       --ev <float>                     Camera exposure adjustment in stops (default: 0.0)
-      --wb <auto|kelvin>               Scene illuminant Kelvin, e.g. 3200, 5500, auto (default: auto)
+      --decode-wb <camera|auto|ambient> RAW decode WB mode (default: camera; ambient preserves real light color)
+      --highlights <clip|unclip|blend|reconstruct> RAW highlight headroom mode (default: clip)
+      --wb <auto|raw|kelvin>           Scene illuminant Kelvin, e.g. 3200, 5500, raw, auto (default: auto)
+      --duv <float>                    Scene illuminant CIE 1960 Δuv tint in -0.03...0.03 (+ green, - magenta)
+      --filter <none|85b|85|80a|81ef|82c> Physical on-lens color-conversion filter (default: none)
+      --view-wb <auto|kelvin>          Optical print viewing illuminant Kelvin, e.g. 5000, 6500, auto (default: auto)
       --halation <float>               Halation strength multiplier (default: 1.0)
       --gauge <half|35mm|120|4x5>      Physical film format for optics/grain scaling (default: 35mm)
       --contrast <float>               Scanner contrast multiplier (default: 1.0)
@@ -67,7 +72,8 @@ struct ParsedArgs {
 }
 
 let renderValueFlags: Set<String> = [
-    "-o", "--output", "--stock", "--readout", "--recipe", "--addons-dir", "--ev", "--wb", "--halation",
+    "-o", "--output", "--stock", "--readout", "--recipe", "--addons-dir", "--ev", "--decode-wb", "--highlights",
+    "--wb", "--duv", "--filter", "--view-wb", "--halation",
     "--gauge", "--contrast", "--grain-mode", "--grain-scale", "--seed", "--format", "--space",
     "--width", "--height", "--x", "--y", "--fov-mm", "--size"
 ]
@@ -210,7 +216,13 @@ do {
             : (FilmStockLibrary.availableStockIDs.first ?? "liminal_640t")
         var readout: ReadoutMode = .scanner
         var ev: Float = 0.0
+        var decodeMode: RawDecodeMode = .cameraWB
+        var highlightMode: RawHighlightMode = .clip
         var wbKelvin: Float? = nil
+        var useRawAmbientWB = false
+        var wbDuv: Float? = nil
+        var opticalFilter: OpticalFilter = .none
+        var viewKelvin: Float? = nil
         var halation: Float = 1.0
         var gauge: FilmGauge = .fullFrame35mm
         var contrast: Float = 1.0
@@ -234,6 +246,9 @@ do {
             gauge = recipe.gauge
             ev = recipe.exposureEV
             wbKelvin = recipe.whiteBalanceKelvin
+            wbDuv = recipe.whiteBalanceDuv
+            if let f = recipe.opticalFilter { opticalFilter = f }
+            viewKelvin = recipe.viewingKelvin
             contrast = recipe.scanContrast
             halation = recipe.halationScale
             enableDIR = recipe.enableDIR
@@ -269,11 +284,39 @@ do {
                 readout = r
             case "--ev":
                 ev = try parseFloat(flag, v)
+            case "--decode-wb":
+                guard let m = RawDecodeMode(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --decode-wb (use camera, auto, ambient)")
+                }
+                decodeMode = m
+            case "--highlights":
+                guard let h = RawHighlightMode(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --highlights (use clip, unclip, blend, reconstruct)")
+                }
+                highlightMode = h
             case "--wb":
                 if v.lowercased() == "auto" {
                     wbKelvin = nil
+                    useRawAmbientWB = false
+                } else if v.lowercased() == "raw" {
+                    wbKelvin = nil
+                    useRawAmbientWB = true
                 } else {
-                    wbKelvin = try parseFloat(flag, v, rule: "auto or 1000...25000 K") { (1000...25000).contains($0) }
+                    useRawAmbientWB = false
+                    wbKelvin = try parseFloat(flag, v, rule: "auto, raw, or 1000...25000 K") { (1000...25000).contains($0) }
+                }
+            case "--duv":
+                wbDuv = try parseFloat(flag, v, rule: "-0.03...0.03") { abs($0) <= 0.03 }
+            case "--filter":
+                guard let f = OpticalFilter(rawValue: v.lowercased()) else {
+                    throw CLIError("Invalid --filter (use none, 85b, 85, 80a, 81ef, 82c)")
+                }
+                opticalFilter = f
+            case "--view-wb":
+                if v.lowercased() == "auto" {
+                    viewKelvin = nil
+                } else {
+                    viewKelvin = try parseFloat(flag, v, rule: "auto or 1000...25000 K") { (1000...25000).contains($0) }
                 }
             case "--halation":
                 halation = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
@@ -322,10 +365,24 @@ do {
         if synthetic {
             inputImage = RawLoader.makeSyntheticChart(width: synWidth, height: synHeight, colorSpace: colorSpace)
         } else if let path = inputPath {
-            inputImage = try RawLoader.load(url: URL(fileURLWithPath: path), colorSpace: colorSpace)
+            inputImage = try RawLoader.load(
+                url: URL(fileURLWithPath: path),
+                colorSpace: colorSpace,
+                decodeMode: decodeMode,
+                highlightMode: highlightMode
+            )
         } else {
             printUsage()
             exit(1)
+        }
+
+        if useRawAmbientWB {
+            if let rawK = inputImage.metadata.asShotKelvin {
+                wbKelvin = rawK
+                if wbDuv == nil {
+                    wbDuv = inputImage.metadata.asShotDuv
+                }
+            }
         }
 
         let ctx = try MetalContext()
@@ -339,6 +396,9 @@ do {
                 readout: readout,
                 exposureEV: ev,
                 whiteBalanceKelvin: wbKelvin,
+                whiteBalanceDuv: wbDuv,
+                opticalFilter: opticalFilter,
+                viewingKelvin: viewKelvin,
                 halationScale: halation,
                 gauge: gauge,
                 enableDIR: enableDIR,

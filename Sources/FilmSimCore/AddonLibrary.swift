@@ -98,6 +98,9 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
     public var gauge: FilmGauge
     public var exposureEV: Float
     public var whiteBalanceKelvin: Float?
+    public var whiteBalanceDuv: Float?
+    public var opticalFilter: OpticalFilter?
+    public var viewingKelvin: Float?
     public var scanContrast: Float
     public var halationScale: Float
     public var enableDIR: Bool
@@ -115,6 +118,9 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         gauge: FilmGauge = .fullFrame35mm,
         exposureEV: Float = 0.0,
         whiteBalanceKelvin: Float? = nil,
+        whiteBalanceDuv: Float? = nil,
+        opticalFilter: OpticalFilter? = nil,
+        viewingKelvin: Float? = nil,
         scanContrast: Float = 1.0,
         halationScale: Float = 1.0,
         enableDIR: Bool = true,
@@ -131,6 +137,9 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         self.gauge = gauge
         self.exposureEV = exposureEV
         self.whiteBalanceKelvin = whiteBalanceKelvin
+        self.whiteBalanceDuv = whiteBalanceDuv
+        self.opticalFilter = opticalFilter
+        self.viewingKelvin = viewingKelvin
         self.scanContrast = scanContrast
         self.halationScale = halationScale
         self.enableDIR = enableDIR
@@ -165,6 +174,12 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
         }
         if let wb = whiteBalanceKelvin, !(wb.isFinite && wb >= 1000 && wb <= 25000) {
             throw AddonError.invalidProfile("Recipe 'whiteBalanceKelvin' must be in 1000...25000 K.")
+        }
+        if let duv = whiteBalanceDuv, !(duv.isFinite && abs(duv) <= 0.05) {
+            throw AddonError.invalidProfile("Recipe 'whiteBalanceDuv' must be in -0.05...0.05.")
+        }
+        if let vk = viewingKelvin, !(vk.isFinite && vk >= 1000 && vk <= 25000) {
+            throw AddonError.invalidProfile("Recipe 'viewingKelvin' must be in 1000...25000 K.")
         }
     }
 }

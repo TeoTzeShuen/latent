@@ -42,20 +42,125 @@ public enum WorkingColorSpace: String, Sendable, CaseIterable {
     }
 }
 
+/// Controls how `RawLoader` handles white balance when decoding a camera RAW file.
+public enum RawDecodeMode: String, Codable, Sendable, CaseIterable {
+    /// Applies the camera's as-shot white balance multipliers (neutralizes ambient scene light).
+    case cameraWB = "camera"
+    /// Applies LibRaw's gray-world auto white balance.
+    case autoWB = "auto"
+    /// Uses daylight calibration multipliers (`pre_mul`) without camera/auto neutralization,
+    /// preserving the physical ambient light color so the virtual film stock responds authentically.
+    case physicalAmbient = "ambient"
+
+    public var displayName: String {
+        switch self {
+        case .cameraWB: return "Camera WB"
+        case .autoWB: return "Auto WB"
+        case .physicalAmbient: return "Physical Ambient"
+        }
+    }
+}
+
+/// Controls LibRaw highlight recovery / unclipped headroom above sensor white (1.0).
+public enum RawHighlightMode: String, Codable, Sendable, CaseIterable {
+    /// LibRaw `highlight = 0`: hard-clips saturated highlights at 1.0.
+    case clip = "clip"
+    /// LibRaw `highlight = 1`: leaves unclipped channels unclipped, rescaled by applied WB ratio (>1.0 headroom).
+    case unclip = "unclip"
+    /// LibRaw `highlight = 2`: smooth highlight blend with WB-normalized >1.0 linear headroom.
+    case blend = "blend"
+    /// LibRaw `highlight = 5`: full chromatic highlight reconstruction with WB-normalized >1.0 linear headroom.
+    case reconstruct = "reconstruct"
+
+    public var libRawCode: Int32 {
+        switch self {
+        case .clip: return 0
+        case .unclip: return 1
+        case .blend: return 2
+        case .reconstruct: return 5
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .clip: return "Clip (1.0)"
+        case .unclip: return "Unclip"
+        case .blend: return "Blend HDR"
+        case .reconstruct: return "Reconstruct"
+        }
+    }
+}
+
+/// Camera optical, exposure, and white-balance metadata extracted during RAW / HDR decode.
+public struct RawImageMetadata: Sendable, Equatable {
+    public var decodeMode: RawDecodeMode
+    public var highlightMode: RawHighlightMode
+    /// True when decoded from a floating-point HDR source (OpenEXR, 32-bit float TIFF, or FP-DNG) without [0,1] clamping.
+    public var isFloatHDRSource: Bool
+    /// Peak scene-linear channel value present in the decoded image (e.g. >1.0 for HDR / unclipped RAW).
+    public var peakLinearValue: Float?
+    /// Camera as-shot scene correlated color temperature in Kelvin (from DNG ColorMatrix / cam_xyz / cam_mul).
+    public var asShotKelvin: Float?
+    /// Camera as-shot CIE 1960 Δuv tint distance from the Planckian locus (+ greenish, - magenta).
+    public var asShotDuv: Float?
+    public var shutterSeconds: Float?
+    public var iso: Float?
+    public var aperture: Float?
+    public var focalLengthMm: Float?
+    public var cameraMake: String?
+    public var cameraModel: String?
+
+    public init(
+        decodeMode: RawDecodeMode = .cameraWB,
+        highlightMode: RawHighlightMode = .clip,
+        isFloatHDRSource: Bool = false,
+        peakLinearValue: Float? = nil,
+        asShotKelvin: Float? = nil,
+        asShotDuv: Float? = nil,
+        shutterSeconds: Float? = nil,
+        iso: Float? = nil,
+        aperture: Float? = nil,
+        focalLengthMm: Float? = nil,
+        cameraMake: String? = nil,
+        cameraModel: String? = nil
+    ) {
+        self.decodeMode = decodeMode
+        self.highlightMode = highlightMode
+        self.isFloatHDRSource = isFloatHDRSource
+        self.peakLinearValue = peakLinearValue
+        self.asShotKelvin = asShotKelvin
+        self.asShotDuv = asShotDuv
+        self.shutterSeconds = shutterSeconds
+        self.iso = iso
+        self.aperture = aperture
+        self.focalLengthMm = focalLengthMm
+        self.cameraMake = cameraMake
+        self.cameraModel = cameraModel
+    }
+}
+
 /// Scene-linear 32-bit float RGBA image buffer (4 floats per pixel, alpha = 1.0).
 public struct LinearImage: Sendable {
     public let width: Int
     public let height: Int
     public let colorSpace: WorkingColorSpace
     public var pixels: [Float]
+    public var metadata: RawImageMetadata
 
-    public init(width: Int, height: Int, colorSpace: WorkingColorSpace = .linearDisplayP3, pixels: [Float]) {
+    public init(
+        width: Int,
+        height: Int,
+        colorSpace: WorkingColorSpace = .linearDisplayP3,
+        pixels: [Float],
+        metadata: RawImageMetadata = RawImageMetadata()
+    ) {
         precondition(width > 0 && height > 0, "Image dimensions must be positive")
         precondition(pixels.count == width * height * 4, "Expected width * height * 4 RGBA float values")
         self.width = width
         self.height = height
         self.colorSpace = colorSpace
         self.pixels = pixels
+        self.metadata = metadata
     }
 
     public var pixelCount: Int { width * height }
@@ -141,6 +246,6 @@ public struct LinearImage: Sendable {
             }
         }
 
-        return LinearImage(width: dstW, height: dstH, colorSpace: colorSpace, pixels: outPixels)
+        return LinearImage(width: dstW, height: dstH, colorSpace: colorSpace, pixels: outPixels, metadata: metadata)
     }
 }

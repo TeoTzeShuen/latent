@@ -58,6 +58,7 @@ public final class FilmRenderSession: @unchecked Sendable {
     private struct StockCacheKey: Equatable {
         let stockID: String
         let readout: ReadoutMode
+        let viewingKelvin: Float?
         let enableDIR: Bool
         let addonsRevision: UInt64
     }
@@ -66,6 +67,8 @@ public final class FilmRenderSession: @unchecked Sendable {
         let stockID: String
         let exposureEV: Float
         let whiteBalanceKelvin: Float?
+        let whiteBalanceDuv: Float?
+        let opticalFilter: OpticalFilter
         let halationScale: Float
         let gauge: FilmGauge
         let enableDIR: Bool
@@ -84,6 +87,7 @@ public final class FilmRenderSession: @unchecked Sendable {
     public let width: Int
     public let height: Int
     public let colorSpace: WorkingColorSpace
+    public let metadata: RawImageMetadata
     /// Full-precision scene-linear input texture (`.rgba32Float`) resident on GPU.
     public let inputTexture: MTLTexture
     /// Linearly-filterable `.rgba16Float` copy of the input texture for Before/After `CAMetalLayer` presentation.
@@ -104,6 +108,7 @@ public final class FilmRenderSession: @unchecked Sendable {
         self.width = image.width
         self.height = image.height
         self.colorSpace = image.colorSpace
+        self.metadata = image.metadata
         self.inputTexture = try pipeline.uploadInputTexture(from: image)
         self.beforeDisplayTexture = try pipeline.copyToDisplayTexture(self.inputTexture)
     }
@@ -268,6 +273,7 @@ public final class FilmRenderSession: @unchecked Sendable {
         let key = StockCacheKey(
             stockID: options.stockID,
             readout: options.readout,
+            viewingKelvin: options.viewingKelvin,
             enableDIR: options.enableDIR,
             addonsRevision: pipeline.addons.revision
         )
@@ -290,6 +296,8 @@ public final class FilmRenderSession: @unchecked Sendable {
             stockID: options.stockID,
             exposureEV: options.exposureEV,
             whiteBalanceKelvin: options.whiteBalanceKelvin,
+            whiteBalanceDuv: options.whiteBalanceDuv,
+            opticalFilter: options.opticalFilter,
             halationScale: options.halationScale,
             gauge: options.gauge,
             enableDIR: options.enableDIR,
@@ -312,7 +320,8 @@ public final class FilmRenderSession: @unchecked Sendable {
             inputTex: inputTexture,
             colorSpace: colorSpace,
             prepared: prepared,
-            options: options
+            options: options,
+            ambientReferenceD65: metadata.decodeMode == .physicalAmbient
         )
         cacheLock.withLock {
             cachedMacroKey = key

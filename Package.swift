@@ -38,6 +38,7 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreImage"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
         ),

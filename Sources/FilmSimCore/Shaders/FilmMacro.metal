@@ -8,12 +8,12 @@ struct SpectralExposeUniforms {
     float4 toP3Row0;
     float4 toP3Row1;
     float4 toP3Row2;
-    float4 calGain;   // xyz = per-layer mid-gray calibration gain, w = 2^EV
+    float4 calGain;   // rgb = per-layer mid-gray calibration gain, w = base-irradiance calibration gain
     uint isBW;
     uint lutRes;
-    uint pad0;
+    float exposureGain; // 2^EV
     uint pad1;
-    float4 halfSensSum; // rgb = 0.5 * sum_i(sensWeighted[i]), the constant half of the reflectance integral
+    float4 halfSensSum; // rgba = 0.5 * sum_i(sensWeighted[i]), including .w for spectral base irradiance
 };
 
 struct BlurUniforms {
@@ -26,6 +26,7 @@ struct BlurUniforms {
 struct CombineOpticsUniforms {
     float4 halationStrength; // rgb = per-layer reflection strength, w = mtfScatterWeight
     float4 bounceWeights;    // xyz = normalized geometric bounce weights (b0, b1, b2), w = useHalation (0/1)
+    float4 invHaloGridSize;  // xy = 1.0 / (haloWidth * scale, haloHeight * scale)
 };
 
 struct HDUniforms {
@@ -97,7 +98,7 @@ kernel void spectral_expose(
 
     float3 inRGB = inTex.read(gid).rgb;
     inRGB = select(float3(0.0f), inRGB, isfinite(inRGB));
-    float3 rawRGB = clamp(inRGB, float3(-1e20f), float3(1e20f)) * u.calGain.w;
+    float3 rawRGB = clamp(inRGB, float3(-1e20f), float3(1e20f)) * u.exposureGain;
     rawRGB = select(float3(0.0f), rawRGB, isfinite(rawRGB));
     float3 p3 = float3(
         dot(u.toP3Row0.xyz, rawRGB),
@@ -108,7 +109,7 @@ kernel void spectral_expose(
 
     float maxC = max(p3.r, max(p3.g, p3.b));
     if (maxC <= 1e-8f) {
-        expTex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+        expTex.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
         return;
     }
 
@@ -148,32 +149,36 @@ kernel void spectral_expose(
 
     // refl(lambda) = 0.5 + 0.5 * s(lambda), so sum(refl * w) = 0.5 * sum(w) + 0.5 * sum(s * w);
     // the first term is a per-frame constant computed on the CPU.
-    float3 E;
+    // sensWeighted[i].w holds sceneIlluminant[i] * baseTransmittance[i] for exact spectral halation base irradiance.
+    float4 E4;
     if (u.isBW != 0) {
-        // B&W film has one layer: integrate only the channel that is used.
-        float sumS = 0.0f;
+        // B&W film has one emulsion layer plus spectral base transmittance (.w).
+        float2 sumS = float2(0.0f);
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float t = float(i) * (1.0f / 80.0f);
             float p = fma(fma(c.x, t, c.y), t, c.z);
-            sumS = fma(p * rsqrt(1.0f + p * p), sensWeighted[i].r, sumS);
+            float4 sw = sensWeighted[i];
+            sumS = fma(float2(p * rsqrt(1.0f + p * p)), float2(sw.r, sw.w), sumS);
         }
-        E = float3(fma(0.5f, sumS, u.halfSensSum.r));
+        float eLayer = fma(0.5f, sumS.x, u.halfSensSum.r);
+        float eBase = fma(0.5f, sumS.y, u.halfSensSum.w);
+        E4 = float4(eLayer, eLayer, eLayer, eBase);
     } else {
-        float3 sumS = float3(0.0f);
+        float4 sumS = float4(0.0f);
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float t = float(i) * (1.0f / 80.0f);
             float p = fma(fma(c.x, t, c.y), t, c.z);
-            sumS = fma(float3(p * rsqrt(1.0f + p * p)), sensWeighted[i].rgb, sumS);
+            sumS = fma(float4(p * rsqrt(1.0f + p * p)), sensWeighted[i], sumS);
         }
-        E = fma(float3(0.5f), sumS, u.halfSensSum.rgb);
+        E4 = fma(float4(0.5f), sumS, u.halfSensSum);
     }
 
-    // Scale by 2*maxC (table solved for max channel = 0.5) and mid-gray calibration gain.
-    E *= (2.0f * maxC) * u.calGain.rgb;
+    // Scale by 2*maxC (table solved for max channel = 0.5) and mid-gray calibration gains.
+    E4 *= (2.0f * maxC) * u.calGain;
     // Clamp below FP16 max (65504) so blur/halation stages never produce +Inf/NaN blotches.
-    E = select(float3(0.0f), E, isfinite(E));
-    E = clamp(E, float3(0.0f), float3(65000.0f));
-    expTex.write(float4(E, 1.0f), gid);
+    E4 = select(float4(0.0f), E4, isfinite(E4));
+    E4 = clamp(E4, float4(0.0f), float4(65000.0f));
+    expTex.write(E4, gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -192,15 +197,15 @@ kernel void box_downsample_4x(
     uint baseX = gid.x * 4;
     uint baseY = gid.y * 4;
 
-    float3 acc = float3(0.0f);
+    float4 acc = float4(0.0f);
     for (uint dy = 0; dy < 4; ++dy) {
         uint sy = min(baseY + dy, inH - 1);
         for (uint dx = 0; dx < 4; ++dx) {
             uint sx = min(baseX + dx, inW - 1);
-            acc += inTex.read(uint2(sx, sy)).rgb;
+            acc += inTex.read(uint2(sx, sy));
         }
     }
-    outTex.write(float4(acc * (1.0f / 16.0f), 1.0f), gid);
+    outTex.write(acc * (1.0f / 16.0f), gid);
 }
 
 // Normalized Gaussian weights w[0...radius] (w[0] + 2*sum(w[1...radius]) == 1) are precomputed on the CPU.
@@ -218,13 +223,13 @@ kernel void separable_blur_h(
         return;
     }
 
-    float3 acc = inTex.read(gid).rgb * weights[0];
+    float4 acc = inTex.read(gid) * weights[0];
     for (int k = 1; k <= u.radius; ++k) {
         int xL = max(int(gid.x) - k, 0);
         int xR = min(int(gid.x) + k, w - 1);
-        acc += (inTex.read(uint2(xL, gid.y)).rgb + inTex.read(uint2(xR, gid.y)).rgb) * weights[k];
+        acc += (inTex.read(uint2(xL, gid.y)) + inTex.read(uint2(xR, gid.y))) * weights[k];
     }
-    outTex.write(float4(acc, 1.0f), gid);
+    outTex.write(acc, gid);
 }
 
 kernel void separable_blur_v(
@@ -240,13 +245,13 @@ kernel void separable_blur_v(
         return;
     }
 
-    float3 acc = inTex.read(gid).rgb * weights[0];
+    float4 acc = inTex.read(gid) * weights[0];
     for (int k = 1; k <= u.radius; ++k) {
         int yT = max(int(gid.y) - k, 0);
         int yB = min(int(gid.y) + k, h - 1);
-        acc += (inTex.read(uint2(gid.x, yT)).rgb + inTex.read(uint2(gid.x, yB)).rgb) * weights[k];
+        acc += (inTex.read(uint2(gid.x, yT)) + inTex.read(uint2(gid.x, yB))) * weights[k];
     }
-    outTex.write(float4(acc, 1.0f), gid);
+    outTex.write(acc, gid);
 }
 
 kernel void combine_optics(
@@ -271,14 +276,13 @@ kernel void combine_optics(
 
     if (u.bounceWeights.w > 0.5f) {
         constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 uv = (float2(gid) + 0.5f) / float2(float(halo1.get_width() * 4u), float(halo1.get_height() * 4u));
-        float3 hSum =
-            halo1.sample(linSampler, uv).rgb * u.bounceWeights.x +
-            halo2.sample(linSampler, uv).rgb * u.bounceWeights.y +
-            halo3.sample(linSampler, uv).rgb * u.bounceWeights.z;
-        // Total light reaching the film base (red-weighted + full luminance transmitted through emulsion)
-        // bounces back primarily into the bottom red-sensitive layer (and weakly into green).
-        float baseLight = 0.55f * hSum.r + 0.35f * hSum.g + 0.10f * hSum.b;
+        float2 uv = (float2(gid) + 0.5f) * u.invHaloGridSize.xy;
+        // Exact spectral base irradiance E_base (including Carey Lea yellow filter <500 nm absorption)
+        // carried in the .a channel through downsample & multi-bounce Gaussian halation.
+        float baseLight =
+            halo1.sample(linSampler, uv).a * u.bounceWeights.x +
+            halo2.sample(linSampler, uv).a * u.bounceWeights.y +
+            halo3.sample(linSampler, uv).a * u.bounceWeights.z;
         exposed += u.halationStrength.rgb * float3(baseLight);
     }
 
