@@ -29,3 +29,4 @@ TODO.md
 *.orf
 *.raf
 *.rw2
+!docs/images/*.jpg

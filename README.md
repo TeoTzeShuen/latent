@@ -1,6 +1,12 @@
+<p align="center">
+  <img src="Sources/Latent/Resources/AppIcon.png" alt="Latent app icon" width="128">
+</p>
+
 # Latent
 
 A physically-based analog film and silver halide crystal simulator built natively for Apple Silicon Macs using **Swift + Metal + LibRaw**.
+
+![Remjet-free halation: Digital RAW vs Vision3 500T vs Liminal 640T](docs/images/spread_halation.jpg)
 
 ## Architecture
 
@@ -10,6 +16,25 @@ Instead of LUT filters or baked grain overlays, the engine models physical photo
 2. **Micro Silver-Halide Crystal Fields** (zero persistent crystal DRAM) — Deterministic hash-seeded multi-sublayer crystals evaluated on-the-fly in GPU registers and threadgroup SRAM, powering full-res crystal development, a live 2D Grain Microscope, and a real-time 3D Emulsion Cutaway window.
 
 See [LIMITATIONS.md](LIMITATIONS.md) for an honest breakdown of physical approximations and differences versus shooting real film.
+
+## Examples
+
+### Stocks
+The same RAW frame through three film stocks from the Kodak Starter Pack: Portra 400 colour negative, Ektachrome E100 slide, and Tri-X 400 black and white.
+
+![Digital RAW vs Portra 400, Ektachrome E100 and Tri-X 400](docs/images/spread_stocks.jpg)
+
+### Print Readouts
+One Portra 400 negative read out three ways: a neutral densitometric scan, an optical print onto Vision 2383 cinema print stock, and an optical print onto RA-4 Endura paper.
+
+![Scanner vs Vision 2383 vs RA-4 Endura](docs/images/spread_print.jpg)
+
+### Grain
+Grain is built from simulated silver-halide crystals, not an overlay. The Grain Microscope shows the same crystal field down to sub-micron scale: dye clouds in colour stocks, metallic silver grains in black and white.
+
+![Crystal grain at full frame, 100% crop, and under the Grain Microscope](docs/images/spread_grain.jpg)
+
+*Exact render flags for each image are listed in [docs/images/README.md](docs/images/README.md).*
 
 ## Built-in Stock & Add-on Packs
 
