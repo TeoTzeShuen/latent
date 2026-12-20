@@ -8,54 +8,14 @@ struct InspectorSidebar: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    stockSection
-                    mediumSection
-                    exposureColorSection
-                    opticsChemistrySection
-                    grainSection
-                    historySection
-                    recipesAndAddonsSection
-                }
-                .padding(14)
-            }
-
-            Divider().overlay(DarkroomTheme.subtleBorder)
-
-            VStack(spacing: 8) {
-                if model.isDeveloping {
-                    Button(role: .destructive) {
-                        model.cancelDevelop()
-                    } label: {
-                        Label("Cancel Development", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.large)
-                } else {
-                    Button {
-                        model.developFullResolution()
-                    } label: {
-                        Label("Develop Full-Res (Crystal)", systemImage: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DarkroomTheme.amber)
-                    .foregroundStyle(.black)
-                    .controlSize(.large)
-                    .disabled(model.isLoadingFrame || model.activeFrameID == nil)
-                }
-
-                Button {
-                    model.presentExportPanel()
-                } label: {
-                    Label("Export TIFF / PNG…", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.regular)
-                .disabled(model.isLoadingFrame || model.isDeveloping || model.activeFrameID == nil)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                stockSection
+                mediumSection
+                exposureColorSection
+                opticsChemistrySection
+                grainSection
+                recipesAndAddonsSection
             }
             .padding(14)
         }
@@ -608,50 +568,6 @@ struct InspectorSidebar: View {
                     .controlSize(.mini)
                     .help("Randomize silver halide crystal field")
                 }
-            }
-        }
-    }
-
-    private var historySection: some View {
-        InspectorGroup(title: "History") {
-            let steps = model.activeHistorySteps
-            if steps.count <= 1 {
-                Text("No edits yet")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                let cursor = model.activeHistoryCursor
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(Array(steps.enumerated().reversed()), id: \.offset) { index, step in
-                            let isCurrent = index == cursor
-                            Button {
-                                model.jumpToHistoryStep(index)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Text(step.label)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                        .foregroundStyle(isCurrent ? DarkroomTheme.amber : Color.primary)
-                                    Spacer(minLength: 4)
-                                    Text(step.date, style: .relative)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    isCurrent ? DarkroomTheme.amber.opacity(0.12) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 4)
-                                )
-                                .contentShape(Rectangle())
-                                .opacity(index > cursor ? 0.45 : 1)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 200)
             }
         }
     }

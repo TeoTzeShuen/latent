@@ -98,7 +98,22 @@ struct LatentApp: App {
                 }
         }
         .defaultSize(width: 1460, height: 920)
+        .windowToolbarStyle(.unified)
         .commands {
+            CommandGroup(before: .toolbar) {
+                Button(model.showRollSidebar ? "Hide Light Table" : "Show Light Table") {
+                    model.showRollSidebar.toggle()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .control])
+
+                Button(model.showInfoOverlay ? "Hide Render Info" : "Show Render Info") {
+                    model.showInfoOverlay.toggle()
+                }
+                .keyboardShortcut("i", modifiers: .command)
+
+                Divider()
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Open RAW…") {
                     model.presentOpenPanel()

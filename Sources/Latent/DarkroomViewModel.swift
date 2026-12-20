@@ -418,7 +418,11 @@ final class DarkroomViewModel {
     /// True only while a RAW is actually being decoded for the active frame (drives the "Decoding linear RAW…" overlay).
     var isDecodingRaw: Bool = false
     var errorMessage: String?
-    var statusNotice: String?
+    /// Shown in the floating capsule at the bottom of the canvas; clears itself after a few seconds.
+    var statusNotice: String? {
+        didSet { scheduleStatusNoticeDismiss() }
+    }
+    private var statusNoticeDismissTask: Task<Void, Never>?
     /// Settings captured by Copy Settings (grain seed is ignored on paste).
     var copiedEdit: CatalogFrameEdit?
     var copiedFromName: String?
@@ -436,6 +440,12 @@ final class DarkroomViewModel {
 
     // Viewport state
     var showRollSidebar: Bool = true
+    static let showInfoOverlayKey = "showInfoOverlay"
+    /// GPU / proxy / timing readout over the canvas (View → Show Render Info). Off by default.
+    var showInfoOverlay: Bool = UserDefaults.standard.bool(forKey: DarkroomViewModel.showInfoOverlayKey) {
+        didSet { UserDefaults.standard.set(showInfoOverlay, forKey: Self.showInfoOverlayKey) }
+    }
+    var showHistoryPopover: Bool = false
     var isDropTargeted: Bool = false
     var transform: ViewportTransform = ViewportTransform()
     var viewportSize: CGSize = CGSize(width: 900, height: 650)
@@ -2453,18 +2463,60 @@ final class DarkroomViewModel {
     }
 
     func setZoom(_ factor: Float, actualPixels: Bool) {
-        guard actualPixels, let tex = displayedAfterTexture?.texture,
-              viewportSize.width > 10, viewportSize.height > 10 else {
+        guard actualPixels, let oneToOneZoom else {
             transform = ViewportTransform(zoom: max(1.0, factor), pan: .zero)
             return
         }
+        let target = max(1.0, min(Self.maxZoom, oneToOneZoom * factor))
+        transform = ViewportTransform(zoom: target, pan: transform.pan)
+    }
+
+    /// Same limit as the canvas's pinch / scroll zoom.
+    static let maxZoom: Float = 12.0
+
+    /// Viewport zoom at which one displayed-texture pixel maps to one screen pixel; nil before anything is shown.
+    private var oneToOneZoom: Float? {
+        guard let tex = displayedAfterTexture?.texture,
+              viewportSize.width > 10, viewportSize.height > 10 else { return nil }
         let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
         let vpW = Float(viewportSize.width) * scale
         let vpH = Float(viewportSize.height) * scale
         let fitW = min(vpW, vpH * Float(tex.width) / Float(max(tex.height, 1)))
-        let oneToOneZoom = Float(tex.width) / max(fitW, 1.0)
-        let target = max(1.0, min(12.0, oneToOneZoom * factor))
-        transform = ViewportTransform(zoom: target, pan: transform.pan)
+        return Float(tex.width) / max(fitW, 1.0)
+    }
+
+    /// Toolbar zoom slider position: 0 = fit, 1 = max zoom, logarithmic in between.
+    var zoomSliderPosition: Double {
+        get { Double(log(max(transform.zoom, 1.0)) / log(Self.maxZoom)) }
+        set {
+            let zoom = pow(Self.maxZoom, Float(min(max(newValue, 0.0), 1.0)))
+            transform = ViewportTransform(zoom: zoom, pan: zoom <= 1.001 ? .zero : transform.pan)
+        }
+    }
+
+    /// Toolbar − / + buttons.
+    func stepZoom(in zoomIn: Bool) {
+        let zoom = min(max(transform.zoom * (zoomIn ? 1.5 : 1.0 / 1.5), 1.0), Self.maxZoom)
+        transform = ViewportTransform(zoom: zoom, pan: zoom <= 1.001 ? .zero : transform.pan)
+    }
+
+    /// "Fit", or the zoom as a percentage of the displayed image's pixels (what the 100% / 200% commands mean).
+    var zoomLabel: String {
+        if transform.zoom <= 1.001 { return "Fit" }
+        guard let oneToOneZoom else { return String(format: "%.1f×", transform.zoom) }
+        return "\(Int((transform.zoom / oneToOneZoom * 100).rounded()))%"
+    }
+
+    private func scheduleStatusNoticeDismiss() {
+        statusNoticeDismissTask?.cancel()
+        guard let notice = statusNotice else { return }
+        // Long enough to read: ~12 characters a second, 4–12 s.
+        let seconds = min(12.0, max(4.0, Double(notice.count) / 12.0))
+        statusNoticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self, self.statusNotice == notice else { return }
+            self.statusNotice = nil
+        }
     }
 
     func randomizeSeed() {

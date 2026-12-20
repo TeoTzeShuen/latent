@@ -43,9 +43,12 @@ COUNT=0
 while IFS=$'\t' read -r ID NAME; do
     [[ -z "$ID" ]] && continue
     SAFE="$(echo "$NAME" | tr -c 'A-Za-z0-9._-' '_' | sed 's/_*$//')"
-    screencapture -x -o -l "$ID" "$OUT/${SAFE:-window}.png"
-    echo "saved $OUT/${SAFE:-window}.png"
-    COUNT=$((COUNT + 1))
+    if screencapture -x -o -l "$ID" "$OUT/${SAFE:-window}.png"; then
+        echo "saved $OUT/${SAFE:-window}.png"
+        COUNT=$((COUNT + 1))
+    else
+        echo "could not capture window $ID ($NAME)" >&2
+    fi
 done < <(list_windows)
 [[ $COUNT -eq 0 ]] && echo "No Latent windows found." >&2
 

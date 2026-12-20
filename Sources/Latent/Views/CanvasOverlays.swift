@@ -1,0 +1,124 @@
+import AppKit
+import FilmSimCore
+import SwiftUI
+
+/// Floating capsules at the bottom of the canvas: batch-preview and develop/export progress (each with Cancel), or the
+/// latest status notice when nothing is running. Replaces the old bottom status bar.
+struct CanvasProgressCapsules: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        VStack(spacing: 6) {
+            if let batch = model.batchProgress {
+                progressCapsule(
+                    text: "Generating previews \(batch.done) of \(batch.total)",
+                    fraction: Double(batch.done) / Double(max(batch.total, 1)),
+                    showPercent: false,
+                    cancelHelp: "Stop generating previews",
+                    cancel: model.cancelBatchPreviews
+                )
+            }
+
+            if model.isDeveloping {
+                progressCapsule(
+                    text: model.developBannerText,
+                    fraction: Double(model.developProgress),
+                    showPercent: true,
+                    cancelHelp: "Cancel",
+                    cancel: model.cancelDevelop
+                )
+            } else if model.batchProgress == nil, let notice = model.statusNotice {
+                HStack(spacing: 8) {
+                    Text(notice)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        model.statusNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss")
+                }
+                .floatingCapsule()
+                .frame(maxWidth: 560)
+                .transition(.opacity)
+            }
+        }
+        .font(.system(size: 11.5))
+        .animation(.easeInOut(duration: 0.2), value: model.statusNotice)
+        .animation(.easeInOut(duration: 0.2), value: model.isDeveloping)
+    }
+
+    private func progressCapsule(
+        text: String,
+        fraction: Double,
+        showPercent: Bool,
+        cancelHelp: String,
+        cancel: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Text(text)
+                .lineLimit(1)
+            ProgressView(value: min(max(fraction, 0), 1))
+                .progressViewStyle(.linear)
+                .frame(width: 120)
+            if showPercent {
+                Text("\(Int(fraction * 100))%")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+            Button(action: cancel) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(cancelHelp)
+        }
+        .floatingCapsule()
+    }
+}
+
+/// Optional render readout (View → Show Render Info): GPU, proxy or full-res, GPU time, crystal count.
+struct RenderInfoOverlay: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        let parts = infoParts
+        if !parts.isEmpty {
+            Text(parts.joined(separator: "  ·  "))
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .floatingCapsule()
+        }
+    }
+
+    private var infoParts: [String] {
+        var parts: [String] = []
+        if let gpu = model.gpuInfo {
+            parts.append(gpu.name)
+        }
+        if let m = model.lastMetrics {
+            parts.append(model.showingFullRes ? "Full-res crystal" : "Proxy \(m.width)×\(m.height)")
+            parts.append(DarkroomViewModel.formatMs(m.gpuMilliseconds) + " GPU")
+            if m.simulatedCrystals > 0 {
+                parts.append(DarkroomViewModel.formatCrystals(m.simulatedCrystals))
+            }
+        }
+        return parts
+    }
+}
+
+extension View {
+    /// Translucent capsule used for everything that floats over the canvas.
+    func floatingCapsule() -> some View {
+        padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+}

@@ -15,9 +15,6 @@ struct DarkroomRootView: View {
             }
 
             VStack(spacing: 0) {
-                ViewportToolbar(model: model, showRollSidebar: $model.showRollSidebar)
-                Divider().overlay(DarkroomTheme.subtleBorder)
-
                 HStack(spacing: 0) {
                     ZStack {
                         MetalViewportRepresentable(
@@ -83,6 +80,18 @@ struct DarkroomRootView: View {
                             }
                         }
                     }
+                    .overlay(alignment: .bottom) {
+                        CanvasProgressCapsules(model: model)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 14)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if model.showInfoOverlay {
+                            RenderInfoOverlay(model: model)
+                                .padding(12)
+                                .allowsHitTesting(false)
+                        }
+                    }
 
                     if model.microscopeEnabled {
                         Divider().overlay(DarkroomTheme.subtleBorder)
@@ -90,9 +99,6 @@ struct DarkroomRootView: View {
                             .frame(width: 356)
                     }
                 }
-
-                Divider().overlay(DarkroomTheme.subtleBorder)
-                TelemetryStatusBar(model: model)
             }
 
             Divider().overlay(DarkroomTheme.subtleBorder)
@@ -101,6 +107,12 @@ struct DarkroomRootView: View {
                 .frame(width: 304)
         }
         .background(DarkroomTheme.panelBg)
+        .tint(DarkroomTheme.amber)
+        .toolbar {
+            DarkroomToolbar(model: model)
+        }
+        .navigationTitle(model.windowTitle)
+        .navigationSubtitle(model.windowSubtitle)
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }
