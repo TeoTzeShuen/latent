@@ -602,6 +602,7 @@ private struct InspectorSidebar: View {
                     exposureColorSection
                     opticsChemistrySection
                     grainSection
+                    historySection
                     recipesAndAddonsSection
                 }
                 .padding(14)
@@ -1193,6 +1194,50 @@ private struct InspectorSidebar: View {
                     .controlSize(.mini)
                     .help("Randomize silver halide crystal field")
                 }
+            }
+        }
+    }
+
+    private var historySection: some View {
+        InspectorGroup(title: "History") {
+            let steps = model.activeHistorySteps
+            if steps.count <= 1 {
+                Text("No edits yet")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                let cursor = model.activeHistoryCursor
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(Array(steps.enumerated().reversed()), id: \.offset) { index, step in
+                            let isCurrent = index == cursor
+                            Button {
+                                model.jumpToHistoryStep(index)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(step.label)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .foregroundStyle(isCurrent ? DarkroomTheme.amber : Color.primary)
+                                    Spacer(minLength: 4)
+                                    Text(step.date, style: .relative)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(
+                                    isCurrent ? DarkroomTheme.amber.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 4)
+                                )
+                                .contentShape(Rectangle())
+                                .opacity(index > cursor ? 0.45 : 1)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
             }
         }
     }

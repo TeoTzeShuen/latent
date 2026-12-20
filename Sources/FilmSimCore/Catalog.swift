@@ -72,6 +72,8 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var fullHeight: Int
     /// nil = never edited, use defaults.
     public var edit: CatalogFrameEdit?
+    /// nil = no history recorded yet (Phase 1 catalogs).
+    public var history: EditHistory?
 
     public init(
         id: UUID = UUID(),
@@ -81,7 +83,8 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         addedAt: Date = Date(),
         fullWidth: Int = 0,
         fullHeight: Int = 0,
-        edit: CatalogFrameEdit? = nil
+        edit: CatalogFrameEdit? = nil,
+        history: EditHistory? = nil
     ) {
         self.id = id
         self.name = name
@@ -91,6 +94,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         self.fullWidth = fullWidth
         self.fullHeight = fullHeight
         self.edit = edit
+        self.history = history
     }
 }
 
@@ -225,7 +229,12 @@ public struct CatalogStore: Sendable {
         var catalog = catalog
         var warnings = warnings
         var reset: [String] = []
+        var historyReset: [String] = []
         for i in catalog.frames.indices {
+            if let history = catalog.frames[i].history, !history.isValid {
+                catalog.frames[i].history = nil
+                historyReset.append(catalog.frames[i].name)
+            }
             guard let edit = catalog.frames[i].edit else { continue }
             if (try? edit.settings.validate()) == nil {
                 catalog.frames[i].edit = nil
@@ -234,6 +243,9 @@ public struct CatalogStore: Sendable {
         }
         if !reset.isEmpty {
             warnings.append("Invalid saved settings were reset to defaults for: \(reset.joined(separator: ", ")).")
+        }
+        if !historyReset.isEmpty {
+            warnings.append("History was reset for: \(historyReset.joined(separator: ", ")).")
         }
         return CatalogLoadResult(catalog: catalog, warning: warnings.isEmpty ? nil : warnings.joined(separator: " "))
     }

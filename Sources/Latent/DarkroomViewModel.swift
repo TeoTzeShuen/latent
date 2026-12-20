@@ -34,6 +34,8 @@ struct RollFrame: Identifiable, Sendable {
     var bracketRefs: [CatalogFileRef]? = nil
     /// nil = never edited, use defaults.
     var edit: CatalogFrameEdit? = nil
+    /// Per-frame undo history; created lazily on the first edit (the HDR chart's is in-memory only).
+    var history: EditHistory? = nil
     var isOffline: Bool = false
 
     /// Re-resolves the stored file references (bookmark first, then last known path) and updates `sourceURL`,
@@ -484,6 +486,12 @@ final class DarkroomViewModel {
     private var activeEditHasMissingAddons: Bool = false
     private let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
     private var catalogSaveTask: Task<Void, Never>?
+    /// Coalesces a burst of edits (a slider drag) into one history step: fires 0.5 s after the last change.
+    private var historyCommitTask: Task<Void, Never>?
+    /// Frame whose live edit has changed since its last recorded history step.
+    private var historyPendingFrameID: UUID?
+    /// Label for the next capture, set by explicit actions (recipe, as-shot WB) so they record their own step.
+    private var pendingExplicitHistoryLabel: String?
     /// Active frame ID from the loaded catalog, kept until the first frame selection so an early quit doesn't lose it.
     private var restoredActiveFrameID: UUID?
     /// Catalog load warning, shown once the first frame is selected (selectFrame clears errorMessage).
@@ -533,6 +541,15 @@ final class DarkroomViewModel {
                 bracketRefs: entry.brackets,
                 edit: entry.edit
             )
+            if var history = entry.history {
+                if let edit = entry.edit {
+                    // A crash between saves can leave the live edit ahead of the history.
+                    if history.record(edit, label: "Recovered") { refreshedAny = true }
+                } else {
+                    frame.edit = history.current
+                }
+                frame.history = history
+            }
             if frame.resolveFileRefs() { refreshedAny = true }
             frames.append(frame)
         }
@@ -558,6 +575,7 @@ final class DarkroomViewModel {
     }
 
     func saveCatalogNow() {
+        commitPendingHistory()
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
         let persisted: [CatalogFrame] = frames.compactMap { frame in
@@ -570,7 +588,8 @@ final class DarkroomViewModel {
                 addedAt: frame.addedAt,
                 fullWidth: frame.fullWidth,
                 fullHeight: frame.fullHeight,
-                edit: frame.edit
+                edit: frame.edit,
+                history: frame.history
             )
         }
         let activeID = (activeFrameID ?? restoredActiveFrameID).flatMap { id in
@@ -583,10 +602,142 @@ final class DarkroomViewModel {
         }
     }
 
-    private func captureActiveFrameEdit() {
+    private func captureActiveFrameEdit(label: String? = nil) {
         guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
         activeEditHasMissingAddons = false
-        frames[idx].edit = currentFrameEdit()
+        let explicitLabel = label ?? pendingExplicitHistoryLabel
+        pendingExplicitHistoryLabel = nil
+        // Earlier unrelated edits become their own step before this change lands in `edit`.
+        if explicitLabel != nil || (historyPendingFrameID != nil && historyPendingFrameID != id) {
+            commitPendingHistory()
+        }
+        if frames[idx].history == nil {
+            // First change on this frame: the state before it is the baseline.
+            frames[idx].history = frames[idx].edit == nil
+                ? EditHistory(baseline: defaultFrameEdit(), label: "Import")
+                : EditHistory(baseline: frames[idx].edit!, label: "Previous Edits")
+        }
+        let newEdit = currentFrameEdit()
+        frames[idx].edit = newEdit
+        if let explicitLabel {
+            if frames[idx].history?.record(newEdit, label: explicitLabel) == true {
+                scheduleCatalogSave()
+            }
+        } else {
+            historyPendingFrameID = id
+            historyCommitTask?.cancel()
+            historyCommitTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch {
+                    return
+                }
+                self?.commitPendingHistory()
+            }
+        }
+        scheduleCatalogSave()
+    }
+
+    /// Records the pending (debounced) edit of its frame as a history step. Safe to call when nothing is pending.
+    func commitPendingHistory() {
+        historyCommitTask?.cancel()
+        historyCommitTask = nil
+        guard let id = historyPendingFrameID else { return }
+        historyPendingFrameID = nil
+        guard let idx = frames.firstIndex(where: { $0.id == id }),
+              let edit = frames[idx].edit,
+              var history = frames[idx].history else { return }
+        let label = HistoryLabel.describe(from: history.current, to: edit)
+        if history.record(edit, label: label) {
+            frames[idx].history = history
+            scheduleCatalogSave()
+        }
+    }
+
+    // MARK: - Undo / Redo
+
+    /// Edit and label of an uncommitted change on the active frame, if any.
+    private var pendingHistoryChange: (edit: CatalogFrameEdit, label: String)? {
+        guard let id = activeFrameID, historyPendingFrameID == id,
+              let frame = activeFrame, let edit = frame.edit, let history = frame.history,
+              edit != history.current else { return nil }
+        return (edit, HistoryLabel.describe(from: history.current, to: edit))
+    }
+
+    var canUndo: Bool {
+        pendingHistoryChange != nil || activeFrame?.history?.canUndo == true
+    }
+
+    var canRedo: Bool {
+        pendingHistoryChange == nil && activeFrame?.history?.canRedo == true
+    }
+
+    var undoMenuTitle: String {
+        if let pending = pendingHistoryChange { return "Undo \(pending.label)" }
+        if let label = activeFrame?.history?.undoLabel { return "Undo \(label)" }
+        return "Undo"
+    }
+
+    var redoMenuTitle: String {
+        if pendingHistoryChange == nil, let label = activeFrame?.history?.redoLabel { return "Redo \(label)" }
+        return "Redo"
+    }
+
+    /// Steps of the active frame's history, oldest first (`steps[0]` is the baseline).
+    var activeHistorySteps: [HistoryStep] { activeFrame?.history?.steps ?? [] }
+    var activeHistoryCursor: Int { activeFrame?.history?.cursor ?? 0 }
+
+    func undo() {
+        guard let idx = historyFrameIndexAfterCommit(),
+              var history = frames[idx].history, let label = history.undoLabel,
+              let edit = history.undo() else { return }
+        frames[idx].history = history
+        restoreHistoryEdit(edit, notice: "Undo: \(label)")
+    }
+
+    func redo() {
+        guard let idx = historyFrameIndexAfterCommit(),
+              var history = frames[idx].history, let label = history.redoLabel,
+              let edit = history.redo() else { return }
+        frames[idx].history = history
+        restoreHistoryEdit(edit, notice: "Redo: \(label)")
+    }
+
+    func jumpToHistoryStep(_ index: Int) {
+        guard let idx = historyFrameIndexAfterCommit(),
+              var history = frames[idx].history, history.steps.indices.contains(index),
+              let edit = history.jump(to: index) else { return }
+        let label = history.steps[index].label
+        frames[idx].history = history
+        restoreHistoryEdit(edit, notice: "History: \(label)")
+    }
+
+    private func historyFrameIndexAfterCommit() -> Int? {
+        commitPendingHistory()
+        guard let id = activeFrameID else { return nil }
+        return frames.firstIndex(where: { $0.id == id })
+    }
+
+    /// Makes `edit` the active frame's live edit without recording a new history step.
+    private func restoreHistoryEdit(_ edit: CatalogFrameEdit, notice: String) {
+        guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        cancelDevelop()
+        let oldDecode = decodeMode
+        let oldHighlight = highlightMode
+        frames[idx].edit = edit
+        statusNotice = nil
+        applyFrameEdit(edit)
+        let addonNotice = statusNotice
+        let modesChanged = oldDecode != edit.decodeMode || oldHighlight != edit.highlightMode
+        if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
+            // applyFrameEdit suppresses the decode/highlight didSet reload, so do it here.
+            reloadActiveFrameForDecodeChange(id)
+        } else if !frames[idx].isOffline {
+            suppressEditCapture = true
+            onParameterChanged()
+            suppressEditCapture = false
+        }
+        statusNotice = addonNotice ?? notice
         scheduleCatalogSave()
     }
 
@@ -826,7 +977,9 @@ final class DarkroomViewModel {
 
         errorMessage = nil
         statusNotice = "Applied recipe '\(recipe.name)'."
+        pendingExplicitHistoryLabel = "Recipe: \(recipe.name)"
         onParameterChanged()
+        pendingExplicitHistoryLabel = nil
     }
 
     /// Assigns every darkroom parameter from `recipe`. The caller suppresses parameter renders.
@@ -1185,7 +1338,9 @@ final class DarkroomViewModel {
         manualKelvin = min(max(cct, 2400.0), 10000.0)
         manualDuv = min(max(activeMetadata.asShotDuv ?? 0.0, -0.015), 0.015)
         suppressParameterRender = false
+        pendingExplicitHistoryLabel = "As-Shot White Balance"
         onParameterChanged()
+        pendingExplicitHistoryLabel = nil
     }
 
     private func reloadActiveFrameForDecodeChange(_ frameID: UUID) {
@@ -1206,6 +1361,7 @@ final class DarkroomViewModel {
 
     func selectFrame(_ frameID: UUID) {
         guard worker != nil, let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
+        commitPendingHistory()
         cancelDevelop()
         errorMessage = nil
         statusNotice = nil
@@ -1312,6 +1468,7 @@ final class DarkroomViewModel {
 
     /// Removes a frame from the Light Table and the catalog. The photo file on disk is never touched.
     func removeFrame(_ frameID: UUID) {
+        commitPendingHistory()
         guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
         let wasActive = frameID == activeFrameID
         frames.remove(at: idx)

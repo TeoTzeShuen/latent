@@ -148,6 +148,20 @@ struct LatentApp: App {
                 .disabled(model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
             }
 
+            CommandGroup(replacing: .undoRedo) {
+                Button(model.undoMenuTitle) {
+                    model.undo()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(!model.canUndo)
+
+                Button(model.redoMenuTitle) {
+                    model.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!model.canRedo)
+            }
+
             CommandMenu("Darkroom") {
                 Button(model.microscopeEnabled ? "Hide Grain Microscope" : "Show Grain Microscope") {
                     model.toggleMicroscope()
