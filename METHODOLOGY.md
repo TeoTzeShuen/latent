@@ -193,7 +193,7 @@ Finally, each output pixel averages its $2 \times 2$ sub-pixels in physical tran
 
 #### Fast mode, full crystal mode, and unified microscopes
 
-`--grain-mode crystal` evaluates every individual crystal. `--grain-mode fast` replaces per-crystal loops in dense cells with a variance-matched Binomial draw distributed by exact 2D box-overlap area weights plus an in-SRAM 3×3 or 5×5 Jarvis Wiener-NPS filter, keeping real-time interactivity while closely matching crystal-mode statistics. Because [`crystal_microscope`](Sources/FilmSimCore/Shaders/SilverHalide.metal) (2D sub-micron crop) and [`Microscope3D.metal`](Sources/FilmSimCore/Shaders/Microscope3D.metal) (instanced 3D hexagonal T-grains and volumetric dye billboards) include the same `CrystalCommon.metal` spatial hash, inspecting a 0.15 mm patch shows the exact crystals responsible for the full-frame render.
+`--grain-mode crystal` evaluates every individual crystal. `--grain-mode fast` replaces per-crystal loops in dense cells with a variance-matched Binomial draw distributed by exact 2D box-overlap area weights plus an in-SRAM 3×3 or 5×5 Jarvis Wiener-NPS filter, keeping real-time interactivity while closely matching crystal-mode statistics. Because [`crystal_microscope`](Sources/FilmSimCore/Shaders/SilverHalide.metal) (2D sub-micron crop) and [`Microscope3D.metal`](Sources/FilmSimCore/Shaders/Microscope3D.metal) (instanced 3D crystals and volumetric dye billboards) include the same `CrystalCommon.metal` spatial hash, inspecting a 0.15 mm patch shows the exact crystals responsible for the full-frame render.
 
 <p align="center">
   <picture>
@@ -206,7 +206,7 @@ Below is a full-frame render, 100% crop, and 0.15 mm Grain Microscope views comp
 
 ![Crystal grain at full frame, 100% crop, and under the Grain Microscope](docs/images/spread_grain.jpg)
 
-In the native app, the live 3D Emulsion Cutaway renders the exact same PCG32 crystal sites as faceted hexagonal T-grains, volumetric Jarvis dye clouds, translucent gelatin and Carey Lea filter slabs, and animated TIR halation rays:
+In the native app, the live 3D Emulsion Cutaway renders the exact same PCG32 crystal sites in each stock's crystal habit (tabular T-grains with a hash-picked mix of hexagonal, triangular and truncated-triangle plates for color stocks; cubic grains for conventional B&W like Tri-X, overridable per stock with `grainHabit`), volumetric Jarvis dye clouds, translucent gelatin and Carey Lea filter slabs, and animated TIR halation rays:
 
 ![Latent 3D Emulsion Cutaway showing Liminal 640T layers, crystals, dye clouds, and halation bounce rays](docs/images/methodology/emulsion_cutaway_3d.jpg)
 

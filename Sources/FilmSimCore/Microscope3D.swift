@@ -65,6 +65,8 @@ public struct Microscope3DSceneUniforms: Sendable {
     public var showUndeveloped: UInt32
     public var hasRemjet: UInt32
     public var rayGridRes: UInt32
+    /// `GrainHabit.gpuCode` (0 = tabular, 1 = cubic, 2 = octahedral).
+    public var grainHabit: UInt32
 
     public init(
         viewProj: simd_float4x4,
@@ -82,7 +84,8 @@ public struct Microscope3DSceneUniforms: Sendable {
         stage: UInt32,
         showUndeveloped: UInt32,
         hasRemjet: UInt32,
-        rayGridRes: UInt32
+        rayGridRes: UInt32,
+        grainHabit: UInt32
     ) {
         self.viewProj = viewProj
         self.cameraPos = cameraPos
@@ -100,6 +103,7 @@ public struct Microscope3DSceneUniforms: Sendable {
         self.showUndeveloped = showUndeveloped
         self.hasRemjet = hasRemjet
         self.rayGridRes = rayGridRes
+        self.grainHabit = grainHabit
     }
 }
 
@@ -185,46 +189,143 @@ public struct Microscope3DSlabGeometry: Sendable {
 
 /// Shared pure-Metal geometry, attachment, and projection helpers for the 3D Emulsion Cutaway.
 public enum Microscope3DGeometry {
-    /// Builds the procedural faceted hexagonal tabular AgBr/AgI crystal mesh.
-    public static func buildHexCrystalMesh() -> [Microscope3DCrystalVertex] {
-        var verts: [Microscope3DCrystalVertex] = []
-        let sides = 6
-        let halfH: Float = 0.55
-        let topR: Float = 0.86
-        let midR: Float = 1.0
+    /// Crystal shapes in `buildCrystalMeshAtlas()`, in slot order. `m3d_crystal_vert` picks a slot per crystal:
+    /// tabular stocks mix hexagon / truncated triangle / triangle, cubic and octahedral stocks use one shape.
+    public enum CrystalShape: Int, CaseIterable, Sendable {
+        case hexagon = 0
+        case truncatedTriangle = 1
+        case triangle = 2
+        case cube = 3
+        case octahedron = 4
+    }
 
-        func ring(_ r: Float, _ y: Float, _ i: Int) -> SIMD3<Float> {
-            let a = (Float(i % sides) / Float(sides)) * 2.0 * .pi
-            return SIMD3<Float>(cos(a) * r, y, sin(a) * r)
+    /// Vertices per atlas slot (`M3D_CRYSTAL_VERTS_PER_SHAPE` in `Microscope3D.metal`).
+    /// Shapes with fewer vertices are padded with degenerate triangles, which the rasterizer skips.
+    public static let crystalVertsPerShape = 108
+
+    /// Builds every crystal shape into one vertex buffer of `CrystalShape.allCases.count * crystalVertsPerShape` vertices.
+    public static func buildCrystalMeshAtlas() -> [Microscope3DCrystalVertex] {
+        let pad = Microscope3DCrystalVertex(pos: SIMD4<Float>(0, 0, 0, 1), normal: SIMD4<Float>(0, 1, 0, 0))
+        var atlas: [Microscope3DCrystalVertex] = []
+        for shape in CrystalShape.allCases {
+            let verts = buildCrystalMesh(shape)
+            precondition(verts.count <= crystalVertsPerShape, "\(shape) mesh exceeds the atlas slot")
+            atlas += verts
+            atlas += Array(repeating: pad, count: crystalVertsPerShape - verts.count)
         }
+        return atlas
+    }
 
-        func appendTri(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) {
-            let n = simd_normalize(simd_cross(b - a, c - a))
-            let n4 = SIMD4<Float>(n.x, n.y, n.z, 0)
-            verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(a.x, a.y, a.z, 1), normal: n4))
-            verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(b.x, b.y, b.z, 1), normal: n4))
-            verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(c.x, c.y, c.z, 1), normal: n4))
+    /// Builds one convex crystal mesh centred on the origin. Every shape has the same top-down silhouette area
+    /// as the unit-circumradius hexagon (3√3/2), so switching shape doesn't change apparent grain size.
+    public static func buildCrystalMesh(_ shape: CrystalShape) -> [Microscope3DCrystalVertex] {
+        let hexArea: Float = 1.5 * sqrt(3.0)
+        switch shape {
+        case .hexagon:
+            return tabularPlateMesh(outline: regularPolygon(sides: 6, radius: 1.0, startAngle: 0))
+        case .triangle:
+            // Equilateral triangle area = (3√3/4) R², so R = √2 matches the hexagon.
+            return tabularPlateMesh(outline: regularPolygon(sides: 3, radius: sqrt(2.0), startAngle: .pi / 2))
+        case .truncatedTriangle:
+            // Cut a fraction `t` of each edge off every corner; the area shrinks by (1 - 3t²).
+            let t: Float = 0.2
+            let corners = regularPolygon(sides: 3, radius: sqrt(2.0 / (1.0 - 3.0 * t * t)), startAngle: .pi / 2)
+            var outline: [SIMD2<Float>] = []
+            for k in 0..<3 {
+                let c = corners[k]
+                outline.append(c + t * (corners[(k + 2) % 3] - c))
+                outline.append(c + t * (corners[(k + 1) % 3] - c))
+            }
+            return tabularPlateMesh(outline: outline)
+        case .cube:
+            let h = 0.5 * sqrt(hexArea)
+            var verts: [Microscope3DCrystalVertex] = []
+            for axis in 0..<3 {
+                for sign: Float in [-1, 1] {
+                    var n = SIMD3<Float>(repeating: 0)
+                    n[axis] = sign * h
+                    var u = SIMD3<Float>(repeating: 0)
+                    u[(axis + 1) % 3] = h
+                    var v = SIMD3<Float>(repeating: 0)
+                    v[(axis + 2) % 3] = h
+                    appendOutwardTri(&verts, n - u - v, n + u - v, n + u + v)
+                    appendOutwardTri(&verts, n - u - v, n + u + v, n - u + v)
+                }
+            }
+            return verts
+        case .octahedron:
+            let k = sqrt(0.5 * hexArea)
+            var verts: [Microscope3DCrystalVertex] = []
+            for sx: Float in [-1, 1] {
+                for sy: Float in [-1, 1] {
+                    for sz: Float in [-1, 1] {
+                        appendOutwardTri(&verts, SIMD3<Float>(sx * k, 0, 0), SIMD3<Float>(0, sy * k, 0), SIMD3<Float>(0, 0, sz * k))
+                    }
+                }
+            }
+            return verts
+        }
+    }
+
+    /// Outline points on a circle (x, z), in increasing angle order.
+    private static func regularPolygon(sides: Int, radius: Float, startAngle: Float) -> [SIMD2<Float>] {
+        (0..<sides).map { i in
+            let a = startAngle + (Float(i) / Float(sides)) * 2.0 * .pi
+            return SIMD2<Float>(cos(a) * radius, sin(a) * radius)
+        }
+    }
+
+    /// Faceted tabular plate: the outline at mid-height, bevelled in to 86% on the flat top and bottom faces.
+    /// The vertex shader scales Y by the per-crystal thickness ratio.
+    private static func tabularPlateMesh(outline: [SIMD2<Float>]) -> [Microscope3DCrystalVertex] {
+        var verts: [Microscope3DCrystalVertex] = []
+        let n = outline.count
+        let halfH: Float = 0.55
+        let faceScale: Float = 0.86
+
+        func ring(_ i: Int, _ scale: Float, _ y: Float) -> SIMD3<Float> {
+            let p = outline[i % n] * scale
+            return SIMD3<Float>(p.x, y, p.y)
         }
 
         let topCenter = SIMD3<Float>(0, halfH, 0)
         let botCenter = SIMD3<Float>(0, -halfH, 0)
 
-        for i in 0..<sides {
-            let t0 = ring(topR, halfH, i)
-            let t1 = ring(topR, halfH, i + 1)
-            let m0 = ring(midR, 0.0, i)
-            let m1 = ring(midR, 0.0, i + 1)
-            let b0 = ring(topR, -halfH, i)
-            let b1 = ring(topR, -halfH, i + 1)
+        for i in 0..<n {
+            let t0 = ring(i, faceScale, halfH)
+            let t1 = ring(i + 1, faceScale, halfH)
+            let m0 = ring(i, 1.0, 0.0)
+            let m1 = ring(i + 1, 1.0, 0.0)
+            let b0 = ring(i, faceScale, -halfH)
+            let b1 = ring(i + 1, faceScale, -halfH)
 
-            appendTri(topCenter, t1, t0)
-            appendTri(t0, t1, m1)
-            appendTri(t0, m1, m0)
-            appendTri(m0, m1, b1)
-            appendTri(m0, b1, b0)
-            appendTri(botCenter, b0, b1)
+            appendOutwardTri(&verts, topCenter, t1, t0)
+            appendOutwardTri(&verts, t0, t1, m1)
+            appendOutwardTri(&verts, t0, m1, m0)
+            appendOutwardTri(&verts, m0, m1, b1)
+            appendOutwardTri(&verts, m0, b1, b0)
+            appendOutwardTri(&verts, botCenter, b0, b1)
         }
         return verts
+    }
+
+    /// Appends a flat-shaded triangle of a convex, origin-centred solid, flipping its winding if needed so the normal points outward.
+    private static func appendOutwardTri(
+        _ verts: inout [Microscope3DCrystalVertex],
+        _ a: SIMD3<Float>,
+        _ b: SIMD3<Float>,
+        _ c: SIMD3<Float>
+    ) {
+        var (b, c) = (b, c)
+        var n = simd_normalize(simd_cross(b - a, c - a))
+        if simd_dot(n, a + b + c) < 0 {
+            swap(&b, &c)
+            n = -n
+        }
+        let n4 = SIMD4<Float>(n.x, n.y, n.z, 0)
+        verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(a.x, a.y, a.z, 1), normal: n4))
+        verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(b.x, b.y, b.z, 1), normal: n4))
+        verts.append(Microscope3DCrystalVertex(pos: SIMD4<Float>(c.x, c.y, c.z, 1), normal: n4))
     }
 
     /// Builds opaque backing, translucent emulsion/base slabs, and wireframe edges for a 3D cutaway.
@@ -472,6 +573,8 @@ public final class Microscope3DData: @unchecked Sendable {
     public let halationBounceDecay: Float
     /// True for remjet-backed stocks (e.g. Vision3 500T), false for remjet-stripped stocks (e.g. Liminal 640T).
     public let hasRemjet: Bool
+    /// Crystal habit drawn in the cutaway (`stock.resolvedGrainHabit`).
+    public let grainHabit: GrainHabit
     /// `rayGridRes x rayGridRes` normalized [R, G, B, lum] exposure/density samples across the patch.
     public let rayGridRes: Int
     public let rayGridSamples: [SIMD4<Float>]
@@ -493,6 +596,7 @@ public final class Microscope3DData: @unchecked Sendable {
         halationStrength: SIMD3<Float>,
         halationBounceDecay: Float,
         hasRemjet: Bool,
+        grainHabit: GrainHabit,
         rayGridRes: Int,
         rayGridSamples: [SIMD4<Float>],
         gpuMilliseconds: Double
@@ -512,6 +616,7 @@ public final class Microscope3DData: @unchecked Sendable {
         self.halationStrength = halationStrength
         self.halationBounceDecay = halationBounceDecay
         self.hasRemjet = hasRemjet
+        self.grainHabit = grainHabit
         self.rayGridRes = rayGridRes
         self.rayGridSamples = rayGridSamples
         self.gpuMilliseconds = gpuMilliseconds
@@ -519,7 +624,6 @@ public final class Microscope3DData: @unchecked Sendable {
 }
 
 private struct Microscope3DExtractUniforms {
-    var isBW: UInt32
     var seed: UInt32
     var maxInstances: UInt32
     var cellsX: UInt32
@@ -539,6 +643,7 @@ private struct Microscope3DExtractUniforms {
     var sizeSpread: Float
     var dSpanCh: Float
     var isReversal: Float = 0.0
+    var grainHabit: UInt32
 }
 
 private struct Microscope3DRayGridUniforms {
@@ -634,7 +739,6 @@ extension FilmPipeline {
                 let cellsY = max(1, Int(cy1 - cy0 + 1))
 
                 var u = Microscope3DExtractUniforms(
-                    isBW: gp.isBWFlag,
                     seed: options.seed,
                     maxInstances: UInt32(allocCapacity),
                     cellsX: UInt32(cellsX),
@@ -653,7 +757,8 @@ extension FilmPipeline {
                     cloudRadiusUm: gp.cloudRadiusUm[s] * gp.channelRadiusScale[ch],
                     sizeSpread: grain.sizeSpread,
                     dSpanCh: dSpanCh,
-                    isReversal: (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0
+                    isReversal: (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0,
+                    grainHabit: prepared.stock.resolvedGrainHabit.gpuCode
                 )
                 enc.setBytes(&u, length: MemoryLayout<Microscope3DExtractUniforms>.stride, index: 0)
 
@@ -730,6 +835,7 @@ extension FilmPipeline {
             halationStrength: halo,
             halationBounceDecay: stock.optics.halationBounceDecay,
             hasRemjet: hasRemjet,
+            grainHabit: stock.resolvedGrainHabit,
             rayGridRes: rayGridRes,
             rayGridSamples: raySamples,
             gpuMilliseconds: gpuMs

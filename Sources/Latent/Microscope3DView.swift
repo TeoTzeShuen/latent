@@ -221,7 +221,7 @@ final class Microscope3DNSView: NSView {
             drDesc.isDepthWriteEnabled = false
             depthReadOnlyState = context.device.makeDepthStencilState(descriptor: drDesc)
 
-            buildHexCrystalMesh(device: context.device)
+            buildCrystalMeshAtlas(device: context.device)
         } catch {
             NSLog("Microscope3D pipeline init error: \(error)")
         }
@@ -349,11 +349,12 @@ final class Microscope3DNSView: NSView {
         depthTex = attachments.depth
     }
 
-    // MARK: - Procedural Faceted Hexagonal Tabular Crystal Mesh (AgBr/AgI T-Grain)
+    // MARK: - Procedural Crystal Mesh Atlas (tabular / cubic / octahedral AgX habits)
 
-    private func buildHexCrystalMesh(device: MTLDevice) {
-        let verts = Microscope3DGeometry.buildHexCrystalMesh()
-        crystalMeshVertexCount = verts.count
+    private func buildCrystalMeshAtlas(device: MTLDevice) {
+        let verts = Microscope3DGeometry.buildCrystalMeshAtlas()
+        // Each instance draws one atlas slot; m3d_crystal_vert offsets into the slot for its shape.
+        crystalMeshVertexCount = Microscope3DGeometry.crystalVertsPerShape
         crystalMeshBuffer = verts.withUnsafeBytes { ptr in
             device.makeBuffer(bytes: ptr.baseAddress!, length: verts.count * MemoryLayout<CrystalMeshVertex>.stride, options: .storageModeShared)
         }
@@ -775,7 +776,8 @@ final class Microscope3DNSView: NSView {
                 stage: UInt32(stage.rawValue),
                 showUndeveloped: showUndeveloped ? 1 : 0,
                 hasRemjet: data.hasRemjet ? 1 : 0,
-                rayGridRes: UInt32(data.rayGridRes)
+                rayGridRes: UInt32(data.rayGridRes),
+                grainHabit: data.grainHabit.gpuCode
             )
 
             ensureSlabBuffers(
@@ -1208,6 +1210,7 @@ struct Microscope3DWindowView: View {
                             telemetryRow("Physical Crystals", DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch))
                             telemetryRow("Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) (\(developedPercent(d))%)")
                             telemetryRow("Rendered 3D", DarkroomViewModel.formatCrystals(UInt64(d.instanceCount)))
+                            telemetryRow("Grain Habit", d.grainHabit.rawValue.capitalized)
                             telemetryRow("Backing", d.hasRemjet ? "Carbon Remjet" : (d.halationStrength.x > 0.12 ? "Remjet Removed" : "Anti-Halation Dye"))
                             telemetryRow("Red Halation", String(format: "%.0f%%", d.halationStrength.x * 100.0))
                             telemetryRow("Extract GPU", DarkroomViewModel.formatMs(d.gpuMilliseconds))

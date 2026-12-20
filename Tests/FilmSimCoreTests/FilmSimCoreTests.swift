@@ -520,6 +520,9 @@ import Testing
     #expect(liminal.hasRemjet == false)
     #expect(liminal.halationStrength.x > v3.halationStrength.x * 5.0)
     #expect(trix.isBW == true && trix.rayGridSamples.count == 25)
+    // Crystal habit defaults: tabular for color stocks, cubic for conventional B&W.
+    #expect(v3.grainHabit == .tabular && liminal.grainHabit == .tabular && portra.grainHabit == .tabular)
+    #expect(trix.grainHabit == .cubic)
 
     // Developed instances fill the front of the buffer, undeveloped ones the back, with no overlap.
     let instances = v3.instanceBuffer.contents().bindMemory(
@@ -541,6 +544,42 @@ import Testing
     #expect(capped.instanceCount == 2048)
     #expect(capped.wasCapped == true)
     #expect(capped.totalCrystalsInPatch > 100_000)
+}
+
+@Test func crystalMeshAtlasShapesAreOutwardFacingAndHabitIsDecodable() throws {
+    let atlas = Microscope3DGeometry.buildCrystalMeshAtlas()
+    let slot = Microscope3DGeometry.crystalVertsPerShape
+    #expect(atlas.count == Microscope3DGeometry.CrystalShape.allCases.count * slot)
+
+    let expectedTriangles: [Microscope3DGeometry.CrystalShape: Int] = [
+        .hexagon: 36, .truncatedTriangle: 36, .triangle: 18, .cube: 12, .octahedron: 8,
+    ]
+    for shape in Microscope3DGeometry.CrystalShape.allCases {
+        let mesh = Microscope3DGeometry.buildCrystalMesh(shape)
+        #expect(mesh.count == expectedTriangles[shape]! * 3, "\(shape) triangle count")
+        // Atlas slot holds the mesh followed by zero-area padding.
+        let base = shape.rawValue * slot
+        #expect(atlas[base..<(base + mesh.count)].map(\.pos) == mesh.map(\.pos))
+        #expect(atlas[(base + mesh.count)..<(base + slot)].allSatisfy { simd_length(SIMD3($0.pos.x, $0.pos.y, $0.pos.z)) == 0 })
+
+        for t in stride(from: 0, to: mesh.count, by: 3) {
+            let a = SIMD3(mesh[t].pos.x, mesh[t].pos.y, mesh[t].pos.z)
+            let b = SIMD3(mesh[t + 1].pos.x, mesh[t + 1].pos.y, mesh[t + 1].pos.z)
+            let c = SIMD3(mesh[t + 2].pos.x, mesh[t + 2].pos.y, mesh[t + 2].pos.z)
+            let n = SIMD3(mesh[t].normal.x, mesh[t].normal.y, mesh[t].normal.z)
+            #expect(simd_length(simd_cross(b - a, c - a)) > 1e-4, "\(shape) has a degenerate triangle")
+            #expect(simd_dot(n, simd_normalize(simd_cross(b - a, c - a))) > 0.999, "\(shape) winding disagrees with normal")
+            #expect(simd_dot(n, a + b + c) > 0, "\(shape) normal points inward")
+        }
+    }
+
+    // Explicit habit in a stock profile overrides the kind-based default.
+    let addons = AddonLibrary(userAddonsRoot: FileManager.default.temporaryDirectory.appendingPathComponent("latent-habit-\(UUID().uuidString)"))
+    var stock = try addons.stock(id: "liminal_640t")
+    #expect(stock.grainHabit == nil && stock.resolvedGrainHabit == .tabular)
+    stock.grainHabit = .octahedral
+    let decoded = try JSONDecoder().decode(FilmStockProfile.self, from: JSONEncoder().encode(stock))
+    #expect(decoded.resolvedGrainHabit == .octahedral)
 }
 
 @Test func microscope3DCutawayGeometryBuffersAndOffscreenRenderPass() throws {
@@ -605,12 +644,12 @@ import Testing
     drDesc.isDepthWriteEnabled = false
     let depthReadOnlyState = try #require(device.makeDepthStencilState(descriptor: drDesc))
 
-    let hexVerts = Microscope3DGeometry.buildHexCrystalMesh()
-    #expect(!hexVerts.isEmpty)
-    let hexBuf = try #require(hexVerts.withUnsafeBytes { ptr in
+    let atlasVerts = Microscope3DGeometry.buildCrystalMeshAtlas()
+    #expect(atlasVerts.count == Microscope3DGeometry.CrystalShape.allCases.count * Microscope3DGeometry.crystalVertsPerShape)
+    let atlasBuf = try #require(atlasVerts.withUnsafeBytes { ptr in
         device.makeBuffer(
             bytes: ptr.baseAddress!,
-            length: hexVerts.count * MemoryLayout<Microscope3DCrystalVertex>.stride,
+            length: atlasVerts.count * MemoryLayout<Microscope3DCrystalVertex>.stride,
             options: .storageModeShared
         )
     })
@@ -706,7 +745,8 @@ import Testing
             stage: 1,
             showUndeveloped: 1,
             hasRemjet: data.hasRemjet ? 1 : 0,
-            rayGridRes: UInt32(data.rayGridRes)
+            rayGridRes: UInt32(data.rayGridRes),
+            grainHabit: data.grainHabit.gpuCode
         )
 
         let rp = MTLRenderPassDescriptor()
@@ -735,7 +775,7 @@ import Testing
         if data.instanceCount > 0 {
             enc.setRenderPipelineState(crystalPSO)
             enc.setDepthStencilState(depthWriteState)
-            enc.setVertexBuffer(hexBuf, offset: 0, index: 0)
+            enc.setVertexBuffer(atlasBuf, offset: 0, index: 0)
             enc.setVertexBuffer(data.instanceBuffer, offset: 0, index: 1)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 2)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<Microscope3DSceneUniforms>.stride, index: 2)
@@ -743,7 +783,7 @@ import Testing
                 enc.drawPrimitives(
                     type: .triangle,
                     vertexStart: 0,
-                    vertexCount: hexVerts.count,
+                    vertexCount: Microscope3DGeometry.crystalVertsPerShape,
                     instanceCount: data.developedInstanceCount,
                     baseInstance: 0
                 )
@@ -752,7 +792,7 @@ import Testing
                 enc.drawPrimitives(
                     type: .triangle,
                     vertexStart: 0,
-                    vertexCount: hexVerts.count,
+                    vertexCount: Microscope3DGeometry.crystalVertsPerShape,
                     instanceCount: data.undevelopedInstanceCount,
                     baseInstance: data.undevelopedInstanceStart
                 )

@@ -18,7 +18,6 @@ struct Crystal3DInstance {
 };
 
 struct Microscope3DExtractUniforms {
-    uint   isBW;
     uint   seed;
     uint   maxInstances;
     uint   cellsX;
@@ -38,6 +37,7 @@ struct Microscope3DExtractUniforms {
     float  sizeSpread;
     float  dSpanCh;
     float  isReversal;
+    uint   grainHabit;   // 0 = tabular, 1 = cubic, 2 = octahedral
 };
 
 struct Microscope3DRayGridUniforms {
@@ -123,7 +123,8 @@ kernel void m3d_extract_crystals(
         // Extra deterministic 3D attributes (Z depth in sublayer + crystal orientation).
         float jz = rand01(crng);
         float yaw = rand01(crng) * 6.2831853f;
-        float tiltMax = (u.isBW != 0u) ? 1.05f : 0.42f;
+        // Tabular plates settle flat during coating; cubic and octahedral grains sit at random angles.
+        float tiltMax = (u.grainHabit == 0u) ? 0.42f : 1.05f;
         float pitch = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
         float roll = (rand01(crng) * 2.0f - 1.0f) * tiltMax;
 
@@ -241,6 +242,7 @@ struct Scene3DUniforms {
     uint     showUndeveloped;
     uint     hasRemjet;
     uint     rayGridRes;
+    uint     grainHabit;     // 0 = tabular, 1 = cubic, 2 = octahedral
 };
 
 inline float m3d_channelWorldY(constant Scene3DUniforms &s, uint ch, float localY) {
@@ -253,8 +255,11 @@ inline float m3d_channelWorldY(constant Scene3DUniforms &s, uint ch, float local
 }
 
 // ---------------------------------------------------------------------------
-// 4. Instanced 3D Silver Halide Crystal Shaders (Faceted Hexagonal T-Grain)
+// 4. Instanced 3D Silver Halide Crystal Shaders (tabular / cubic / octahedral habit)
 // ---------------------------------------------------------------------------
+// Mesh atlas slots from Microscope3DGeometry.buildCrystalMeshAtlas():
+// 0 = hexagon, 1 = truncated triangle, 2 = triangle (tabular), 3 = cube, 4 = octahedron.
+constant uint M3D_CRYSTAL_VERTS_PER_SHAPE = 108u;
 struct CrystalMeshVertex {
     float4 pos;
     float4 normal;
@@ -304,7 +309,24 @@ vertex CrystalVSOut m3d_crystal_vert(
     float physCrystalR = radiusUm * ((s.isBW != 0u) ? 0.56f : 0.34f) * s.crystalScale;
     physCrystalR = clamp(physCrystalR, 0.14f, 1.40f);
 
-    float thicknessRatio = (s.isBW != 0u) ? 0.72f : ((inst.sublayer == 0u) ? 0.32f : 0.44f);
+    // Per-crystal shape and thickness from a hash of the crystal's position, which is itself fixed by the
+    // spatial crystal hash, so a crystal keeps its shape across re-extracts and stage changes.
+    uint shapeHash = pcgHash(as_type<uint>(inst.posAndRadius.x) ^ pcgHash(as_type<uint>(inst.posAndRadius.z)));
+    float shapeU = float(shapeHash >> 8u) * (1.0f / 16777216.0f);
+    uint shape;
+    float thicknessRatio;
+    if (s.grainHabit == 1u) {
+        shape = 3u;
+        thicknessRatio = 1.0f;
+    } else if (s.grainHabit == 2u) {
+        shape = 4u;
+        thicknessRatio = 1.0f;
+    } else {
+        // Tabular mix: mostly hexagons, then truncated triangles and sharp triangles.
+        shape = (shapeU < 0.55f) ? 0u : ((shapeU < 0.80f) ? 1u : 2u);
+        float thicknessU = float(pcgHash(shapeHash) >> 8u) * (1.0f / 16777216.0f);
+        thicknessRatio = ((inst.sublayer == 0u) ? 0.32f : 0.44f) * (0.75f + 0.5f * thicknessU);
+    }
     if (inst.developed == 0u && s.stage != 0u) {
         physCrystalR *= 0.72f;
     }
@@ -312,7 +334,7 @@ vertex CrystalVSOut m3d_crystal_vert(
         physCrystalR *= 0.42f;
     }
 
-    CrystalMeshVertex mv = meshVerts[vid];
+    CrystalMeshVertex mv = meshVerts[shape * M3D_CRYSTAL_VERTS_PER_SHAPE + vid];
     float3 scaledLocal = float3(mv.pos.x * physCrystalR, mv.pos.y * physCrystalR * thicknessRatio, mv.pos.z * physCrystalR);
     float3 rotPos = m3d_rotateByQuat(scaledLocal, inst.rotQuat);
     float3 rotNorm = normalize(m3d_rotateByQuat(float3(mv.normal.x, mv.normal.y / max(thicknessRatio, 0.2f), mv.normal.z), inst.rotQuat));

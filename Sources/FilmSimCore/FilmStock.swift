@@ -6,6 +6,26 @@ public enum FilmKind: String, Codable, Sendable {
     case colorReversal
 }
 
+/// Silver halide crystal habit (outer grain shape) shown in the 3D cutaway.
+/// The AgBr lattice is always rock-salt cubic; the habit depends on how the emulsion was grown.
+public enum GrainHabit: String, Codable, Sendable {
+    /// Twinned {111} plates with hexagonal, triangular or truncated-triangle outlines (T-Grain, Sigma, T-Max, Delta).
+    case tabular
+    /// {100} cubes (conventional B&W such as Tri-X / HP5+, many papers).
+    case cubic
+    /// {111} octahedra (classic fast negative emulsions).
+    case octahedral
+
+    /// GPU code passed to `Microscope3D.metal` (0 = tabular, 1 = cubic, 2 = octahedral).
+    public var gpuCode: UInt32 {
+        switch self {
+        case .tabular: return 0
+        case .cubic: return 1
+        case .octahedral: return 2
+        }
+    }
+}
+
 /// Physical viewing / optical readout geometry of a print medium.
 public enum PrintMediaType: String, Codable, Sendable {
     /// Transmissive projection print (e.g., Kodak Vision 2383 cinema release print).
@@ -447,6 +467,8 @@ public struct FilmStockProfile: Codable, Sendable {
     public var midGrayLogE: Float
     /// Optional explicit backing hint for the 3D cutaway (if nil, inferred from `kind` and red halation).
     public var hasRemjet: Bool?
+    /// Optional explicit crystal habit for the 3D cutaway (if nil, cubic for B&W and tabular for color).
+    public var grainHabit: GrainHabit?
     /// Linear spectral sensitivities [3][81] (R, G, B; identical for B&W).
     public var sensitivity: [[Float]]
     /// Characteristic curve log10(E) knots [3][N].
@@ -464,6 +486,10 @@ public struct FilmStockProfile: Codable, Sendable {
     public var reciprocity: ReciprocityProfile?
     /// Optional multi-development-time datasheet H&D curves for push/pull interpolation.
     public var pushPullCurves: [PushPullCurve]?
+
+    public var resolvedGrainHabit: GrainHabit {
+        grainHabit ?? ((kind == .bwNegative) ? .cubic : .tabular)
+    }
 
     public var resolvedReciprocity: ReciprocityProfile {
         if let r = reciprocity { return r }

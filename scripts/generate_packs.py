@@ -540,6 +540,9 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
     is_cine = (fd.medium == "cine") and not is_bw
     is_clear_base = "aerocolor" in name_low
     has_remjet = is_cine and not is_clear_base
+    # 3D cutaway crystal habit: color and T-Max / Delta B&W are tabular; other B&W (Tri-X, HP5+ class) is cubic.
+    is_tabular_bw = any(k in name_low for k in ("t-max", "tmax", "delta"))
+    grain_habit = "tabular" if (not is_bw or is_tabular_bw) else "cubic"
 
     if is_bw:
         optics = {
@@ -598,6 +601,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         "balancedKelvin": balanced_k,
         "midGrayLogE": mid_gray_log_e,
         "hasRemjet": has_remjet,
+        "grainHabit": grain_habit,
         "sensitivity": sensitivity,
         "hdLogE": hd_log_e,
         "hdDensity": hd_density,
