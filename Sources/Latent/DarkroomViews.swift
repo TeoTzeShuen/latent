@@ -48,7 +48,7 @@ struct DarkroomRootView: View {
                             onViewportSizeChange: { model.viewportSize = $0 }
                         )
 
-                        if model.isLoadingFrame {
+                        if model.isDecodingRaw {
                             ProgressView("Decoding linear RAW…")
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 12)
@@ -556,6 +556,24 @@ private struct TelemetryStatusBar: View {
                 Label(gpu.name, systemImage: "cpu")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+            }
+
+            if let batch = model.batchProgress {
+                Divider().frame(height: 14)
+                HStack(spacing: 8) {
+                    ProgressView(value: Double(batch.done), total: Double(max(batch.total, 1)))
+                        .progressViewStyle(.linear)
+                        .tint(DarkroomTheme.amber)
+                        .frame(width: 150)
+                    Text("Generating previews \(batch.done)/\(batch.total)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(DarkroomTheme.amber)
+                    Button("Cancel") {
+                        model.cancelBatchPreviews()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
 
             if model.isDeveloping {

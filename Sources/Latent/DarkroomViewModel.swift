@@ -115,6 +115,17 @@ private struct FullDevelopPayload: Sendable {
     let metrics: RenderMetrics
 }
 
+private struct ProxyCacheKey: Hashable, Sendable {
+    let frameID: UUID
+    let decodeMode: RawDecodeMode
+    let highlightMode: RawHighlightMode
+}
+
+private enum RenderWorkerError: Error {
+    /// `loadFrame` was asked to use a cached proxy that is no longer there (evicted or never stored).
+    case proxyNotCached
+}
+
 /// Dedicated background actor owning Metal sessions and heavy LibRaw / crystal-simulation work
 /// so the SwiftUI main thread stays 100% responsive.
 private actor RenderWorker {
@@ -129,6 +140,8 @@ private actor RenderWorker {
 
     private var developedCache = DevelopedExportCache()
     private var thumbnailContext: CIContext?
+    private var proxyCache = LRUCache<ProxyCacheKey, DecodedFrame>(capacity: 24)
+    private var activeSource: FrameSource?
 
     init() throws {
         self.context = try MetalContext()
@@ -139,58 +152,112 @@ private actor RenderWorker {
         context.info
     }
 
+    /// Installs `decoded` (fresh from the decoder) or a cached proxy as the active frame and renders it. Never decodes:
+    /// a missing cache entry throws `proxyNotCached` so the view model can decode (off this actor) and retry.
     func loadFrame(
         frameID: UUID,
         generation: UInt64,
-        url: URL?,
-        bracketURLs: [URL]? = nil,
-        decodeMode: RawDecodeMode,
-        highlightMode: RawHighlightMode,
-        proxyMaxEdge: Int,
+        key: ProxyCacheKey?,
+        source: FrameSource,
+        decoded: DecodedFrame?,
         initialOptions: RenderOptions
     ) throws -> LoadedFramePayload? {
         guard generation >= latestLoadGeneration else { return nil }
         latestLoadGeneration = generation
 
-        let img: LinearImage
-        if let brackets = bracketURLs, brackets.count >= 2 {
-            img = try RawLoader.mergeExposureBrackets(
-                urls: brackets,
-                colorSpace: .linearDisplayP3,
-                decodeMode: decodeMode,
-                highlightMode: highlightMode
-            )
-        } else if let url {
-            img = try RawLoader.load(
-                url: url,
-                colorSpace: .linearDisplayP3,
-                decodeMode: decodeMode,
-                highlightMode: highlightMode
-            )
+        let frame: DecodedFrame
+        if let decoded {
+            frame = decoded
+            if let key { proxyCache.insert(decoded.proxyOnly, for: key) }
+        } else if let key, let hit = proxyCache.value(for: key) {
+            frame = hit
         } else {
-            img = RawLoader.makeSyntheticChart(width: 1440, height: 960, colorSpace: .linearDisplayP3)
+            throw RenderWorkerError.proxyNotCached
         }
 
-        let proxy = img.downsampled(maxLongEdge: proxyMaxEdge)
+        let proxy = frame.proxy
         let session = try FilmRenderSession(pipeline: pipeline, image: proxy)
         let (afterTex, metrics) = try session.renderTexture(options: initialOptions)
 
         self.activeFrameID = frameID
-        self.fullImage = img
+        self.activeSource = source
+        self.fullImage = decoded?.full
         self.proxySession = session
         self.fullSession = nil
         self.developedCache.clear()
 
         return LoadedFramePayload(
-            fullWidth: img.width,
-            fullHeight: img.height,
+            fullWidth: frame.fullWidth,
+            fullHeight: frame.fullHeight,
             proxyWidth: proxy.width,
             proxyHeight: proxy.height,
-            metadata: img.metadata,
+            metadata: frame.metadata,
             beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
             afterTex: SendableTexture(texture: afterTex),
             metrics: metrics
         )
+    }
+
+    func setProxyCacheCapacity(_ capacity: Int) {
+        proxyCache.setCapacity(capacity)
+    }
+
+    func hasCachedProxy(_ key: ProxyCacheKey) -> Bool {
+        proxyCache.peek(key) != nil
+    }
+
+    /// Cached proxy (marks it most recently used).
+    func cachedProxy(for key: ProxyCacheKey) -> DecodedFrame? {
+        proxyCache.value(for: key)
+    }
+
+    func cacheBatchProxy(_ decoded: DecodedFrame, key: ProxyCacheKey) {
+        proxyCache.insert(decoded.proxyOnly, for: key)
+    }
+
+    func removeCachedProxies(frameID: UUID) {
+        proxyCache.removeAll { $0.frameID == frameID }
+    }
+
+    /// How the active frame was decoded, so a later full decode reproduces it.
+    func activeSource(for frameID: UUID) -> FrameSource? {
+        activeFrameID == frameID ? activeSource : nil
+    }
+
+    /// True when Develop / Export of the active frame must first decode the full-resolution image: there is none,
+    /// and no developed image for these options that an export could reuse.
+    func needsFullImage(frameID: UUID, options: RenderOptions) -> Bool {
+        guard activeFrameID == frameID, fullImage == nil else { return false }
+        return developedCache.cachedImage(
+            frameID: frameID,
+            options: options,
+            addonsRevision: pipeline.addons.revision
+        ) == nil
+    }
+
+    /// Ignored unless `frameID` is still the active frame.
+    func setFullImage(_ image: LinearImage, frameID: UUID) {
+        guard activeFrameID == frameID else { return }
+        fullImage = image
+    }
+
+    /// Renders and encodes a thumbnail from a temporary session; never touches the active session or frame.
+    func makeBatchThumbnail(proxy: LinearImage, options: RenderOptions, maxLongEdge: Int) throws -> Data {
+        let session = try FilmRenderSession(pipeline: pipeline, image: proxy)
+        let (afterTex, _) = try session.renderTexture(options: options)
+        return try PreviewThumbnail.jpegData(
+            from: afterTex,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: maxLongEdge,
+            context: thumbnailCIContext()
+        )
+    }
+
+    private func thumbnailCIContext() -> CIContext {
+        if let existing = thumbnailContext { return existing }
+        let created = CIContext(mtlDevice: context.device)
+        thumbnailContext = created
+        return created
     }
 
     func renderProxy(frameID: UUID, options: RenderOptions) throws -> ProxyRenderPayload? {
@@ -209,18 +276,11 @@ private actor RenderWorker {
     /// JPEG thumbnail of `texture` for the Light Table; nil unless `frameID` is still the loaded frame.
     func makeThumbnail(frameID: UUID, texture: SendableTexture, maxLongEdge: Int) throws -> Data? {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
-        let ciContext: CIContext
-        if let existing = thumbnailContext {
-            ciContext = existing
-        } else {
-            ciContext = CIContext(mtlDevice: context.device)
-            thumbnailContext = ciContext
-        }
         return try PreviewThumbnail.jpegData(
             from: texture.texture,
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             maxLongEdge: maxLongEdge,
-            context: ciContext
+            context: thumbnailCIContext()
         )
     }
 
@@ -355,6 +415,8 @@ final class DarkroomViewModel {
     var frames: [RollFrame] = []
     var activeFrameID: UUID?
     var isLoadingFrame: Bool = false
+    /// True only while a RAW is actually being decoded for the active frame (drives the "Decoding linear RAW…" overlay).
+    var isDecodingRaw: Bool = false
     var errorMessage: String?
     var statusNotice: String?
     /// Settings captured by Copy Settings (grain seed is ignored on paste).
@@ -419,6 +481,29 @@ final class DarkroomViewModel {
     var isDeveloping: Bool = false
     var developProgress: Float = 0.0
     var developBannerText: String = ""
+
+    // Proxy cache & batch preview generation
+    static let proxyCacheCapacityKey = "proxyCacheCapacity"
+    static let defaultProxyCacheCapacity = 24
+    static let proxyCacheCapacityRange = 0...200
+
+    /// How many photos' editing proxies stay in RAM (~22 MB each). 0 turns the cache off.
+    var proxyCacheCapacity: Int = DarkroomViewModel.storedProxyCacheCapacity() {
+        didSet {
+            let clamped = min(max(proxyCacheCapacity, Self.proxyCacheCapacityRange.lowerBound), Self.proxyCacheCapacityRange.upperBound)
+            UserDefaults.standard.set(clamped, forKey: Self.proxyCacheCapacityKey)
+            if let worker {
+                // Read the value when the task runs so rapid stepper changes end on the latest one.
+                Task { [weak self] in
+                    guard let self else { return }
+                    await worker.setProxyCacheCapacity(self.clampedProxyCacheCapacity)
+                }
+            }
+        }
+    }
+    /// (done, total) while a batch preview run is active; nil otherwise.
+    var batchProgress: (done: Int, total: Int)?
+    var batchFailures: Int = 0
 
     // Darkroom parameters
     var stockID: String = "liminal_640t" {
@@ -501,6 +586,13 @@ final class DarkroomViewModel {
 
     // Internal worker & single-flight coalescing
     private var worker: RenderWorker?
+    private let decoder = RawDecodeQueue()
+    private var locateInvalidationTask: Task<Void, Never>?
+    private var batchTask: Task<Void, Never>?
+    private var batchToken: UUID?
+    /// Frames still to process; a request while a batch runs appends here (and grows `batchProgress.total`).
+    private var batchQueue: [UUID] = []
+    private var batchGenerated: Int = 0
     private var pendingLaunchURLs: [URL] = []
     private var suppressParameterRender: Bool = false
     /// True while a stored frame edit is being assigned: decode/highlight didSets must not reload or capture.
@@ -534,6 +626,16 @@ final class DarkroomViewModel {
     private var microscope3DWindowController: Microscope3DWindowController?
     private var activeCancelFlag: AtomicCancelFlag?
     private var activeJobToken: UUID?
+
+    private static func storedProxyCacheCapacity() -> Int {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: proxyCacheCapacityKey) != nil else { return defaultProxyCacheCapacity }
+        return min(max(defaults.integer(forKey: proxyCacheCapacityKey), proxyCacheCapacityRange.lowerBound), proxyCacheCapacityRange.upperBound)
+    }
+
+    private var clampedProxyCacheCapacity: Int {
+        min(max(proxyCacheCapacity, Self.proxyCacheCapacityRange.lowerBound), Self.proxyCacheCapacityRange.upperBound)
+    }
 
     init() {
         reloadAddons(triggerRender: false)
@@ -1271,6 +1373,11 @@ final class DarkroomViewModel {
         frames.first(where: { $0.id == activeFrameID })
     }
 
+    /// Grain mode used for proxy renders and thumbnails (`crystal` is only for the full-res develop).
+    private var previewRenderGrainMode: GrainMode {
+        previewGrainMode == .crystal ? .fast : previewGrainMode
+    }
+
     var currentPreviewOptions: RenderOptions {
         RenderOptions(
             stockID: stockID,
@@ -1295,7 +1402,7 @@ final class DarkroomViewModel {
             enlargerMtfSigmaMm: enlargerMtfSigmaMm,
             enlargerFlare: enlargerFlare,
             scanContrast: scanContrast,
-            grainMode: previewGrainMode == .crystal ? .fast : previewGrainMode,
+            grainMode: previewRenderGrainMode,
             grainScale: grainScale,
             microDirStrength: microDirStrength,
             seed: seed
@@ -1359,6 +1466,7 @@ final class DarkroomViewModel {
             let w = try await Task.detached(priority: .userInitiated) { try RenderWorker() }.value
             let ctx = w.context
             let info = await w.gpuInfo()
+            await w.setProxyCacheCapacity(clampedProxyCacheCapacity)
             self.worker = w
             self.metalContext = ctx
             self.gpuInfo = info
@@ -1439,6 +1547,7 @@ final class DarkroomViewModel {
         }
 
         var firstAddedID: UUID?
+        var newFrameIDs: [UUID] = []
         for url in rawURLs {
             if let existing = frames.first(where: { $0.sourceURL == url }) {
                 if firstAddedID == nil { firstAddedID = existing.id }
@@ -1454,10 +1563,30 @@ final class DarkroomViewModel {
                 fileRef: CatalogFileRef(url: url)
             )
             frames.append(frame)
+            newFrameIDs.append(frame.id)
             if firstAddedID == nil { firstAddedID = frame.id }
         }
         if let targetID = firstAddedID {
             selectFrame(targetID)
+        }
+        if newFrameIDs.count >= 2 {
+            // After the import returns, so the first frame's load has started behind the dialog.
+            Task { [weak self] in self?.promptGeneratePreviews(for: newFrameIDs) }
+        }
+    }
+
+    private func promptGeneratePreviews(for frameIDs: [UUID]) {
+        let alert = NSAlert()
+        alert.messageText = "Generate previews for \(frameIDs.count) photos?"
+        var info = "Latent decodes each RAW once to build its thumbnail and editing preview."
+        if clampedProxyCacheCapacity > 0 {
+            info += " The last \(clampedProxyCacheCapacity) stay in memory so they open instantly."
+        }
+        alert.informativeText = info
+        alert.addButton(withTitle: "Generate Previews")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn {
+            generatePreviews(for: frameIDs)
         }
     }
 
@@ -1513,6 +1642,7 @@ final class DarkroomViewModel {
         if frames[idx].isOffline {
             pendingLoadFrameID = nil
             isLoadingFrame = false
+            isDecodingRaw = false
             displayedAfterTexture = nil
             displayedBeforeTexture = nil
             errorMessage = "File not found: \(frames[idx].sourceURL?.path ?? frames[idx].name)"
@@ -1548,17 +1678,40 @@ final class DarkroomViewModel {
             let mode = decodeMode
             let hlMode = highlightMode
             let gen = loadGeneration
+            let source = FrameSource(url: url, bracketURLs: brackets, decodeMode: mode, highlightMode: hlMode)
+            // The HDR chart (no file) is cheap to rebuild and never cached.
+            let key: ProxyCacheKey? = url == nil
+                ? nil
+                : ProxyCacheKey(frameID: frameID, decodeMode: mode, highlightMode: hlMode)
             do {
-                guard let payload = try await worker.loadFrame(
-                    frameID: frameID,
-                    generation: gen,
-                    url: url,
-                    bracketURLs: brackets,
-                    decodeMode: mode,
-                    highlightMode: hlMode,
-                    proxyMaxEdge: 1400,
-                    initialOptions: opts
-                ) else {
+                var decoded: DecodedFrame?
+                var cacheHit = false
+                if let key {
+                    await locateInvalidationTask?.value
+                    cacheHit = await worker.hasCachedProxy(key)
+                    guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else { continue }
+                }
+                if !cacheHit {
+                    decoded = try await decodeForLoad(source)
+                    guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else { continue }
+                }
+                var loaded: LoadedFramePayload?
+                do {
+                    loaded = try await worker.loadFrame(
+                        frameID: frameID, generation: gen, key: key, source: source,
+                        decoded: decoded, initialOptions: opts
+                    )
+                } catch RenderWorkerError.proxyNotCached {
+                    // Evicted between the check and the load (e.g. by a batch): decode and retry once.
+                    guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else { continue }
+                    let fresh = try await decodeForLoad(source)
+                    guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else { continue }
+                    loaded = try await worker.loadFrame(
+                        frameID: frameID, generation: gen, key: key, source: source,
+                        decoded: fresh, initialOptions: opts
+                    )
+                }
+                guard let payload = loaded else {
                     continue
                 }
                 guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
@@ -1608,6 +1761,13 @@ final class DarkroomViewModel {
         }
     }
 
+    /// Decodes `source` into an editing proxy off the render worker, showing the "Decoding linear RAW…" overlay.
+    private func decodeForLoad(_ source: FrameSource) async throws -> DecodedFrame {
+        isDecodingRaw = true
+        defer { isDecodingRaw = false }
+        return try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: source.keepsFullDecodeOnOpen)
+    }
+
     /// Removes a frame from the Light Table and the catalog. The photo file on disk is never touched.
     func removeFrame(_ frameID: UUID) {
         commitPendingHistory()
@@ -1616,6 +1776,9 @@ final class DarkroomViewModel {
         frames.remove(at: idx)
         catalogStore.removePreview(for: frameID)
         thumbnails[frameID] = nil
+        if let worker {
+            Task { await worker.removeCachedProxies(frameID: frameID) }
+        }
         if wasActive {
             cancelDevelop()
             if frames.isEmpty {
@@ -1674,6 +1837,11 @@ final class DarkroomViewModel {
         }
         _ = frames[i].resolveFileRefs()
         scheduleCatalogSave()
+        // The new file may differ from the one the cached proxies were decoded from. The load loop waits for this
+        // before consulting the cache, so the reload below can't pick up the old file's proxy.
+        if let worker {
+            locateInvalidationTask = Task { await worker.removeCachedProxies(frameID: frameID) }
+        }
 
         if !frames[i].isOffline, frameID == activeFrameID || !isLoadingFrame {
             selectFrame(frameID)
@@ -1923,6 +2091,139 @@ final class DarkroomViewModel {
         }
     }
 
+    // MARK: - Batch Preview Generation
+
+    /// Online photo frames (not the HDR chart) that have no Light Table thumbnail yet.
+    var framesMissingPreviews: [UUID] {
+        frames.filter { $0.sourceURL != nil && !$0.isOffline && thumbnails[$0.id] == nil }.map(\.id)
+    }
+
+    func generateMissingPreviews() {
+        generatePreviews(for: framesMissingPreviews)
+    }
+
+    /// Decodes each frame's proxy once and renders its thumbnail, without touching the active frame or live parameters.
+    /// A request while a batch is running appends its frames to that batch.
+    func generatePreviews(for frameIDs: [UUID]) {
+        guard let worker else { return }
+        let queued = Set(batchQueue)
+        let additions = frameIDs.filter { !queued.contains($0) }
+        guard !additions.isEmpty else { return }
+        batchQueue.append(contentsOf: additions)
+        batchProgress = (batchProgress?.done ?? 0, (batchProgress?.total ?? 0) + additions.count)
+        guard batchTask == nil else { return }
+
+        let token = UUID()
+        batchToken = token
+        batchFailures = 0
+        batchGenerated = 0
+        batchTask = Task { [weak self] in
+            await self?.runBatchLoop(worker: worker, token: token)
+        }
+    }
+
+    func cancelBatchPreviews() {
+        guard batchTask != nil else { return }
+        let done = batchGenerated
+        batchTask?.cancel()
+        batchTask = nil
+        batchToken = nil
+        batchQueue.removeAll()
+        batchProgress = nil
+        statusNotice = "Preview generation cancelled after \(done) photo\(done == 1 ? "" : "s")."
+    }
+
+    private enum BatchOutcome { case generated, skipped, failed }
+
+    private func runBatchLoop(worker: RenderWorker, token: UUID) async {
+        while batchToken == token, !Task.isCancelled, !batchQueue.isEmpty {
+            let frameID = batchQueue.removeFirst()
+            let outcome = await generatePreview(for: frameID, worker: worker)
+            // Cancelled (or superseded) mid-frame: cancelBatchPreviews already reset the state.
+            guard batchToken == token, !Task.isCancelled else { return }
+            switch outcome {
+            case .generated: batchGenerated += 1
+            case .failed: batchFailures += 1
+            case .skipped: break
+            }
+            if let progress = batchProgress {
+                batchProgress = (progress.done + 1, progress.total)
+            }
+        }
+        guard batchToken == token else { return }
+        batchTask = nil
+        batchToken = nil
+        batchProgress = nil
+        var notice = "Generated previews for \(batchGenerated) photo\(batchGenerated == 1 ? "" : "s")."
+        if batchFailures > 0 { notice += " \(batchFailures) failed." }
+        statusNotice = notice
+    }
+
+    /// Options for a stored edit whose add-ons may be uninstalled: falls back like `coerceMissingAddons`
+    /// (first stock, scanner readout) without touching the live parameters.
+    private func batchRenderOptions(for edit: CatalogFrameEdit) -> RenderOptions? {
+        var settings = edit.settings
+        if !stocks.contains(where: { $0.id == settings.stockID }) {
+            guard let fallback = stocks.first else { return nil }
+            settings.stockID = fallback.id
+        }
+        switch settings.readout {
+        case let .print(paperID) where !loadedPapers.contains(where: { $0.profile.id == paperID }):
+            settings.readout = .scanner
+        case let .lut(lutID) where !loadedLUTs.contains(where: { $0.lut.id == lutID }):
+            settings.readout = .scanner
+        default:
+            break
+        }
+        return settings.renderOptions(grainMode: previewRenderGrainMode)
+    }
+
+    /// Staleness: the frame may be removed, edited or the batch cancelled while a decode / render is in flight,
+    /// so state is re-checked after every await.
+    private func generatePreview(for frameID: UUID, worker: RenderWorker) async -> BatchOutcome {
+        guard let idx = frames.firstIndex(where: { $0.id == frameID }),
+              let url = frames[idx].sourceURL, !frames[idx].isOffline else { return .skipped }
+        let edit = frames[idx].edit ?? defaultFrameEdit()
+        guard let options = batchRenderOptions(for: edit) else { return .failed }
+        let source = FrameSource(
+            url: url, bracketURLs: frames[idx].bracketURLs,
+            decodeMode: edit.decodeMode, highlightMode: edit.highlightMode
+        )
+        let key = ProxyCacheKey(frameID: frameID, decodeMode: edit.decodeMode, highlightMode: edit.highlightMode)
+
+        var decoded = await worker.cachedProxy(for: key)
+        guard !Task.isCancelled, frames.contains(where: { $0.id == frameID }) else { return .skipped }
+        if decoded != nil, thumbnails[frameID] != nil { return .skipped }
+
+        do {
+            if decoded == nil {
+                let fresh = try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: false)
+                guard !Task.isCancelled, frames.contains(where: { $0.id == frameID }) else { return .skipped }
+                await worker.cacheBatchProxy(fresh, key: key)
+                decoded = fresh
+            }
+            guard let decoded else { return .failed }
+            let data = try await worker.makeBatchThumbnail(
+                proxy: decoded.proxy, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge
+            )
+            guard !Task.isCancelled, let i = frames.firstIndex(where: { $0.id == frameID }) else { return .skipped }
+            if frames[i].fullWidth != decoded.fullWidth || frames[i].fullHeight != decoded.fullHeight {
+                frames[i].fullWidth = decoded.fullWidth
+                frames[i].fullHeight = decoded.fullHeight
+                scheduleCatalogSave()
+            }
+            // The edit changed while rendering (the active frame's own thumbnail update covers it): don't save a stale one.
+            guard (frames[i].edit ?? defaultFrameEdit()) == edit else { return .skipped }
+            try catalogStore.savePreview(data, for: frameID)
+            if let image = NSImage(data: data) {
+                thumbnails[frameID] = image
+            }
+            return .generated
+        } catch {
+            return .failed
+        }
+    }
+
     // MARK: - Full-Resolution Crystal Develop & Export
 
     func developFullResolution() {
@@ -1941,6 +2242,10 @@ final class DarkroomViewModel {
 
         Task {
             do {
+                try await ensureFullImage(
+                    worker: worker, frameID: frameID, options: opts,
+                    cancelFlag: cancelFlag, restoreBanner: "Developing silver halide crystals…"
+                )
                 let payload = try await worker.developFullRes(
                     frameID: frameID,
                     options: opts,
@@ -1984,6 +2289,28 @@ final class DarkroomViewModel {
                 self.errorMessage = "Develop failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Develop / Export need the full-resolution decode, which half-size proxy loads don't keep: decode it now
+    /// (off the render worker, with its own banner) and hand it to the worker. Throws `.cancelled` if the user
+    /// cancelled or the frame changed meanwhile, discarding the decode.
+    private func ensureFullImage(
+        worker: RenderWorker,
+        frameID: UUID,
+        options: RenderOptions,
+        cancelFlag: AtomicCancelFlag,
+        restoreBanner: String
+    ) async throws {
+        guard await worker.needsFullImage(frameID: frameID, options: options) else { return }
+        guard let source = await worker.activeSource(for: frameID) else { throw FilmPipelineError.cancelled }
+        developBannerText = "Decoding full-resolution RAW…"
+        developProgress = 0.0
+        let full = try await decoder.decodeFull(source)
+        guard !cancelFlag.isCancelled, activeFrameID == frameID else { throw FilmPipelineError.cancelled }
+        await worker.setFullImage(full, frameID: frameID)
+        guard !cancelFlag.isCancelled, activeFrameID == frameID else { throw FilmPipelineError.cancelled }
+        developBannerText = restoreBanner
+        developProgress = 0.0
     }
 
     func cancelDevelop() {
@@ -2076,6 +2403,10 @@ final class DarkroomViewModel {
 
         Task {
             do {
+                try await ensureFullImage(
+                    worker: worker, frameID: frameID, options: opts,
+                    cancelFlag: cancelFlag, restoreBanner: self.developBannerText
+                )
                 _ = try await worker.exportImage(
                     frameID: frameID,
                     to: outURL,

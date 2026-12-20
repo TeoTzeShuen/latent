@@ -82,7 +82,9 @@ struct LatentApp: App {
     private let model = DarkroomViewModel()
 
     var body: some Scene {
-        WindowGroup("Latent") {
+        // Single main window: Finder "Open With" of several files must not spawn a window per file
+        // (all windows would share the one model anyway).
+        Window("Latent", id: "main") {
             DarkroomRootView(model: model)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 1120, minHeight: 720)
@@ -198,6 +200,11 @@ struct LatentApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(model.activeFrameID == nil)
 
+                Button("Generate Missing Previews") {
+                    model.generateMissingPreviews()
+                }
+                .disabled(model.batchProgress != nil || model.framesMissingPreviews.isEmpty)
+
                 Divider()
 
                 Button("Zoom to Fit") {
@@ -215,6 +222,10 @@ struct LatentApp: App {
                 }
                 .keyboardShortcut("2", modifiers: .command)
             }
+        }
+
+        Settings {
+            LatentSettingsView(model: model)
         }
     }
 }

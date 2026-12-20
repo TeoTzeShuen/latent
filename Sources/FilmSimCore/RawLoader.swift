@@ -28,11 +28,16 @@ public enum RawLoader {
     /// Decodes a camera RAW file, OpenEXR (`.exr`), 32-bit float TIFF (`.tif`/`.tiff`),
     /// or floating-point HDR DNG into a strictly linear scene-referred float32 RGBA image
     /// preserving unbounded `> 1.0` linear headroom and extracted camera metadata.
+    ///
+    /// `halfSize` opts into LibRaw's `half_size` mode (each 2x2 Bayer block averaged into one pixel, no demosaic,
+    /// a quarter of the pixels) for fast proxy/thumbnail decodes. It has no effect on float HDR inputs
+    /// (EXR/TIFF, floating-point DNG) or `highlightMode == .gpuBayer`, which always decode at full resolution.
     public static func load(
         url: URL,
         colorSpace: WorkingColorSpace = .linearDisplayP3,
         decodeMode: RawDecodeMode = .cameraWB,
-        highlightMode: RawHighlightMode = .clip
+        highlightMode: RawHighlightMode = .clip,
+        halfSize: Bool = false
     ) throws -> LinearImage {
         let ext = url.pathExtension.lowercased()
         if floatHDRExtensions.contains(ext) {
@@ -72,9 +77,13 @@ public enum RawLoader {
             lr.pointee.params.use_auto_wb = 0
         }
         lr.pointee.params.user_qual = 3 // AHD demosaicing
+        if halfSize && highlightMode != .gpuBayer {
+            lr.pointee.params.half_size = 1
+        }
 
         try check(libraw_open_file(lr, url.path), stage: "open_file")
         var metadata = extractMetadata(from: lr, decodeMode: decodeMode, highlightMode: highlightMode)
+        let expectedFullSize = outputSize(of: lr)
         try check(libraw_unpack(lr), stage: "unpack")
 
         // Detect floating-point HDR DNGs (e.g. Lightroom 16/32-bit float HDR merge) directly from LibRaw's
@@ -152,8 +161,26 @@ public enum RawLoader {
             scale: headroomScale
         )
         metadata.peakLinearValue = image.metadata.peakLinearValue
+        // Record the full-decode size only when half-size actually shrank the output (it is a no-op on some
+        // non-Bayer sources), so `fullWidth/fullHeight` is non-nil exactly when the caller got a reduced image.
+        if lr.pointee.params.half_size != 0,
+           expectedFullSize.width != image.width || expectedFullSize.height != image.height {
+            metadata.fullWidth = expectedFullSize.width
+            metadata.fullHeight = expectedFullSize.height
+        }
         image.metadata = metadata
         return image
+    }
+
+    /// Output dimensions a full (non-half-size) `dcraw_process` produces, from LibRaw's active-area `sizes`
+    /// (`width`/`height`), swapped when `flip` rotates by 90 degrees (LibRaw flip 5 / 6, i.e. `flip & 4`).
+    /// Must be read after `open_file` and before any half-size adjustment of `iwidth`/`iheight`.
+    private static func outputSize(of lr: UnsafePointer<libraw_data_t>) -> (width: Int, height: Int) {
+        let sizesPtr = UnsafeRawPointer(lr).advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.sizes)!)
+            .assumingMemoryBound(to: libraw_image_sizes_t.self)
+        let w = Int(sizesPtr.pointee.width)
+        let h = Int(sizesPtr.pointee.height)
+        return Int(sizesPtr.pointee.flip) & 4 != 0 ? (h, w) : (w, h)
     }
 
     /// Extracts black-subtracted 2x2 Bayer CFA from an unpacked LibRaw handle and executes pure-Metal

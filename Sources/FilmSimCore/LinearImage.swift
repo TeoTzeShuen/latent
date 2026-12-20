@@ -112,6 +112,10 @@ public struct RawImageMetadata: Sendable, Equatable {
     public var focalLengthMm: Float?
     public var cameraMake: String?
     public var cameraModel: String?
+    /// Output size a full-resolution decode of this file would produce. Set only when a half-size decode
+    /// (`RawLoader.load(halfSize: true)`) actually took effect, so callers can still report the true size; nil otherwise.
+    public var fullWidth: Int?
+    public var fullHeight: Int?
 
     public init(
         decodeMode: RawDecodeMode = .cameraWB,
@@ -125,7 +129,9 @@ public struct RawImageMetadata: Sendable, Equatable {
         aperture: Float? = nil,
         focalLengthMm: Float? = nil,
         cameraMake: String? = nil,
-        cameraModel: String? = nil
+        cameraModel: String? = nil,
+        fullWidth: Int? = nil,
+        fullHeight: Int? = nil
     ) {
         self.decodeMode = decodeMode
         self.highlightMode = highlightMode
@@ -139,6 +145,8 @@ public struct RawImageMetadata: Sendable, Equatable {
         self.focalLengthMm = focalLengthMm
         self.cameraMake = cameraMake
         self.cameraModel = cameraModel
+        self.fullWidth = fullWidth
+        self.fullHeight = fullHeight
     }
 }
 
