@@ -97,6 +97,7 @@ struct DarkroomRootView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("Dismiss")
+                                .accessibilityLabel("Dismiss")
                             }
                             .font(.system(size: 11.5))
                             .floatingCapsule()

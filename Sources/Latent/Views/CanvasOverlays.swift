@@ -23,6 +23,7 @@ struct CanvasProgressCapsules: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss")
+                    .accessibilityLabel("Dismiss")
                 }
                 .floatingCapsule()
                 .frame(maxWidth: 620)
@@ -60,6 +61,7 @@ struct CanvasProgressCapsules: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss")
+                    .accessibilityLabel("Dismiss")
                 }
                 .floatingCapsule()
                 .frame(maxWidth: 560)
@@ -97,6 +99,7 @@ struct CanvasProgressCapsules: View {
             }
             .buttonStyle(.borderless)
             .help(cancelHelp)
+            .accessibilityLabel(cancelHelp)
         }
         .floatingCapsule()
     }

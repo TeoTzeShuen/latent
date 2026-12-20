@@ -1,6 +1,7 @@
 # UI overhaul (Photomator-style, "more Mac") — Spec
 
-Status: approved for implementation (2026-12-21). Reference: Photomator's Mac editor (unified toolbar, floating inspector with
+Status: implemented 2026-12-21 (Phases 0–6, from `dd253e8`; see §4 for deviations). Before/after screenshots:
+`docs/specs/ui-overhaul/baseline/` and `after/` (gitignored, Syncthing only). Reference: Photomator's Mac editor (unified toolbar, floating inspector with
 per-section reset and switches, preset strip with live thumbnails, floating histogram). Mockups:
 `docs/specs/ui-overhaul/mockups/main-window.html` and `cutaway-window.html`. Their `.jpg` images are gitignored, so they move
 between machines through Syncthing only; regenerate them with `filmsim-cli render samples/sampleiPhone.dng --grain-mode none
@@ -99,3 +100,21 @@ and the 3D window compared with `docs/specs/ui-overhaul/baseline/`, and a hand-t
 ### Phase 6 — Polish
 - VoiceOver labels for icon-only buttons and custom sliders; README screenshots redone (no people, per the repo rule);
   HANDOFF and README updated.
+
+## 4. Outcome and deviations
+
+- **Phase 2 moved the stock list out early.** The Film Stock card list left the inspector in Phase 2 (the stock menu replaced
+  it), not Phase 3; its context actions went to the inspector's "…" footer and later to the strip's context menus. The
+  inspector's Recipes section was removed in Phase 3 (strip + toolbar "…" menu cover it).
+- **Develop pill** uses a custom `ButtonStyle`: the macOS 26+ toolbar restyles `.borderedProminent` / `.glassProminent` into a
+  plain glass button.
+- **No RAW / passthrough strip group:** `passthrough` is a CLI stock, not an installed one; the Before toggle shows the scan.
+- **Sidebar selection colour is the system accent, not amber.** An app accent needs `NSAccentColorName` + a compiled asset
+  catalog (`actool`, Xcode only); a hand-drawn highlight would lose the native list's keyboard and VoiceOver behaviour.
+- **Grain switch** toggles preview grain only and does not dim its rows: Grain Scale and Micro-DIR still apply to Develop.
+- **README** has no UI screenshots (only rendered spreads), so none were redone; the add-on instructions were updated. Adding a
+  UI screenshot is left to the user (the sample shows a licence plate; public images must have no people and blurred plates).
+- **Measured:** strip thumbnails 2–4 ms each on a 320 px session (65 stocks installed), only visible ones render, after edits
+  settle. Histogram: CI downscale to ~256 px + CPU binning, recomputed 120 ms after the displayed image changes.
+- **Accessibility:** every app control has a VoiceOver name (checked by walking the AX tree of both windows; the only unnamed
+  elements are system window buttons and scroll-bar parts).

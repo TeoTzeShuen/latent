@@ -54,8 +54,8 @@ Latent ships cleanly with **1 original built-in film stock** (`liminal_640t`, a 
 
 - **Drag & drop** an entire pack folder (such as [Packs/KodakStarterPack](Packs/KodakStarterPack)) or individual `.latentstock` / `.latentpaper` / `.cube` / `.latentrecipe` files directly onto the **Latent** window, or
 - Use **File → Import Add-on (Stock / Paper / LUT / Recipe)…** (`⇧⌘I`), or
-- Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and click **Reload** in the Film Stock panel.
-- Right-click any stock in the Inspector and choose **Export as `.latentstock` Template…** to create your own custom stock.
+- Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and choose **Reload Add-ons** from the toolbar's **…** menu.
+- Right-click any stock in the film strip below the photo and choose **Export as `.latentstock` Template…** to create your own custom stock.
 
 ### Generating Additional MIT Packs
 

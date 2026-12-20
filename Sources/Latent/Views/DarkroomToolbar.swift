@@ -81,11 +81,13 @@ struct DarkroomToolbar: ToolbarContent {
             }
             .buttonStyle(.borderless)
             .help("Zoom out")
+            .accessibilityLabel("Zoom out")
 
             Slider(value: $model.zoomSliderPosition, in: 0...1)
                 .controlSize(.small)
                 .frame(width: 90)
                 .help("Zoom")
+                .accessibilityLabel("Zoom")
 
             Button {
                 model.stepZoom(in: true)
@@ -94,6 +96,7 @@ struct DarkroomToolbar: ToolbarContent {
             }
             .buttonStyle(.borderless)
             .help("Zoom in")
+            .accessibilityLabel("Zoom in")
 
             Menu {
                 Button("Zoom to Fit") { model.resetZoom() }
@@ -107,6 +110,7 @@ struct DarkroomToolbar: ToolbarContent {
             .menuIndicator(.hidden)
             .frame(width: 46)
             .help("Zoom presets (⌘0 / ⌘1 / ⌘2)")
+            .accessibilityLabel("Zoom presets, \(model.zoomLabel)")
         }
         .padding(.horizontal, 6)
     }
