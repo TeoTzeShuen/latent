@@ -7,21 +7,34 @@ struct LatentSettingsView: View {
 
     var body: some View {
         Form {
-            Stepper(
-                value: $model.proxyCacheCapacity,
-                in: DarkroomViewModel.proxyCacheCapacityRange
-            ) {
-                Text("Keep previews of the last \(model.proxyCacheCapacity) photos in memory")
+            Section("Interface") {
+                Toggle("Show film strip", isOn: $model.showFilmStrip)
+                Toggle("Show histogram", isOn: $model.showHistogram)
+                Toggle("Show render info over the photo", isOn: $model.showInfoOverlay)
             }
-            Text(
-                model.proxyCacheCapacity == 0
-                    ? "Preview cache is off: every photo is decoded again when you open it."
-                    : "≈ \(model.proxyCacheCapacity * 22) MB of RAM. 0 turns the cache off."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+
+            Section {
+                Stepper(
+                    value: $model.proxyCacheCapacity,
+                    in: DarkroomViewModel.proxyCacheCapacityRange
+                ) {
+                    Text("Keep previews of the last \(model.proxyCacheCapacity) photos in memory")
+                }
+            } header: {
+                Text("Performance")
+            } footer: {
+                Text(
+                    model.proxyCacheCapacity == 0
+                        ? "Preview cache is off: every photo is decoded again when you open it."
+                        : "≈ \(model.proxyCacheCapacity * 22) MB of RAM. 0 turns the cache off."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
         }
-        .padding(20)
-        .frame(width: 440)
+        .formStyle(.grouped)
+        .tint(DarkroomTheme.amber)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

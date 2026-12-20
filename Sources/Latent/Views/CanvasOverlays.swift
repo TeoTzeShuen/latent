@@ -138,8 +138,45 @@ extension View {
     func floatingCapsule() -> some View {
         padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+            .floatingBackground(Capsule())
+    }
+
+    /// Blur plus a dark tint, so text on floating panels stays readable over bright parts of the photo.
+    func floatingBackground<S: InsettableShape>(_ shape: S) -> some View {
+        background(Color(white: 0.11).opacity(0.72), in: shape)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.13), lineWidth: 0.5))
             .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+    }
+}
+
+/// Floating RGB histogram of the displayed image (top left of the canvas).
+struct HistogramOverlay: View {
+    let histogram: PreviewHistogram
+
+    var body: some View {
+        Canvas { ctx, size in
+            func area(_ values: [Float]) -> Path {
+                var path = Path()
+                guard values.count > 1 else { return path }
+                let step = size.width / CGFloat(values.count - 1)
+                path.move(to: CGPoint(x: 0, y: size.height))
+                for (i, v) in values.enumerated() {
+                    path.addLine(to: CGPoint(x: CGFloat(i) * step, y: size.height * (1 - CGFloat(v))))
+                }
+                path.addLine(to: CGPoint(x: size.width, y: size.height))
+                path.closeSubpath()
+                return path
+            }
+            ctx.fill(area(histogram.luma), with: .color(.white.opacity(0.16)))
+            ctx.blendMode = .plusLighter
+            ctx.fill(area(histogram.red), with: .color(Color(red: 1.0, green: 0.27, blue: 0.23).opacity(0.5)))
+            ctx.fill(area(histogram.green), with: .color(Color(red: 0.19, green: 0.82, blue: 0.35).opacity(0.45)))
+            ctx.fill(area(histogram.blue), with: .color(Color(red: 0.04, green: 0.52, blue: 1.0).opacity(0.5)))
+        }
+        .frame(width: 168, height: 66)
+        .padding(8)
+        .floatingBackground(RoundedRectangle(cornerRadius: 10))
+        .accessibilityLabel("Histogram")
     }
 }

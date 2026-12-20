@@ -302,6 +302,16 @@ private actor RenderWorker {
         return data
     }
 
+    /// Histogram of the displayed image; nil unless `frameID` is still the loaded frame.
+    func histogram(frameID: UUID, texture: SendableTexture) throws -> PreviewHistogram? {
+        guard activeFrameID == frameID, let session = proxySession else { return nil }
+        return try PreviewHistogram.compute(
+            from: texture.texture,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            context: thumbnailCIContext()
+        )
+    }
+
     /// JPEG thumbnail of `texture` for the Light Table; nil unless `frameID` is still the loaded frame.
     func makeThumbnail(frameID: UUID, texture: SendableTexture, maxLongEdge: Int) throws -> Data? {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
@@ -460,7 +470,9 @@ final class DarkroomViewModel {
     var copiedFromName: String?
 
     // Displayed textures
-    var displayedAfterTexture: SendableTexture?
+    var displayedAfterTexture: SendableTexture? {
+        didSet { scheduleHistogramUpdate() }
+    }
     /// Light Table thumbnails keyed by frame ID (cache of Previews/<id>.jpg).
     var thumbnails: [UUID: NSImage] = [:]
     var displayedBeforeTexture: SendableTexture?
@@ -2536,6 +2548,35 @@ final class DarkroomViewModel {
                 self.activeJobToken = nil
                 self.errorMessage = "Export failed: \(error.localizedDescription)"
             }
+        }
+    }
+
+    // MARK: - Histogram
+
+    static let showHistogramKey = "showHistogram"
+    var showHistogram: Bool = (UserDefaults.standard.object(forKey: DarkroomViewModel.showHistogramKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(showHistogram, forKey: Self.showHistogramKey)
+            if showHistogram { scheduleHistogramUpdate() }
+        }
+    }
+    var histogram: PreviewHistogram?
+    private var histogramTask: Task<Void, Never>?
+
+    /// Recomputes the histogram shortly after the displayed image changes (coalesced while scrubbing).
+    private func scheduleHistogramUpdate() {
+        histogramTask?.cancel()
+        guard showHistogram else { return }
+        guard let texture = displayedAfterTexture, let frameID = activeFrameID, let worker else {
+            histogram = nil
+            return
+        }
+        histogramTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let result = try? await worker.histogram(frameID: frameID, texture: texture)
+            guard !Task.isCancelled, let self, self.activeFrameID == frameID else { return }
+            if let result { self.histogram = result }
         }
     }
 

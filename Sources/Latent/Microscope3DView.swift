@@ -1364,11 +1364,7 @@ private struct CutawayFrameLocator: View {
             }
             .frame(width: 168)
             .padding(6)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-            )
+            .floatingBackground(RoundedRectangle(cornerRadius: 10))
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Frame locator: click to move the sampled patch")
         }

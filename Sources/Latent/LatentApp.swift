@@ -111,6 +111,11 @@ struct LatentApp: App {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
+                Button(model.showHistogram ? "Hide Histogram" : "Show Histogram") {
+                    model.showHistogram.toggle()
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+
                 Button(model.showFilmStrip ? "Hide Film Strip" : "Show Film Strip") {
                     model.showFilmStrip.toggle()
                 }

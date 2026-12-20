@@ -60,45 +60,63 @@ struct DarkroomRootView: View {
                         )
 
                         if model.isDecodingRaw {
-                            ProgressView("Decoding linear RAW…")
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 12)
-                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text("Decoding linear RAW…")
+                            }
+                            .font(.system(size: 12))
+                            .floatingCapsule()
                         }
 
                         if model.isDropTargeted {
                             RoundedRectangle(cornerRadius: 12)
                                 .strokeBorder(DarkroomTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
-                                .background(DarkroomTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                                .background(DarkroomTheme.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                                 .padding(14)
                                 .overlay {
-                                    Label("Drop RAW files to load onto Light Table", systemImage: "film.stack")
-                                        .font(.headline)
+                                    Label("Drop RAW files or add-ons", systemImage: "film.stack")
+                                        .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(DarkroomTheme.amber)
-                                        .padding(12)
-                                        .background(.black.opacity(0.75), in: Capsule())
+                                        .floatingCapsule()
                                 }
                                 .allowsHitTesting(false)
                         }
-
+                    }
+                    .overlay(alignment: .top) {
                         if let err = model.errorMessage {
-                            VStack {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
-                                    Text(err)
-                                        .font(.caption)
-                                        .lineLimit(2)
-                                    Button("Dismiss") { model.errorMessage = nil }
-                                        .buttonStyle(.borderless)
-                                        .font(.caption.weight(.semibold))
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.octagon.fill")
+                                    .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
+                                Text(err)
+                                    .lineLimit(3)
+                                Button {
+                                    model.errorMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
-                                .padding(.top, 10)
-                                Spacer()
+                                .buttonStyle(.borderless)
+                                .help("Dismiss")
                             }
+                            .font(.system(size: 11.5))
+                            .floatingCapsule()
+                            .frame(maxWidth: 620)
+                            .padding(.top, 12)
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
+                        if model.showHistogram, let histogram = model.histogram, model.activeFrameID != nil {
+                            HistogramOverlay(histogram: histogram)
+                                .padding(12)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if model.microscopeEnabled {
+                            GrainMicroscopePanel(model: model)
+                                .frame(width: 300)
+                                .padding(12)
                         }
                     }
                     .overlay(alignment: .bottom) {
@@ -106,18 +124,12 @@ struct DarkroomRootView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 14)
                     }
-                    .overlay(alignment: .topTrailing) {
+                    .overlay(alignment: .bottomLeading) {
                         if model.showInfoOverlay {
                             RenderInfoOverlay(model: model)
                                 .padding(12)
                                 .allowsHitTesting(false)
                         }
-                    }
-
-                    if model.microscopeEnabled {
-                        Divider().overlay(DarkroomTheme.subtleBorder)
-                        GrainMicroscopePanel(model: model)
-                            .frame(width: 356)
                     }
                 }
 
