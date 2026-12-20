@@ -488,6 +488,12 @@ final class DarkroomViewModel {
     var microscope3DCameraPreset: Microscope3DCameraPreset = .isometric
     var microscope3DCameraPresetNonce: Int = 0
     var microscope3DData: Microscope3DData?
+    /// Bumped to ask the cutaway canvas for an offscreen capture (handled by `save3DCapture`).
+    var microscope3DCaptureNonce: Int = 0
+    /// "Drag to orbit…" hint; hidden a few seconds after the window opens or on the first interaction.
+    var cutawayHintVisible: Bool = false
+    private var cutawayHintTask: Task<Void, Never>?
+    var cutawayInspectorVisible: Bool = true
     var isRenderingMicroscope3D: Bool = false
 
     // Develop / Export progress state
@@ -2048,6 +2054,50 @@ final class DarkroomViewModel {
         is3DMicroscopeOpen = true
         microscope3DWindowController?.show(model: self)
         scheduleMicroscope3DExtract()
+        showCutawayHint()
+    }
+
+    private func showCutawayHint() {
+        cutawayHintVisible = true
+        cutawayHintTask?.cancel()
+        cutawayHintTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.cutawayHintVisible = false
+        }
+    }
+
+    /// The cutaway's Patch section reset: default patch size, layers together.
+    func resetCutawayPatch() {
+        microscope3DFovUm = 35.0
+        microscope3DExplode = 0.0
+    }
+
+    func capture3DView() {
+        microscope3DCaptureNonce &+= 1
+    }
+
+    /// Asks where to save the captured cutaway view and writes it as PNG.
+    func save3DCapture(_ image: CGImage?) {
+        guard let image else {
+            errorMessage = "Could not capture the 3D view."
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        let stock = (microscope3DData?.stockName ?? activeStockName).replacingOccurrences(of: "/", with: "-")
+        panel.nameFieldStringValue = "Cutaway \(stock) \(Int(microscope3DFovUm)) µm.png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            errorMessage = "Could not write \(url.lastPathComponent)."
+            return
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        if CGImageDestinationFinalize(dest) {
+            statusNotice = "Saved \(url.lastPathComponent)"
+        } else {
+            errorMessage = "Could not write \(url.lastPathComponent)."
+        }
     }
 
     func close3DMicroscope() {

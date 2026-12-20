@@ -11,6 +11,10 @@ enum InspectorSection: String, CaseIterable, Sendable {
     case development
     case grain
     case recipes
+    // 3D cutaway window
+    case cutawayPatch
+    case cutawayShow
+    case cutawayStats
 
     var title: String {
         switch self {
@@ -21,6 +25,9 @@ enum InspectorSection: String, CaseIterable, Sendable {
         case .development: return "Development"
         case .grain: return "Grain"
         case .recipes: return "Recipes"
+        case .cutawayPatch: return "Patch"
+        case .cutawayShow: return "Show"
+        case .cutawayStats: return "Patch Stats"
         }
     }
 
@@ -60,12 +67,25 @@ enum InspectorSection: String, CaseIterable, Sendable {
             // The seed is kept: resetting grain strength shouldn't reshuffle the crystal field.
             edit.settings.grainScale = d.grainScale
             edit.settings.microDirStrength = d.microDirStrength
-        case .recipes:
+        case .recipes, .cutawayPatch, .cutawayShow, .cutawayStats:
             break
         }
     }
 
-    var isResettable: Bool { self != .recipes }
+    var isResettable: Bool {
+        switch self {
+        case .recipes, .cutawayShow, .cutawayStats: return false
+        default: return true
+        }
+    }
+
+    /// Sections of the cutaway window reset view settings, not the frame's edit.
+    var isCutaway: Bool {
+        switch self {
+        case .cutawayPatch, .cutawayShow, .cutawayStats: return true
+        default: return false
+        }
+    }
 }
 
 /// How the app groups stocks (stock menu now, film strip later).
@@ -158,7 +178,11 @@ struct InspectorSectionCard<Content: View>: View {
             Spacer(minLength: 4)
             if section.isResettable {
                 Button {
-                    model.resetSection(section)
+                    if section == .cutawayPatch {
+                        model.resetCutawayPatch()
+                    } else {
+                        model.resetSection(section)
+                    }
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 11, weight: .medium))
@@ -167,7 +191,7 @@ struct InspectorSectionCard<Content: View>: View {
                 .foregroundStyle(.tertiary)
                 .help("Reset \(section.title)")
                 .accessibilityLabel("Reset \(section.title)")
-                .disabled(model.activeFrameID == nil)
+                .disabled(!section.isCutaway && model.activeFrameID == nil)
             }
             if let isOn {
                 Toggle("", isOn: isOn)

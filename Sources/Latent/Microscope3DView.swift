@@ -688,36 +688,44 @@ final class Microscope3DNSView: NSView {
     // MARK: - Core 3D Metal Render Pass
 
     func renderFrame() {
-        guard let context = metalContext,
-              let metalLayer,
-              let crystalPSO, let cloudPSO, let slabPSO, let linePSO, let rayPSO,
-              let depthWriteState, let depthReadOnlyState,
-              let crystalMeshBuffer,
-              bounds.width > 1,
-              bounds.height > 1 else {
+        guard metalContext != nil, metalLayer != nil, crystalPSO != nil,
+              bounds.width > 1, bounds.height > 1 else {
             return
         }
-
         updateDrawableSize()
-        guard let drawable = metalLayer.nextDrawable() else { return }
+        guard let drawable = metalLayer?.nextDrawable(),
+              let cmdBuf = encodeScene(resolveTo: drawable.texture) else { return }
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
 
-        let texW = drawable.texture.width
-        let texH = drawable.texture.height
+    /// Encodes one frame of the scene, resolving into `target` (the drawable, or an offscreen texture for Capture).
+    /// Returns the uncommitted command buffer.
+    private func encodeScene(resolveTo target: MTLTexture) -> MTLCommandBuffer? {
+        guard let context = metalContext,
+              let crystalPSO, let cloudPSO, let slabPSO, let linePSO, let rayPSO,
+              let depthWriteState, let depthReadOnlyState,
+              let crystalMeshBuffer else {
+            return nil
+        }
+
+        let texW = target.width
+        let texH = target.height
         if msaaColorTex?.width != texW || msaaColorTex?.height != texH
             || depthTex?.width != texW || depthTex?.height != texH {
             rebuildAttachments(width: texW, height: texH)
         }
-        guard let msaaColorTex, let depthTex else { return }
+        guard let msaaColorTex, let depthTex else { return nil }
 
         let drawW = max(1.0, Float(texW))
         let drawH = max(1.0, Float(texH))
         let aspect = drawW / drawH
 
-        guard let cmdBuf = context.commandQueue.makeCommandBuffer() else { return }
+        guard let cmdBuf = context.commandQueue.makeCommandBuffer() else { return nil }
 
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = msaaColorTex
-        rp.colorAttachments[0].resolveTexture = drawable.texture
+        rp.colorAttachments[0].resolveTexture = target
         rp.colorAttachments[0].loadAction = .clear
         rp.colorAttachments[0].storeAction = .multisampleResolve
         rp.colorAttachments[0].clearColor = MTLClearColor(red: 0.055, green: 0.058, blue: 0.072, alpha: 1.0)
@@ -726,7 +734,7 @@ final class Microscope3DNSView: NSView {
         rp.depthAttachment.storeAction = .dontCare
         rp.depthAttachment.clearDepth = 1.0
 
-        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return nil }
 
         if let data = sceneData {
             let fovUm = data.fovUm
@@ -915,15 +923,58 @@ final class Microscope3DNSView: NSView {
         }
 
         enc.endEncoding()
-        cmdBuf.present(drawable)
+        return cmdBuf
+    }
+
+    // MARK: - Capture
+
+    /// Renders the current view offscreen at the drawable's size, then draws the leader lines and callout labels
+    /// on top (they are CoreAnimation layers, not part of the Metal pass). Returns nil if nothing can be rendered.
+    func captureImage() -> CGImage? {
+        guard let device = metalContext?.device, let metalLayer, bounds.width > 1, bounds.height > 1 else { return nil }
+        updateDrawableSize()
+        let w = Int(metalLayer.drawableSize.width), h = Int(metalLayer.drawableSize.height)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let target = device.makeTexture(descriptor: desc),
+              let cmdBuf = encodeScene(resolveTo: target) else { return nil }
         cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let bytesPerRow = w * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * h)
+        target.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        let colorSpace = metalLayer.colorspace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        guard let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                                  space: colorSpace, bitmapInfo: info.rawValue) else { return nil }
+
+        // Metal's first row is the top row, which is also how a bitmap context stores memory, so the pixels are
+        // already upright. The view is not flipped, so its layers share CoreGraphics' bottom-left origin: draw the
+        // overlays in view points scaled to pixels.
+        let scale = CGFloat(w) / bounds.width
+        ctx.saveGState()
+        ctx.scaleBy(x: scale, y: scale)
+        for overlay in [leaderShapeLayer as CALayer] + labelLayers.map({ $0 as CALayer }) where !overlay.isHidden {
+            ctx.saveGState()
+            ctx.translateBy(x: overlay.frame.minX, y: overlay.frame.minY)
+            overlay.render(in: ctx)
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+        return ctx.makeImage()
     }
 
     // MARK: - Orbit & Zoom Input
 
     override var acceptsFirstResponder: Bool { true }
 
+    /// Called on any orbit / zoom input (hides the window's "Drag to orbit" hint).
+    var onInteraction: (() -> Void)?
+
     override func mouseDown(with event: NSEvent) {
+        onInteraction?()
         if event.clickCount == 2 {
             applyPreset(.isometric)
             return
@@ -949,6 +1000,7 @@ final class Microscope3DNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        onInteraction?()
         let delta = Float(event.scrollingDeltaY)
         let factor: Float = event.hasPreciseScrollingDeltas ? expf(delta * 0.004) : expf(delta * 0.06)
         zoomFactor = min(max(zoomFactor / factor, 0.38), 2.8)
@@ -956,6 +1008,7 @@ final class Microscope3DNSView: NSView {
     }
 
     override func magnify(with event: NSEvent) {
+        onInteraction?()
         let factor = Float(1.0 + event.magnification)
         if factor > 0.05 {
             zoomFactor = min(max(zoomFactor / factor, 0.38), 2.8)
@@ -986,15 +1039,20 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
     let showLabels: Bool
     let presetNonce: Int
     let activePreset: Microscope3DCameraPreset
+    let captureNonce: Int
+    let onCapture: (CGImage?) -> Void
+    let onInteraction: () -> Void
 
     final class Coordinator {
         var lastPresetNonce: Int = 0
+        var lastCaptureNonce: Int = 0
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context ctx: Context) -> Microscope3DNSView {
         let view = Microscope3DNSView(frame: .zero)
+        ctx.coordinator.lastCaptureNonce = captureNonce
         if let metal = self.context {
             view.configure(context: metal)
         }
@@ -1011,6 +1069,7 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
         nsView.showRays = showRays
         nsView.showUndeveloped = showUndeveloped
         nsView.showLabels = showLabels
+        nsView.onInteraction = onInteraction
         nsView.updateAnimationTimer()
 
         if ctx.coordinator.lastPresetNonce != presetNonce {
@@ -1018,6 +1077,13 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
             nsView.applyPreset(activePreset)
         } else {
             nsView.renderFrame()
+        }
+
+        if ctx.coordinator.lastCaptureNonce != captureNonce {
+            ctx.coordinator.lastCaptureNonce = captureNonce
+            let image = nsView.captureImage()
+            // Present the save panel after this view update finishes.
+            DispatchQueue.main.async { onCapture(image) }
         }
     }
 }
@@ -1027,223 +1093,285 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
 struct Microscope3DWindowView: View {
     @Bindable var model: DarkroomViewModel
 
-    private static let amber = Color(red: 0.95, green: 0.67, blue: 0.25)
-    private static let panelBg = Color(red: 0.095, green: 0.098, blue: 0.112)
-    private static let cardBg = Color(red: 0.14, green: 0.145, blue: 0.165)
+    var body: some View {
+        HStack(spacing: 0) {
+            canvas
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.leading, 8)
+                .padding(.trailing, model.cutawayInspectorVisible ? 0 : 8)
+                .padding(.vertical, 8)
+
+            if model.cutawayInspectorVisible {
+                CutawayInspector(model: model)
+                    .frame(width: 276)
+                    .padding(8)
+            }
+        }
+        .background(DarkroomTheme.panelBg)
+        .tint(DarkroomTheme.amber)
+        .navigationTitle("Emulsion Cutaway")
+        .navigationSubtitle(subtitle)
+        .toolbar { toolbarContent }
+        .frame(minWidth: 880, minHeight: 560)
+        .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.35), value: model.cutawayHintVisible)
+    }
+
+    private var subtitle: String {
+        let stock = model.microscope3DData?.stockName ?? model.activeStockName
+        // Patch first: the centred stage switch leaves little room and long stock names truncate.
+        return String(
+            format: "%.0f × %.0f µm at %.1f%%, %.1f%% · %@",
+            model.microscope3DFovUm, model.microscope3DFovUm,
+            model.microscopeCenter.x * 100, model.microscopeCenter.y * 100, stock
+        )
+    }
+
+    private var canvas: some View {
+        Microscope3DCanvasRepresentable(
+            context: model.metalContext,
+            data: model.microscope3DData,
+            stage: model.microscope3DStage,
+            explode: model.microscope3DExplode,
+            showRays: model.microscope3DShowRays,
+            showUndeveloped: model.microscope3DShowUndeveloped,
+            showLabels: model.microscope3DShowLabels,
+            presetNonce: model.microscope3DCameraPresetNonce,
+            activePreset: model.microscope3DCameraPreset,
+            captureNonce: model.microscope3DCaptureNonce,
+            onCapture: { model.save3DCapture($0) },
+            onInteraction: {
+                if model.cutawayHintVisible { model.cutawayHintVisible = false }
+            }
+        )
+        .overlay(alignment: .topTrailing) {
+            if model.isRenderingMicroscope3D {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(12)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            CutawayFrameLocator(model: model)
+                .padding(12)
+        }
+        .overlay(alignment: .bottom) {
+            if model.cutawayHintVisible {
+                Text("Drag to orbit · Scroll to zoom · Double-click to reset")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .floatingCapsule()
+                    .padding(.bottom, 14)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Picker("Emulsion stage", selection: $model.microscope3DStage) {
+                ForEach(Microscope3DStage.allCases) { st in
+                    Text(st.title).tag(st)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("Emulsion stage")
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            ControlGroup {
+                ForEach(Microscope3DCameraPreset.allCases) { preset in
+                    Button {
+                        model.set3DCameraPreset(preset)
+                    } label: {
+                        Label(preset.rawValue, systemImage: Self.presetIcon(preset))
+                    }
+                    .help("\(preset.rawValue) view")
+                }
+            }
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                model.capture3DView()
+            } label: {
+                Label("Capture", systemImage: "camera")
+            }
+            .help("Save the current view as PNG")
+            .disabled(model.microscope3DData == nil)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
+            Toggle(isOn: $model.cutawayInspectorVisible) {
+                Label("Inspector", systemImage: "sidebar.right")
+            }
+            .help("Show or hide the cutaway controls")
+        }
+    }
+
+    private static func presetIcon(_ preset: Microscope3DCameraPreset) -> String {
+        switch preset {
+        case .isometric: return "cube"
+        case .crossSection: return "rectangle.split.1x2"
+        case .topDown: return "square.grid.3x3"
+        }
+    }
+}
+
+/// Right-hand controls of the cutaway window, built from the main inspector's section cards.
+private struct CutawayInspector: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                InspectorSectionCard(model: model, section: .cutawayPatch) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SliderRow(
+                            label: "Size",
+                            valueText: String(format: "%.0f µm", model.microscope3DFovUm),
+                            value: $model.microscope3DFovUm,
+                            range: 15.0...80.0,
+                            step: 1.0,
+                            defaultValue: 35.0
+                        )
+                        Text(sizeCaption)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(isDensePatch ? AnyShapeStyle(DarkroomTheme.amber) : AnyShapeStyle(.tertiary))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    SliderRow(
+                        label: "Explode Layers",
+                        valueText: String(format: "%.0f%%", model.microscope3DExplode * 100.0),
+                        value: $model.microscope3DExplode,
+                        range: 0.0...1.0,
+                        step: 0.01,
+                        defaultValue: 0.0
+                    )
+                }
+
+                InspectorSectionCard(model: model, section: .cutawayShow) {
+                    InspectorToggleRow(label: "Halation light rays", isOn: $model.microscope3DShowRays)
+                    InspectorToggleRow(label: "Undeveloped AgX", isOn: $model.microscope3DShowUndeveloped)
+                    InspectorToggleRow(label: "Layer callouts", isOn: $model.microscope3DShowLabels)
+                }
+
+                if let d = model.microscope3DData {
+                    InspectorSectionCard(model: model, section: .cutawayStats) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            statRow("Crystals", DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch))
+                            statRow("Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) · \(developedPercent(d))%")
+                            ProgressView(value: Double(developedPercent(d)), total: 100)
+                                .progressViewStyle(.linear)
+                                .controlSize(.small)
+                            statRow("Rendered", DarkroomViewModel.formatCrystals(UInt64(d.instanceCount)))
+                            statRow("Grain habit", d.grainHabit.rawValue.capitalized)
+                            statRow("Backing", d.hasRemjet ? "Carbon remjet" : (d.halationStrength.x > 0.12 ? "Remjet removed" : "Anti-halation dye"))
+                            statRow("Red halation", String(format: "%.0f%%", d.halationStrength.x * 100.0))
+                            statRow("Extract", DarkroomViewModel.formatMs(d.gpuMilliseconds) + " GPU")
+                        }
+                    }
+                }
+            }
+            .padding(10)
+        }
+        .background(InspectorStyle.panelBg, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
 
     private var isDensePatch: Bool {
         guard let d = model.microscope3DData else { return false }
         return d.wasCapped || d.totalCrystalsInPatch > 90_000
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            // Left: Full-bleed 3D Metal Cutaway Canvas
-            ZStack {
-                Microscope3DCanvasRepresentable(
-                    context: model.metalContext,
-                    data: model.microscope3DData,
-                    stage: model.microscope3DStage,
-                    explode: model.microscope3DExplode,
-                    showRays: model.microscope3DShowRays,
-                    showUndeveloped: model.microscope3DShowUndeveloped,
-                    showLabels: model.microscope3DShowLabels,
-                    presetNonce: model.microscope3DCameraPresetNonce,
-                    activePreset: model.microscope3DCameraPreset
-                )
-
-                // Top-left live header overlay
-                VStack {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "cube.transparent.fill")
-                                    .foregroundStyle(Self.amber)
-                                Text(model.microscope3DData?.stockName ?? model.activeStockName)
-                                    .font(.system(size: 13, weight: .semibold))
-                                if model.isRenderingMicroscope3D {
-                                    ProgressView().controlSize(.mini)
-                                }
-                            }
-                            Text(String(format: "%.0f × %.0f µm cutaway at reticle (%.1f%%, %.1f%%)",
-                                        model.microscope3DFovUm, model.microscope3DFovUm,
-                                        model.microscopeCenter.x * 100, model.microscopeCenter.y * 100))
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
-
-                        Spacer()
-                    }
-                    Spacer()
-
-                    // Bottom-left interaction hint & density warning
-                    HStack(alignment: .bottom) {
-                        if let d = model.microscope3DData, isDensePatch {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(Self.amber)
-                                if d.wasCapped {
-                                    Text("Capped at \(DarkroomViewModel.formatCrystals(UInt64(d.instanceCount))) of \(DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch)) crystals for smooth 3D playback")
-                                } else {
-                                    Text("High crystal density (\(DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch))) — reduce patch size for faster orbiting")
-                                }
-                            }
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(Self.amber.opacity(0.55), lineWidth: 1)
-                            )
-                        } else {
-                            Text("Drag to orbit • Scroll / pinch to zoom • Double-click to reset • Move reticle in main window")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        Spacer()
-                    }
-                }
-                .padding(14)
-                .allowsHitTesting(false)
-            }
-
-            Divider().overlay(Color.white.opacity(0.08))
-
-            // Right: Compact 3D Cutaway Controls
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Experimental / GPU budget notice
-                    HStack(alignment: .top, spacing: 7) {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Self.amber)
-                            .padding(.top, 1)
-                        Text("Real-time 3D crystal suspension is restricted to a micro-patch (15–80 µm) to keep GPU frame times interactive.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(9)
-                    .background(Self.cardBg, in: RoundedRectangle(cornerRadius: 8))
-
-                    // Chemical Stage
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("EMULSION STAGE")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Picker("Stage", selection: $model.microscope3DStage) {
-                            ForEach(Microscope3DStage.allCases) { st in
-                                Text(st.title).tag(st)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
-
-                    // Patch Size
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Patch Size")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.0f µm (%.3f mm)", model.microscope3DFovUm, model.microscope3DFovUm / 1000.0))
-                                .font(.system(size: 11, design: .monospaced))
-                        }
-                        Slider(value: $model.microscope3DFovUm, in: 15.0...80.0, step: 1.0)
-                            .tint(Self.amber)
-                    }
-
-                    // Explode Layers
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Explode Layers")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.0f%%", model.microscope3DExplode * 100.0))
-                                .font(.system(size: 11, design: .monospaced))
-                        }
-                        Slider(value: $model.microscope3DExplode, in: 0.0...1.0, step: 0.01)
-                            .tint(Self.amber)
-                    }
-
-                    // Display Toggles
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Halation Light Rays", isOn: $model.microscope3DShowRays)
-                        Toggle("Show Undeveloped AgX", isOn: $model.microscope3DShowUndeveloped)
-                        Toggle("Layer Callouts", isOn: $model.microscope3DShowLabels)
-                    }
-                    .font(.system(size: 12))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                    // Camera Presets
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("CAMERA ANGLE")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            ForEach(Microscope3DCameraPreset.allCases) { preset in
-                                Button(preset.rawValue) {
-                                    model.set3DCameraPreset(preset)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-
-                    // Live Physics Telemetry
-                    if let d = model.microscope3DData {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("PATCH TELEMETRY")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.bottom, 2)
-                            telemetryRow("Physical Crystals", DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch))
-                            telemetryRow("Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) (\(developedPercent(d))%)")
-                            telemetryRow("Rendered 3D", DarkroomViewModel.formatCrystals(UInt64(d.instanceCount)))
-                            telemetryRow("Grain Habit", d.grainHabit.rawValue.capitalized)
-                            telemetryRow("Backing", d.hasRemjet ? "Carbon Remjet" : (d.halationStrength.x > 0.12 ? "Remjet Removed" : "Anti-Halation Dye"))
-                            telemetryRow("Red Halation", String(format: "%.0f%%", d.halationStrength.x * 100.0))
-                            telemetryRow("Extract GPU", DarkroomViewModel.formatMs(d.gpuMilliseconds))
-                        }
-                        .padding(10)
-                        .background(Self.cardBg, in: RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    Spacer()
-                }
-                .padding(14)
-            }
-            .frame(width: 268)
-            .background(Self.panelBg)
+    private var sizeCaption: String {
+        if let d = model.microscope3DData, d.wasCapped {
+            return "Showing \(DarkroomViewModel.formatCrystals(UInt64(d.instanceCount))) of \(DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch)) so orbiting stays smooth."
         }
-        .frame(minWidth: 880, minHeight: 560)
-        .preferredColorScheme(.dark)
+        if let d = model.microscope3DData, isDensePatch {
+            return "\(DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch)): a smaller patch orbits more smoothly."
+        }
+        return "15–80 µm. Smaller patches orbit more smoothly."
     }
 
-    private func telemetryRow(_ label: String, _ value: String) -> some View {
+    private func statRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
-                .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
         }
+        .font(InspectorStyle.labelFont)
     }
 
     private func developedPercent(_ d: Microscope3DData) -> Int {
         guard d.totalCrystalsInPatch > 0 else { return 0 }
         return Int((Double(d.developedCrystalsInPatch) / Double(d.totalCrystalsInPatch) * 100.0).rounded())
+    }
+}
+
+/// Bottom-left thumbnail of the active frame with the sampled patch marked; click or drag to move the reticle.
+private struct CutawayFrameLocator: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        if let id = model.activeFrameID, let thumb = model.thumbnails[id], thumb.size.height > 0 {
+            VStack(alignment: .leading, spacing: 5) {
+                GeometryReader { geo in
+                    ZStack(alignment: .topLeading) {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        Rectangle()
+                            .stroke(Color.black.opacity(0.7), lineWidth: 3)
+                            .overlay(Rectangle().stroke(DarkroomTheme.amber, lineWidth: 1.5))
+                            .frame(width: 10, height: 10)
+                            .position(
+                                x: CGFloat(model.microscopeCenter.x) * geo.size.width,
+                                y: CGFloat(model.microscopeCenter.y) * geo.size.height
+                            )
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                model.setMicroscopePoint(
+                                    normX: Float(v.location.x / max(geo.size.width, 1)),
+                                    normY: Float(v.location.y / max(geo.size.height, 1))
+                                )
+                            }
+                    )
+                }
+                .aspectRatio(thumb.size.width / thumb.size.height, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+
+                HStack {
+                    Text("Click to move patch")
+                    Spacer()
+                    Text(String(format: "%.0f%%, %.0f%%", model.microscopeCenter.x * 100, model.microscopeCenter.y * 100))
+                        .monospacedDigit()
+                }
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            }
+            .frame(width: 168)
+            .padding(6)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Frame locator: click to move the sampled patch")
+        }
     }
 }
 
@@ -1265,7 +1393,10 @@ final class Microscope3DWindowController: NSObject, NSWindowDelegate {
         }
 
         let hosting = NSHostingController(rootView: Microscope3DWindowView(model: model))
+        // Let the SwiftUI view's .toolbar / .navigationTitle drive this AppKit window's unified toolbar.
+        hosting.sceneBridgingOptions = [.toolbars, .title]
         let win = NSWindow(contentViewController: hosting)
+        win.toolbarStyle = .unified
         win.title = "Latent — 3D Emulsion Cutaway"
         win.setContentSize(NSSize(width: 1040, height: 660))
         win.minSize = NSSize(width: 880, height: 560)
