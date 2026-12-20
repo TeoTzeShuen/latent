@@ -16,7 +16,7 @@ Instead of LUT filters or baked grain overlays, the engine models physical photo
 1. **Macro Optical & Chemical Passes** (`rgba16Float` textures) — Linear scene-referred RAW decoding (`LibRaw`), 81-band spectral upsampling (`380–780 nm`), emulsion MTF turbidity, 2D Fresnel/total-internal-reflection halation (including remjet-removed cinema stocks), monotone PCHIP H&D curves with reciprocity failure and push/pull development, DIR couplers with Eberhard edge effects, and Beer–Lambert dye transmittance (`scanner` with Status M / APD / ADX16 responses, optical print papers, E-6 slide projection, `.cube` 3D LUTs, or uninverted `negative`).
 2. **Micro Silver-Halide Crystal Fields** (zero persistent crystal DRAM) — Deterministic hash-seeded multi-sublayer crystals evaluated on-the-fly in GPU registers and threadgroup SRAM, powering full-res crystal development, a live 2D Grain Microscope, and a real-time 3D Emulsion Cutaway window.
 
-See [LIMITATIONS.md](LIMITATIONS.md) for an honest breakdown of physical approximations and differences versus shooting real film.
+See [METHODOLOGY.md](METHODOLOGY.md) for the full optical, chemical, and microscopic film and scanning methodology behind each stage, and [LIMITATIONS.md](LIMITATIONS.md) for an honest breakdown of physical approximations and differences versus shooting real film.
 
 ## Examples
 
