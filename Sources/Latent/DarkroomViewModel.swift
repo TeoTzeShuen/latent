@@ -126,6 +126,9 @@ private enum RenderWorkerError: Error {
     case proxyNotCached
 }
 
+/// Film-strip thumbnail timings: `log stream --level debug --predicate 'subsystem == "app.latent"'`.
+let stripLog = Logger(subsystem: "app.latent", category: "strip")
+
 /// Dedicated background actor owning Metal sessions and heavy LibRaw / crystal-simulation work
 /// so the SwiftUI main thread stays 100% responsive.
 private actor RenderWorker {
@@ -137,6 +140,10 @@ private actor RenderWorker {
     private var fullImage: LinearImage?
     private var proxySession: FilmRenderSession?
     private var fullSession: FilmRenderSession?
+    /// The active frame's editing proxy (shared storage with the proxy cache), source of the film-strip session.
+    private var activeProxy: LinearImage?
+    /// Tiny session for film-strip thumbnails, so per-stock renders don't disturb the live proxy session's caches.
+    private var stripSession: FilmRenderSession?
 
     private var developedCache = DevelopedExportCache()
     private var thumbnailContext: CIContext?
@@ -184,6 +191,8 @@ private actor RenderWorker {
         self.fullImage = decoded?.full
         self.proxySession = session
         self.fullSession = nil
+        self.activeProxy = proxy
+        self.stripSession = nil
         self.developedCache.clear()
 
         return LoadedFramePayload(
@@ -271,6 +280,26 @@ private actor RenderWorker {
             beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
             metrics: metrics
         )
+    }
+
+    /// Film-strip thumbnail: the active frame rendered with `options` (another stock or a recipe) on a ~320 px
+    /// copy of the proxy. JPEG data, or nil unless `frameID` is still the loaded frame.
+    func renderStripThumbnail(frameID: UUID, options: RenderOptions, maxLongEdge: Int) throws -> Data? {
+        guard activeFrameID == frameID, let proxy = activeProxy else { return nil }
+        let start = CFAbsoluteTimeGetCurrent()
+        if stripSession == nil {
+            stripSession = try FilmRenderSession(pipeline: pipeline, image: proxy.downsampled(maxLongEdge: 320))
+        }
+        guard let session = stripSession else { return nil }
+        let (tex, _) = try session.renderTexture(options: options)
+        let data = try PreviewThumbnail.jpegData(
+            from: tex,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: maxLongEdge,
+            context: thumbnailCIContext()
+        )
+        stripLog.debug("strip thumbnail \(options.stockID, privacy: .public) \(Int((CFAbsoluteTimeGetCurrent() - start) * 1000)) ms")
+        return data
     }
 
     /// JPEG thumbnail of `texture` for the Light Table; nil unless `frameID` is still the loaded frame.
@@ -1047,6 +1076,8 @@ final class DarkroomViewModel {
 
     func reloadAddons(triggerRender: Bool = true) {
         AddonLibrary.shared.reload()
+        // A reloaded file may keep its id but change its contents: re-render every strip thumbnail.
+        stripRenderedFor.removeAll()
         self.loadedStocks = AddonLibrary.shared.loadedStocks
         self.loadedPapers = AddonLibrary.shared.loadedPrintPapers
         self.loadedLUTs = AddonLibrary.shared.loadedLUTs
@@ -1761,6 +1792,7 @@ final class DarkroomViewModel {
                 if self.is3DMicroscopeOpen {
                     self.scheduleMicroscope3DExtract()
                 }
+                self.scheduleStripRender(delay: 0.15)
             } catch {
                 guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
                     continue
@@ -1941,6 +1973,7 @@ final class DarkroomViewModel {
         if is3DMicroscopeOpen {
             scheduleMicroscope3DExtract()
         }
+        scheduleStripRender()
     }
 
     func scheduleProxyRender() {
@@ -2503,6 +2536,137 @@ final class DarkroomViewModel {
                 self.activeJobToken = nil
                 self.errorMessage = "Export failed: \(error.localizedDescription)"
             }
+        }
+    }
+
+    // MARK: - Film strip
+
+    static let showFilmStripKey = "showFilmStrip"
+    var showFilmStrip: Bool = (UserDefaults.standard.object(forKey: DarkroomViewModel.showFilmStripKey) as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(showFilmStrip, forKey: Self.showFilmStripKey) }
+    }
+    /// Rendered strip thumbnails by `FilmStripItem.id`; a stale image stays until its replacement arrives.
+    var stripThumbnails: [String: NSImage] = [:]
+    private var stripRenderedFor: [String: (frameID: UUID, options: RenderOptions)] = [:]
+    private var visibleStripItems: Set<String> = []
+    private var stripRenderTask: Task<Void, Never>?
+
+    /// Stocks grouped by kind (load order within a group), then recipes.
+    var filmStripItems: [FilmStripItem] {
+        let stockItems = loadedStocks.map { item in
+            FilmStripItem(
+                id: "stock:\(item.profile.id)",
+                title: item.profile.name,
+                group: .stock(StockGroup(item.profile)),
+                kind: .stock(id: item.profile.id, fileURL: item.source.fileURL)
+            )
+        }
+        let sortedStocks = stockItems.enumerated().sorted { a, b in
+            a.element.group == b.element.group ? a.offset < b.offset : a.element.group < b.element.group
+        }.map(\.element)
+        let recipeItems = loadedRecipes.map { item in
+            FilmStripItem(
+                id: "recipe:\(item.recipe.id)",
+                title: item.recipe.name,
+                group: .recipes,
+                kind: .recipe(item.recipe, fileURL: item.source.fileURL)
+            )
+        }
+        return sortedStocks + recipeItems
+    }
+
+    /// What a strip thumbnail renders: the current settings with that stock, or the recipe's settings. No grain.
+    func stripOptions(for item: FilmStripItem) -> RenderOptions {
+        var opts: RenderOptions
+        switch item.kind {
+        case let .stock(id, _):
+            opts = currentPreviewOptions
+            opts.stockID = id
+        case let .recipe(recipe, _):
+            opts = previewOptions(for: recipe)
+        }
+        opts.grainMode = .none
+        return opts
+    }
+
+    /// Preview options equivalent to applying `recipe` (mirrors `assignParameters` + `currentPreviewOptions`).
+    private func previewOptions(for recipe: DarkroomRecipe) -> RenderOptions {
+        RenderOptions(
+            stockID: recipe.stockID,
+            readout: recipe.readout,
+            exposureEV: recipe.exposureEV,
+            whiteBalanceKelvin: recipe.whiteBalanceKelvin,
+            whiteBalanceDuv: recipe.whiteBalanceKelvin == nil ? nil : recipe.whiteBalanceDuv,
+            illuminantPreset: recipe.illuminantPreset ?? .blackbodyDaylight,
+            opticalFilter: recipe.opticalFilter ?? .none,
+            viewingKelvin: recipe.viewingKelvin,
+            halationScale: recipe.halationScale,
+            halationModel: recipe.halationModel ?? .fresnelFFT,
+            chiefRayTilt: recipe.chiefRayTilt ?? false,
+            gauge: recipe.gauge,
+            enableDIR: recipe.enableDIR,
+            developerExhaustion: recipe.developerExhaustion ?? 0.0,
+            shutterSeconds: recipe.shutterSeconds,
+            pushPullStops: recipe.pushPullStops ?? 0.0,
+            scannerProfile: recipe.scannerProfile ?? .statusM,
+            lutInputSpace: recipe.lutInputSpace ?? .srgb,
+            callierSpecularity: recipe.callierSpecularity ?? 0.0,
+            enlargerMtfSigmaMm: recipe.enlargerMtfSigmaMm ?? 0.0,
+            enlargerFlare: recipe.enlargerFlare ?? 0.0,
+            scanContrast: recipe.scanContrast,
+            grainMode: .none,
+            grainScale: recipe.grainScale,
+            microDirStrength: recipe.microDirStrength ?? 0.0,
+            seed: recipe.seed ?? seed
+        )
+    }
+
+    func stripItemAppeared(_ id: String) {
+        visibleStripItems.insert(id)
+        scheduleStripRender(delay: 0.05)
+    }
+
+    func stripItemDisappeared(_ id: String) {
+        visibleStripItems.remove(id)
+    }
+
+    /// Re-renders out-of-date visible thumbnails once edits settle. Any new edit cancels the pass and starts the wait
+    /// again, so strip work never queues up behind slider drags.
+    func scheduleStripRender(delay: Double = 0.6) {
+        stripRenderTask?.cancel()
+        guard showFilmStrip else { return }
+        stripRenderTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.runStripRender()
+        }
+    }
+
+    private func runStripRender() async {
+        guard let worker, let frameID = activeFrameID, !isLoadingFrame else { return }
+        for item in filmStripItems where visibleStripItems.contains(item.id) {
+            guard !Task.isCancelled, activeFrameID == frameID else { return }
+            let opts = stripOptions(for: item)
+            if let done = stripRenderedFor[item.id], done.frameID == frameID, done.options == opts { continue }
+            do {
+                guard let data = try await worker.renderStripThumbnail(frameID: frameID, options: opts, maxLongEdge: 240)
+                else { return }
+                guard !Task.isCancelled, activeFrameID == frameID else { return }
+                stripThumbnails[item.id] = NSImage(data: data)
+                stripRenderedFor[item.id] = (frameID, opts)
+            } catch {
+                continue
+            }
+        }
+    }
+
+    /// Strip click: a stock becomes the frame's stock; a recipe is applied as usual.
+    func selectStripItem(_ item: FilmStripItem) {
+        switch item.kind {
+        case let .stock(id, _):
+            stockID = id
+        case let .recipe(recipe, _):
+            applyRecipe(recipe)
         }
     }
 

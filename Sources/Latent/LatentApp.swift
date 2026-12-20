@@ -111,6 +111,11 @@ struct LatentApp: App {
                 }
                 .keyboardShortcut("i", modifiers: .command)
 
+                Button(model.showFilmStrip ? "Hide Film Strip" : "Show Film Strip") {
+                    model.showFilmStrip.toggle()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+
                 Divider()
             }
 

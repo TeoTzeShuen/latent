@@ -1,0 +1,199 @@
+import AppKit
+import FilmSimCore
+import SwiftUI
+
+/// One thumbnail in the film strip: an installed stock or a saved recipe.
+struct FilmStripItem: Identifiable {
+    enum Group: Hashable, Comparable {
+        case stock(StockGroup)
+        case recipes
+
+        var tag: String {
+            switch self {
+            case let .stock(g): return g.tag
+            case .recipes: return "RECIPES"
+            }
+        }
+
+        var tagColor: Color {
+            switch self {
+            case let .stock(g): return g.tagColor
+            case .recipes: return Color(red: 0.54, green: 0.49, blue: 0.94)
+            }
+        }
+
+        var title: String {
+            switch self {
+            case let .stock(g): return g.title
+            case .recipes: return "Recipes"
+            }
+        }
+    }
+
+    enum Kind {
+        case stock(id: String, fileURL: URL?)
+        case recipe(DarkroomRecipe, fileURL: URL?)
+    }
+
+    let id: String
+    let title: String
+    let group: Group
+    let kind: Kind
+}
+
+/// Bottom strip of film stocks and recipes, each rendered from the active frame (Photomator's preset strip).
+struct FilmStripView: View {
+    @Bindable var model: DarkroomViewModel
+
+    private static let cellWidth: CGFloat = 92
+    private static let cellHeight: CGFloat = 70
+    private static let tagWidth: CGFloat = 26
+    private static let corner: CGFloat = 8
+
+    /// Flattened so `LazyHStack` can track each thumbnail's visibility on its own.
+    private enum Element: Identifiable {
+        case tag(FilmStripItem.Group)
+        case item(FilmStripItem, isLastInGroup: Bool)
+
+        var id: String {
+            switch self {
+            case let .tag(group): return "tag:\(group.title)"
+            case let .item(item, _): return item.id
+            }
+        }
+    }
+
+    private var elements: [Element] {
+        let items = model.filmStripItems
+        var out: [Element] = []
+        for (i, item) in items.enumerated() {
+            if i == 0 || items[i - 1].group != item.group {
+                out.append(.tag(item.group))
+            }
+            let isLast = i == items.count - 1 || items[i + 1].group != item.group
+            out.append(.item(item, isLastInGroup: isLast))
+        }
+        return out
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 0) {
+                ForEach(elements) { element in
+                    switch element {
+                    case let .tag(group):
+                        tagView(group)
+                    case let .item(item, isLast):
+                        cell(item)
+                            .clipShape(
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: 0, bottomLeadingRadius: 0,
+                                    bottomTrailingRadius: isLast ? Self.corner : 0,
+                                    topTrailingRadius: isLast ? Self.corner : 0
+                                )
+                            )
+                            .padding(.trailing, isLast ? 8 : 0)
+                            .onAppear { model.stripItemAppeared(item.id) }
+                            .onDisappear { model.stripItemDisappeared(item.id) }
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .frame(height: Self.cellHeight + 16)
+    }
+
+    private func tagView(_ group: FilmStripItem.Group) -> some View {
+        Text(group.tag)
+            .font(.system(size: 10, weight: .bold))
+            .tracking(0.6)
+            .foregroundStyle(.black.opacity(0.85))
+            .fixedSize()
+            .rotationEffect(.degrees(-90))
+            .frame(width: Self.tagWidth, height: Self.cellHeight)
+            .background(group.tagColor)
+            .clipShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: Self.corner, bottomLeadingRadius: Self.corner,
+                    bottomTrailingRadius: 0, topTrailingRadius: 0
+                )
+            )
+            .help(group.title)
+            .accessibilityLabel(group.title)
+    }
+
+    private func cell(_ item: FilmStripItem) -> some View {
+        let selected = isSelected(item)
+        return Button {
+            model.selectStripItem(item)
+        } label: {
+            ZStack(alignment: .bottomLeading) {
+                if let image = model.stripThumbnails[item.id] {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: Self.cellWidth, height: Self.cellHeight)
+                        .clipped()
+                } else {
+                    Rectangle()
+                        .fill(Color(white: 0.17))
+                        .overlay(ProgressView().controlSize(.mini).opacity(model.activeFrameID == nil ? 0 : 1))
+                }
+                Text(item.title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.top, 10)
+                    .padding(.bottom, 3)
+                    .frame(width: Self.cellWidth, alignment: .leading)
+                    .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+            }
+            .frame(width: Self.cellWidth, height: Self.cellHeight)
+            .overlay(
+                Rectangle()
+                    .strokeBorder(selected ? DarkroomTheme.amber : Color.black.opacity(0.35), lineWidth: selected ? 2.5 : 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(item.title)
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu { contextMenu(for: item) }
+    }
+
+    private func isSelected(_ item: FilmStripItem) -> Bool {
+        if case let .stock(id, _) = item.kind { return id == model.stockID }
+        return false
+    }
+
+    @ViewBuilder
+    private func contextMenu(for item: FilmStripItem) -> some View {
+        switch item.kind {
+        case let .stock(id, fileURL):
+            Button("Export as .latentstock Template…") {
+                model.exportStockTemplate(stockID: id)
+            }
+            if let fileURL {
+                Divider()
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                }
+                Button("Remove User Stock", role: .destructive) {
+                    model.removeUserAddon(at: fileURL)
+                }
+            }
+        case let .recipe(_, fileURL):
+            if let fileURL {
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                }
+                Button("Delete Recipe", role: .destructive) {
+                    model.removeUserAddon(at: fileURL)
+                }
+            }
+        }
+    }
+}

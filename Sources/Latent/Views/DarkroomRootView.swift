@@ -99,6 +99,10 @@ struct DarkroomRootView: View {
                             .frame(width: 356)
                     }
                 }
+
+                if model.showFilmStrip {
+                    FilmStripView(model: model)
+                }
             }
 
             InspectorSidebar(model: model)

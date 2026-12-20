@@ -10,7 +10,6 @@ enum InspectorSection: String, CaseIterable, Sendable {
     case dir
     case development
     case grain
-    case recipes
     // 3D cutaway window
     case cutawayPatch
     case cutawayShow
@@ -24,7 +23,6 @@ enum InspectorSection: String, CaseIterable, Sendable {
         case .dir: return "DIR Couplers"
         case .development: return "Development"
         case .grain: return "Grain"
-        case .recipes: return "Recipes"
         case .cutawayPatch: return "Patch"
         case .cutawayShow: return "Show"
         case .cutawayStats: return "Patch Stats"
@@ -67,14 +65,14 @@ enum InspectorSection: String, CaseIterable, Sendable {
             // The seed is kept: resetting grain strength shouldn't reshuffle the crystal field.
             edit.settings.grainScale = d.grainScale
             edit.settings.microDirStrength = d.microDirStrength
-        case .recipes, .cutawayPatch, .cutawayShow, .cutawayStats:
+        case .cutawayPatch, .cutawayShow, .cutawayStats:
             break
         }
     }
 
     var isResettable: Bool {
         switch self {
-        case .recipes, .cutawayShow, .cutawayStats: return false
+        case .cutawayShow, .cutawayStats: return false
         default: return true
         }
     }

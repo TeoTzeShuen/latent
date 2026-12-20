@@ -6,7 +6,8 @@
 # Launches dist/Latent.app (build it first with scripts/bundle-app.sh) with a throwaway catalog
 # (LATENT_CATALOG_DIR), so the real Light Table is never touched. Opens the given file
 # (default samples/sampleiPhone.dng), waits for it to decode, saves one PNG per window, then quits
-# that instance unless --keep is passed (to set up a state by hand, then run with no file to capture).
+# that instance unless --keep is passed (to set up a state by hand, then run with --none to capture).
+# UI_SNAPSHOT_WAIT=<s> waits longer; UI_SNAPSHOT_ADDONS_DIR=<dir> uses that add-ons folder.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -34,7 +35,10 @@ if [[ "$FILE" != "--none" ]]; then
         exit 1
     fi
     CATALOG="$(mktemp -d -t latent-ui-snapshot)"
-    open -n --env "LATENT_CATALOG_DIR=$CATALOG" -a "$APP" "$FILE"
+    ENV_ARGS=(--env "LATENT_CATALOG_DIR=$CATALOG")
+    # Optional: a throwaway add-ons folder (e.g. many stocks for a load test) instead of the real one.
+    [[ -n "${UI_SNAPSHOT_ADDONS_DIR:-}" ]] && ENV_ARGS+=(--env "LATENT_ADDONS_DIR=$UI_SNAPSHOT_ADDONS_DIR")
+    open -n "${ENV_ARGS[@]}" -a "$APP" "$FILE"
     sleep "$WAIT"
     STARTED_PID="$(pgrep -n -f "$APP/Contents/MacOS/Latent" || true)"
 fi

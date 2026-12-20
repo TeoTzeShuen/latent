@@ -23,7 +23,6 @@ struct InspectorSidebar: View {
                     dirSection
                     developmentSection
                     grainSection
-                    recipesSection
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
@@ -491,61 +490,6 @@ struct InspectorSidebar: View {
             }
         }
         .help("The switch turns preview grain on or off; Develop always renders crystals")
-    }
-
-    // MARK: Recipes
-
-    private var recipesSection: some View {
-        InspectorSectionCard(model: model, section: .recipes) {
-            if model.loadedRecipes.isEmpty {
-                Text("Save the current settings as a recipe, or drop .latentrecipe files anywhere to install them.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 2) {
-                    ForEach(model.loadedRecipes, id: \.recipe.id) { item in
-                        Button {
-                            model.applyRecipe(item.recipe)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.recipe.name)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .lineLimit(1)
-                                    Text("\(item.recipe.stockID) · \(item.recipe.readout.rawValue)")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName: "arrow.right.circle")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Apply recipe")
-                        .contextMenu {
-                            if let url = item.source.fileURL {
-                                Button("Reveal in Finder") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                                }
-                                Button("Delete Recipe", role: .destructive) {
-                                    model.removeUserAddon(at: url)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Button("Save Recipe…") {
-                model.presentSaveRecipePanel()
-            }
-            .controlSize(.small)
-        }
     }
 
     // MARK: Footer
