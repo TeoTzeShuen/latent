@@ -30,3 +30,5 @@ TODO.md
 *.raf
 *.rw2
 !docs/images/*.jpg
+!docs/images/methodology/*.png
+!docs/images/methodology/*.jpg
