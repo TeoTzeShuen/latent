@@ -214,3 +214,64 @@ private func files(in dir: URL) -> [String] {
     #expect(found?.url.path == plain.path)
     #expect(found?.refreshed == nil)
 }
+
+@Test func catalogFileRefTreatsTrashedFileAsMissing() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fm = FileManager.default
+    let trash = dir.appendingPathComponent(".Trash", isDirectory: true)
+    try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+
+    let original = dir.appendingPathComponent("frame.dng")
+    try Data("x".utf8).write(to: original)
+    let ref = CatalogFileRef(url: original)
+    #expect(ref.bookmark != nil)
+    try fm.moveItem(at: original, to: trash.appendingPathComponent("frame.dng"))
+
+    // The bookmark follows the file into .Trash, but a trashed photo must count as missing.
+    #expect(ref.resolve() == nil)
+}
+
+@Test func pastedKeepsTargetSeed() {
+    let source = CatalogFrameEdit(
+        settings: DarkroomRecipe(
+            id: "frame-edit", name: "Frame Edit", stockID: "liminal_640t",
+            exposureEV: 0.7, grainScale: 1.4, seed: 7
+        ),
+        decodeMode: .autoWB,
+        highlightMode: .blend
+    )
+    let target = CatalogFrameEdit(settings: DarkroomRecipe(id: "frame-edit", name: "Frame Edit", stockID: "other", seed: 99))
+
+    let onto = source.pasted(onto: target)
+    var expected = source
+    expected.settings.seed = 99
+    #expect(onto == expected)
+    #expect(onto.settings.seed == 99)
+    #expect(onto.decodeMode == .autoWB)
+    #expect(onto.highlightMode == .blend)
+
+    let none = source.pasted(onto: nil)
+    expected.settings.seed = 42
+    #expect(none == expected)
+}
+
+@Test func relinkBracketsMapsSiblingsAndLeavesMissingNil() throws {
+    let fm = FileManager.default
+    let a = makeTempDir()
+    let b = makeTempDir()
+    defer {
+        try? fm.removeItem(at: a)
+        try? fm.removeItem(at: b)
+    }
+    try fm.createDirectory(at: a, withIntermediateDirectories: true)
+    try fm.createDirectory(at: b, withIntermediateDirectories: true)
+    let names = ["b1.dng", "b2.dng", "b3.dng"]
+    for name in names { try Data("x".utf8).write(to: a.appendingPathComponent(name)) }
+    let refs = names.map { CatalogFileRef(url: a.appendingPathComponent($0)) }
+    try fm.moveItem(at: a.appendingPathComponent("b1.dng"), to: b.appendingPathComponent("b1.dng"))
+    try fm.moveItem(at: a.appendingPathComponent("b2.dng"), to: b.appendingPathComponent("b2.dng"))
+
+    let result = CatalogFileRef.relinkBrackets(refs, chosen: b.appendingPathComponent("b1.dng"))
+    #expect(result == [b.appendingPathComponent("b1.dng"), b.appendingPathComponent("b2.dng"), nil])
+}

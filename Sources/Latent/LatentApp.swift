@@ -180,6 +180,26 @@ struct LatentApp: App {
 
                 Divider()
 
+                Button("Copy Settings") {
+                    model.copySettings()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(model.activeFrameID == nil)
+
+                Button(model.copiedFromName.map { "Paste Settings from \($0)" } ?? "Paste Settings") {
+                    model.pasteSettings()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(!model.canPasteSettings)
+
+                Button("Reset Settings") {
+                    model.resetSettings()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(model.activeFrameID == nil)
+
+                Divider()
+
                 Button("Zoom to Fit") {
                     model.resetZoom()
                 }

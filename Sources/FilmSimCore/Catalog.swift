@@ -18,6 +18,16 @@ public struct CatalogFrameEdit: Codable, Sendable, Equatable {
     }
 }
 
+extension CatalogFrameEdit {
+    /// Settings to paste onto a frame: everything from `self` except the grain seed, which stays the target's
+    /// (`target?.settings.seed ?? defaultSeed`) so a pasted roll doesn't share one fixed grain pattern.
+    public func pasted(onto target: CatalogFrameEdit?, defaultSeed: UInt32 = 42) -> CatalogFrameEdit {
+        var result = self
+        result.settings.seed = target?.settings.seed ?? defaultSeed
+        return result
+    }
+}
+
 /// A reference to a photo on disk: bookmark (survives rename/move) with the last known path as fallback.
 public struct CatalogFileRef: Codable, Sendable, Equatable {
     /// Absolute POSIX path at last successful resolution.
@@ -48,7 +58,7 @@ public struct CatalogFileRef: Codable, Sendable, Equatable {
                 options: [.withoutUI, .withoutMounting],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
-            ), fm.fileExists(atPath: url.path) {
+            ), fm.fileExists(atPath: url.path), !Self.isInTrash(url) {
                 let moved = url.resolvingSymlinksInPath().path != URL(fileURLWithPath: path).resolvingSymlinksInPath().path
                 return (url, (stale || moved) ? CatalogFileRef(url: url) : nil)
             }
@@ -57,6 +67,25 @@ public struct CatalogFileRef: Codable, Sendable, Equatable {
             return (URL(fileURLWithPath: path), nil)
         }
         return nil
+    }
+
+    /// A bookmark follows a file into the Trash; a trashed photo counts as missing rather than being loaded from there.
+    static func isInTrash(_ url: URL) -> Bool {
+        url.pathComponents.contains { $0 == ".Trash" || $0 == ".Trashes" }
+    }
+}
+
+extension CatalogFileRef {
+    /// Relinks an HDR bracket set after the user located its first file at `chosen`.
+    /// Element 0 is `chosen`. Every other ref maps to `chosen`'s directory + that ref's last path component
+    /// if a file exists there, else nil (still missing).
+    public static func relinkBrackets(_ refs: [CatalogFileRef], chosen: URL) -> [URL?] {
+        let directory = chosen.deletingLastPathComponent()
+        return refs.enumerated().map { index, ref in
+            if index == 0 { return chosen }
+            let candidate = directory.appendingPathComponent((ref.path as NSString).lastPathComponent)
+            return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+        }
     }
 }
 
@@ -200,6 +229,34 @@ public struct CatalogStore: Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(catalog)
         try data.write(to: catalogURL, options: .atomic)
+    }
+
+    // MARK: - Previews
+
+    public var previewsDirectory: URL { directory.appendingPathComponent("Previews", isDirectory: true) }
+
+    public func previewURL(for frameID: UUID) -> URL {
+        previewsDirectory.appendingPathComponent("\(frameID.uuidString).jpg")
+    }
+
+    public func savePreview(_ data: Data, for frameID: UUID) throws {
+        try FileManager.default.createDirectory(at: previewsDirectory, withIntermediateDirectories: true)
+        try data.write(to: previewURL(for: frameID), options: .atomic)
+    }
+
+    public func removePreview(for frameID: UUID) {
+        try? FileManager.default.removeItem(at: previewURL(for: frameID))
+    }
+
+    /// Deletes `*.jpg` files in Previews/ whose name isn't a kept UUID. Touches nothing else.
+    public func prunePreviews(keeping frameIDs: Set<UUID>) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: previewsDirectory, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.pathExtension.lowercased() == "jpg" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  !frameIDs.contains(id) else { continue }
+            try? fm.removeItem(at: file)
+        }
     }
 
     // MARK: - Private

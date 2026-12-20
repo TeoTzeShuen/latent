@@ -203,10 +203,20 @@ private struct LightTableSidebar: View {
                             model.selectFrame(frame.id)
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: frame.sourceURL == nil ? "checkerboard.rectangle" : "camera.aperture")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(isSelected ? DarkroomTheme.amber : .secondary)
-                                    .frame(width: 24)
+                                if let thumbnail = model.thumbnails[frame.id] {
+                                    Image(nsImage: thumbnail)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(width: 44, height: 32)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                        .opacity(frame.isOffline ? 0.5 : 1)
+                                } else {
+                                    Image(systemName: frame.sourceURL == nil ? "checkerboard.rectangle" : "camera.aperture")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(isSelected ? DarkroomTheme.amber : .secondary)
+                                        .frame(width: 44, height: 32)
+                                }
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(frame.name)
@@ -254,6 +264,22 @@ private struct LightTableSidebar: View {
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
+                            Button("Copy Settings") {
+                                model.copySettings(from: frame.id)
+                            }
+                            Button("Paste Settings") {
+                                model.pasteSettings(to: frame.id)
+                            }
+                            .disabled(model.copiedEdit == nil)
+                            Button("Reset Settings") {
+                                model.resetSettings(for: frame.id)
+                            }
+                            Divider()
+                            if frame.isOffline {
+                                Button("Locate…") {
+                                    model.locateFrame(frame.id)
+                                }
+                            }
                             Button("Remove from Light Table") {
                                 model.removeFrame(frame.id)
                             }

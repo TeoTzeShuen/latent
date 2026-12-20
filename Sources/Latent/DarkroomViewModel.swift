@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import FilmSimCore
 import Foundation
 import Metal
@@ -21,7 +22,7 @@ final class AtomicCancelFlag: @unchecked Sendable {
 
 struct RollFrame: Identifiable, Sendable {
     let id: UUID
-    let name: String
+    var name: String
     var sourceURL: URL?
     var bracketURLs: [URL]? = nil
     var fullWidth: Int
@@ -127,6 +128,7 @@ private actor RenderWorker {
     private var fullSession: FilmRenderSession?
 
     private var developedCache = DevelopedExportCache()
+    private var thumbnailContext: CIContext?
 
     init() throws {
         self.context = try MetalContext()
@@ -201,6 +203,24 @@ private actor RenderWorker {
             afterTex: SendableTexture(texture: afterTex),
             beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
             metrics: metrics
+        )
+    }
+
+    /// JPEG thumbnail of `texture` for the Light Table; nil unless `frameID` is still the loaded frame.
+    func makeThumbnail(frameID: UUID, texture: SendableTexture, maxLongEdge: Int) throws -> Data? {
+        guard activeFrameID == frameID, let session = proxySession else { return nil }
+        let ciContext: CIContext
+        if let existing = thumbnailContext {
+            ciContext = existing
+        } else {
+            ciContext = CIContext(mtlDevice: context.device)
+            thumbnailContext = ciContext
+        }
+        return try PreviewThumbnail.jpegData(
+            from: texture.texture,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: maxLongEdge,
+            context: ciContext
         )
     }
 
@@ -337,9 +357,14 @@ final class DarkroomViewModel {
     var isLoadingFrame: Bool = false
     var errorMessage: String?
     var statusNotice: String?
+    /// Settings captured by Copy Settings (grain seed is ignored on paste).
+    var copiedEdit: CatalogFrameEdit?
+    var copiedFromName: String?
 
     // Displayed textures
     var displayedAfterTexture: SendableTexture?
+    /// Light Table thumbnails keyed by frame ID (cache of Previews/<id>.jpg).
+    var thumbnails: [UUID: NSImage] = [:]
     var displayedBeforeTexture: SendableTexture?
     var showingFullRes: Bool = false
     var lastMetrics: RenderMetrics?
@@ -486,6 +511,7 @@ final class DarkroomViewModel {
     private var activeEditHasMissingAddons: Bool = false
     private let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
     private var catalogSaveTask: Task<Void, Never>?
+    private var thumbnailTask: Task<Void, Never>?
     /// Coalesces a burst of edits (a slider drag) into one history step: fires 0.5 s after the last change.
     private var historyCommitTask: Task<Void, Never>?
     /// Frame whose live edit has changed since its last recorded history step.
@@ -552,7 +578,13 @@ final class DarkroomViewModel {
             }
             if frame.resolveFileRefs() { refreshedAny = true }
             frames.append(frame)
+            let previewURL = catalogStore.previewURL(for: entry.id)
+            if FileManager.default.fileExists(atPath: previewURL.path),
+               let image = NSImage(contentsOf: previewURL) {
+                thumbnails[entry.id] = image
+            }
         }
+        catalogStore.prunePreviews(keeping: Set(frames.map(\.id)))
         restoredActiveFrameID = result.catalog.activeFrameID
         if let warning = result.warning {
             catalogLoadWarning = warning
@@ -571,6 +603,34 @@ final class DarkroomViewModel {
                 return
             }
             self?.saveCatalogNow()
+        }
+    }
+
+    /// Regenerates the active frame's Light Table thumbnail 1 s after the last change that affects its look.
+    private func scheduleThumbnailUpdate() {
+        thumbnailTask?.cancel()
+        guard let frameID = activeFrameID else { return }
+        thumbnailTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            guard let self,
+                  self.activeFrameID == frameID, !self.isLoadingFrame,
+                  let worker = self.worker,
+                  let texture = self.displayedAfterTexture,
+                  self.frames.first(where: { $0.id == frameID })?.sourceURL != nil
+            else { return }
+            guard let data = try? await worker.makeThumbnail(
+                frameID: frameID,
+                texture: texture,
+                maxLongEdge: PreviewThumbnail.defaultMaxLongEdge
+            ), !Task.isCancelled, self.frames.contains(where: { $0.id == frameID }) else { return }
+            try? self.catalogStore.savePreview(data, for: frameID)
+            if let image = NSImage(data: data) {
+                self.thumbnails[frameID] = image
+            }
         }
     }
 
@@ -611,12 +671,7 @@ final class DarkroomViewModel {
         if explicitLabel != nil || (historyPendingFrameID != nil && historyPendingFrameID != id) {
             commitPendingHistory()
         }
-        if frames[idx].history == nil {
-            // First change on this frame: the state before it is the baseline.
-            frames[idx].history = frames[idx].edit == nil
-                ? EditHistory(baseline: defaultFrameEdit(), label: "Import")
-                : EditHistory(baseline: frames[idx].edit!, label: "Previous Edits")
-        }
+        ensureHistory(at: idx)
         let newEdit = currentFrameEdit()
         frames[idx].edit = newEdit
         if let explicitLabel {
@@ -636,6 +691,82 @@ final class DarkroomViewModel {
             }
         }
         scheduleCatalogSave()
+    }
+
+    /// First change on a frame: the state before it becomes the history baseline ("Import" = defaults when the
+    /// frame was never edited, else "Previous Edits").
+    private func ensureHistory(at idx: Int) {
+        guard frames[idx].history == nil else { return }
+        frames[idx].history = frames[idx].edit == nil
+            ? EditHistory(baseline: defaultFrameEdit(), label: "Import")
+            : EditHistory(baseline: frames[idx].edit!, label: "Previous Edits")
+    }
+
+    // MARK: - Copy / Paste / Reset Settings
+
+    var canPasteSettings: Bool { copiedEdit != nil && activeFrameID != nil }
+
+    func copySettings(from frameID: UUID? = nil) {
+        guard let id = frameID ?? activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        if id == activeFrameID {
+            commitPendingHistory()
+            copiedEdit = currentFrameEdit()
+        } else {
+            copiedEdit = frames[idx].edit ?? defaultFrameEdit()
+        }
+        copiedFromName = frames[idx].name
+        statusNotice = "Copied settings from \(frames[idx].name)."
+    }
+
+    func pasteSettings(to frameID: UUID? = nil) {
+        guard let copiedEdit, let id = frameID ?? activeFrameID,
+              let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        commitPendingHistory()
+        let target = frames[idx].edit ?? (id == activeFrameID ? currentFrameEdit() : nil)
+        applyEditAsStep(
+            copiedEdit.pasted(onto: target), to: id, label: "Paste Settings",
+            notice: "Pasted settings onto \(frames[idx].name)."
+        )
+    }
+
+    func resetSettings(for frameID: UUID? = nil) {
+        guard let id = frameID ?? activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        applyEditAsStep(
+            defaultFrameEdit(), to: id, label: "Reset Settings",
+            notice: "Reset \(frames[idx].name) to default settings."
+        )
+    }
+
+    /// Makes `edit` the frame's edit as exactly one explicit history step.
+    private func applyEditAsStep(_ edit: CatalogFrameEdit, to frameID: UUID, label: String, notice: String) {
+        commitPendingHistory()
+        guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
+        guard frameID == activeFrameID else {
+            ensureHistory(at: idx)
+            frames[idx].edit = edit
+            frames[idx].history?.record(edit, label: label)
+            scheduleCatalogSave()
+            statusNotice = notice
+            return
+        }
+        cancelDevelop()
+        let oldDecode = decodeMode
+        let oldHighlight = highlightMode
+        statusNotice = nil
+        applyFrameEdit(edit)
+        let addonNotice = statusNotice
+        // Records one step from the live (possibly add-on-coerced) values.
+        captureActiveFrameEdit(label: label)
+        let modesChanged = oldDecode != decodeMode || oldHighlight != highlightMode
+        if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
+            // applyFrameEdit suppresses the decode/highlight didSet reload, so do it here.
+            reloadActiveFrameForDecodeChange(frameID)
+        } else if !frames[idx].isOffline {
+            suppressEditCapture = true
+            onParameterChanged()
+            suppressEditCapture = false
+        }
+        statusNotice = addonNotice ?? notice
     }
 
     /// Records the pending (debounced) edit of its frame as a history step. Safe to call when nothing is pending.
@@ -1365,8 +1496,8 @@ final class DarkroomViewModel {
         cancelDevelop()
         errorMessage = nil
         statusNotice = nil
-        // The file may have reappeared since the catalog was restored.
-        if frames[idx].isOffline, frames[idx].resolveFileRefs() {
+        // Re-check the file on every select: it may have moved (the bookmark follows), vanished, or reappeared.
+        if frames[idx].fileRef != nil, frames[idx].resolveFileRefs() {
             scheduleCatalogSave()
         }
         // The outgoing frame's edit is already current (captured on every change); swap in the incoming one
@@ -1439,6 +1570,7 @@ final class DarkroomViewModel {
                     self.frames[i].isDeveloped = false
                     self.scheduleCatalogSave()
                 }
+                self.scheduleThumbnailUpdate()
                 self.activeFullSize = (payload.fullWidth, payload.fullHeight)
                 self.activeProxySize = (payload.proxyWidth, payload.proxyHeight)
                 self.activeMetadata = payload.metadata
@@ -1461,6 +1593,16 @@ final class DarkroomViewModel {
                     continue
                 }
                 self.isLoadingFrame = false
+                // The file may have disappeared while the app was running: show it as offline, not a LibRaw error.
+                if let i = self.frames.firstIndex(where: { $0.id == frameID }), self.frames[i].fileRef != nil {
+                    if self.frames[i].resolveFileRefs() { self.scheduleCatalogSave() }
+                    if self.frames[i].isOffline {
+                        self.displayedAfterTexture = nil
+                        self.displayedBeforeTexture = nil
+                        self.errorMessage = "File not found: \(self.frames[i].sourceURL?.path ?? self.frames[i].name)"
+                        continue
+                    }
+                }
                 self.errorMessage = "Failed to load frame: \(error.localizedDescription)"
             }
         }
@@ -1472,6 +1614,8 @@ final class DarkroomViewModel {
         guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
         let wasActive = frameID == activeFrameID
         frames.remove(at: idx)
+        catalogStore.removePreview(for: frameID)
+        thumbnails[frameID] = nil
         if wasActive {
             cancelDevelop()
             if frames.isEmpty {
@@ -1481,6 +1625,62 @@ final class DarkroomViewModel {
             }
         }
         scheduleCatalogSave()
+    }
+
+    /// Points an offline frame at a new file location. Only the stored reference changes; photo files are never touched.
+    func locateFrame(_ frameID: UUID) {
+        guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Locate \(frames[idx].name)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let types = Self.supportedRawExtensions.compactMap { UTType(filenameExtension: $0) }
+        if !types.isEmpty {
+            panel.allowedContentTypes = types
+        }
+        var folder = URL(fileURLWithPath: frames[idx].fileRef?.path ?? frames[idx].sourceURL?.path ?? "/")
+            .deletingLastPathComponent()
+        while !FileManager.default.fileExists(atPath: folder.path), folder.path != "/" {
+            folder = folder.deletingLastPathComponent()
+        }
+        panel.directoryURL = folder
+        guard panel.runModal() == .OK, let chosen = panel.url else { return }
+        // Re-find the frame: the modal run may have changed the list.
+        guard let i = frames.firstIndex(where: { $0.id == frameID }) else { return }
+
+        let chosenPath = chosen.standardizedFileURL.path
+        if frames.contains(where: { $0.id != frameID && $0.sourceURL?.standardizedFileURL.path == chosenPath }) {
+            errorMessage = "\(chosen.lastPathComponent) is already on the Light Table."
+            return
+        }
+
+        var stillMissing: [String] = []
+        if let oldRefs = frames[i].bracketRefs {
+            let relinked = CatalogFileRef.relinkBrackets(oldRefs, chosen: chosen)
+            var newRefs = oldRefs
+            for (n, url) in relinked.enumerated() {
+                if let url {
+                    newRefs[n] = CatalogFileRef(url: url)
+                } else if oldRefs[n].resolve() == nil {
+                    stillMissing.append((oldRefs[n].path as NSString).lastPathComponent)
+                }
+            }
+            frames[i].bracketRefs = newRefs
+            frames[i].fileRef = newRefs[0]
+        } else {
+            frames[i].fileRef = CatalogFileRef(url: chosen)
+            frames[i].name = chosen.lastPathComponent
+        }
+        _ = frames[i].resolveFileRefs()
+        scheduleCatalogSave()
+
+        if !frames[i].isOffline, frameID == activeFrameID || !isLoadingFrame {
+            selectFrame(frameID)
+        }
+        if !stillMissing.isEmpty {
+            errorMessage = "Still missing: \(stillMissing.joined(separator: ", "))"
+        }
     }
 
     func presentMergeBracketsPanel() {
@@ -1581,6 +1781,7 @@ final class DarkroomViewModel {
                         self.displayedAfterTexture = payload.afterTex
                         self.displayedBeforeTexture = payload.beforeTex
                         self.lastMetrics = payload.metrics
+                        self.scheduleThumbnailUpdate()
                     }
                 }
             } catch {
@@ -1767,6 +1968,7 @@ final class DarkroomViewModel {
                     self.frames[i].isDeveloped = true
                     self.frames[i].developedCrystals = payload.metrics.simulatedCrystals
                 }
+                self.scheduleThumbnailUpdate()
                 self.statusNotice = "Developed \(payload.metrics.width)×\(payload.metrics.height) (\(Self.formatCrystals(payload.metrics.simulatedCrystals))) in \(Self.formatMs(payload.metrics.totalMilliseconds))"
             } catch FilmPipelineError.cancelled {
                 guard self.activeJobToken == jobToken else { return }
