@@ -2,20 +2,14 @@ import AppKit
 import FilmSimCore
 import SwiftUI
 
-/// The main window's unified toolbar. Leading: Light Table, compare, zoom (the window title follows them, as in Photomator).
+/// The main window's unified toolbar. Leading: (system sidebar toggle), compare, zoom (the window title follows them, as in Photomator).
 /// Trailing: microscopes, history, export, the "…" menu and Develop.
 struct DarkroomToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
+        // The Light Table toggle is NavigationSplitView's own sidebar button.
         ToolbarItemGroup(placement: .navigation) {
-            Button {
-                model.showRollSidebar.toggle()
-            } label: {
-                Label("Light Table", systemImage: "sidebar.left")
-            }
-            .help("Show or hide the Light Table (⌃⌘S)")
-
             Toggle(isOn: beforeBinding) {
                 Label("Before", systemImage: "rectangle.lefthalf.filled")
             }

@@ -7,13 +7,34 @@ struct DarkroomRootView: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
-        HStack(spacing: 0) {
-            if model.showRollSidebar {
-                LightTableSidebar(model: model)
-                    .frame(width: 224)
-                Divider().overlay(DarkroomTheme.subtleBorder)
-            }
+        NavigationSplitView(columnVisibility: sidebarVisibility) {
+            LightTableSidebar(model: model)
+                .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 340)
+        } detail: {
+            detail
+                .background(DarkroomTheme.panelBg)
+                .toolbar {
+                    DarkroomToolbar(model: model)
+                }
+                .navigationTitle(model.windowTitle)
+                .navigationSubtitle(model.windowSubtitle)
+        }
+        .tint(DarkroomTheme.amber)
+        .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
+            handleFileDrop(providers: providers)
+        }
+    }
 
+    /// The Light Table column follows `showRollSidebar` (toolbar toggle, View menu ⌃⌘S).
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { model.showRollSidebar ? .all : .detailOnly },
+            set: { model.showRollSidebar = ($0 != .detailOnly) }
+        )
+    }
+
+    private var detail: some View {
+        HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     ZStack {
@@ -109,16 +130,6 @@ struct DarkroomRootView: View {
                 .frame(width: 292)
                 .padding(.vertical, 8)
                 .padding(.horizontal, 8)
-        }
-        .background(DarkroomTheme.panelBg)
-        .tint(DarkroomTheme.amber)
-        .toolbar {
-            DarkroomToolbar(model: model)
-        }
-        .navigationTitle(model.windowTitle)
-        .navigationSubtitle(model.windowSubtitle)
-        .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
-            handleFileDrop(providers: providers)
         }
     }
 
