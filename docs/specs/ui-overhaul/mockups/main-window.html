@@ -1,0 +1,296 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin:0; background:var(--background,#fff); color:var(--foreground,#171717); font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,sans-serif); }
+  .scroller { overflow-x:auto; padding-bottom:6px; }
+  .note { font-size:13px; color:var(--muted-foreground,#666); margin:4px 0 10px; }
+
+  /* ---------- Fixed macOS dark palette, scoped to the mockup ---------- */
+  .mk {
+    --win:#1d1d1f; --tb:#242426; --canvas:#151516; --panel:#2a2a2c; --panel2:#323235;
+    --tx:#f2f2f7; --tx2:rgba(235,235,245,.62); --tx3:rgba(235,235,245,.34);
+    --sep:rgba(255,255,255,.08); --ctl:rgba(255,255,255,.09); --ctl2:rgba(255,255,255,.14);
+    --amber:#f2ab40;
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;
+    font-size:12px; color:var(--tx); -webkit-font-smoothing:antialiased;
+    position:relative; min-width:1240px; height:760px; background:var(--win);
+    border-radius:var(--radius,12px); overflow:hidden; box-shadow:0 0 0 1px rgba(0,0,0,.6), 0 18px 50px rgba(0,0,0,.35);
+    display:flex;
+  }
+  .mk * { box-sizing:border-box; }
+  .num { font-variant-numeric:tabular-nums; }
+
+  /* Sidebar (floating, full height, traffic lights inside) */
+  .side { width:218px; margin:8px 0 8px 8px; background:#262628; border-radius:14px; box-shadow:inset 0 0 0 1px var(--sep); display:flex; flex-direction:column; position:relative; }
+  .lights { display:flex; gap:8px; padding:14px 14px 0; }
+  .lights i { width:12px; height:12px; border-radius:50%; display:block; }
+  .side h6 { margin:18px 14px 6px; font-size:11px; font-weight:700; color:var(--tx3); display:flex; justify-content:space-between; align-items:center; }
+  .side h6 span { font-weight:500; }
+  .row { display:flex; gap:9px; align-items:center; margin:0 8px; padding:6px; border-radius:8px; }
+  .row.sel { background:rgba(242,171,64,.22); }
+  .row img, .row .ph { width:46px; height:34px; object-fit:cover; border-radius:4px; flex:none; }
+  .row .ph { background:linear-gradient(90deg,#e6513f,#3ea05a,#356bd6,#e2b44a,#36b6c0,#e86ec9); }
+  .row b { display:block; font-weight:500; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row small { color:var(--tx2); font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; }
+  .dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--amber); margin-left:4px; vertical-align:1px; }
+  .off { opacity:.45; }
+
+  /* Main column */
+  .right { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .body { flex:1; display:flex; min-height:0; }
+  .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .tb { height:52px; display:flex; align-items:center; gap:10px; padding:0 12px 0 14px; }
+  .glass { display:flex; align-items:center; background:var(--ctl); border-radius:999px; height:30px; padding:0 4px; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.08); }
+  .ib { width:30px; height:26px; display:grid; place-items:center; border-radius:999px; color:var(--tx); }
+  .ib.on { background:rgba(242,171,64,.25); color:var(--amber); }
+  .ib svg { width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; }
+  .title { line-height:1.15; margin-left:4px; white-space:nowrap; }
+  .title b { font-size:13px; font-weight:600; display:block; }
+  .title small { font-size:11px; color:var(--tx2); }
+  .zoom { display:flex; align-items:center; gap:8px; padding:0 10px; color:var(--tx2); font-size:14px; }
+  .zoom .trk { width:90px; height:3px; border-radius:2px; background:var(--ctl2); position:relative; }
+  .zoom .trk::after { content:""; position:absolute; left:22px; top:-5px; width:13px; height:13px; border-radius:50%; background:#e8e8ea; box-shadow:0 1px 2px rgba(0,0,0,.5); }
+  .zoom em { font-style:normal; font-size:11px; color:var(--tx2); width:34px; }
+  .sp { flex:1; }
+  .develop { height:30px; padding:0 14px; border-radius:999px; background:var(--amber); color:#1a1205; font-weight:600; font-size:12.5px; display:flex; align-items:center; gap:6px; }
+  .develop svg { width:14px; height:14px; stroke:#1a1205; fill:none; stroke-width:1.7; }
+
+  .canvas { flex:1; position:relative; background:var(--canvas); margin:0 8px; border-radius:10px; overflow:hidden; display:grid; place-items:center; }
+  .canvas > img.photo { position:absolute; inset:20px 24px; width:calc(100% - 48px); height:calc(100% - 40px); object-fit:contain; display:block; }
+  .hist { position:absolute; top:12px; left:12px; width:170px; height:92px; background:rgba(30,30,32,.72); backdrop-filter:blur(16px); border-radius:10px; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12); padding:8px 8px 18px; }
+  .hist svg { width:100%; height:100%; }
+  .hist small { position:absolute; bottom:4px; left:0; right:0; display:flex; justify-content:space-around; font-size:9.5px; color:var(--tx2); }
+  .prog { position:absolute; bottom:14px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:10px; padding:7px 8px 7px 14px; border-radius:999px; background:rgba(34,34,36,.82); backdrop-filter:blur(16px); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14), 0 6px 20px rgba(0,0,0,.4); font-size:11.5px; white-space:nowrap; }
+  .prog .bar { width:120px; height:4px; border-radius:2px; background:var(--ctl2); overflow:hidden; }
+  .prog .bar i { display:block; width:62%; height:100%; background:var(--amber); }
+  .prog .x { width:18px; height:18px; border-radius:50%; background:var(--ctl2); display:grid; place-items:center; font-size:10px; color:var(--tx2); }
+
+  /* Stock strip */
+  .strip { height:96px; display:flex; gap:8px; align-items:center; padding:0 8px 0 8px; overflow:hidden; }
+  .grp { display:flex; height:72px; border-radius:9px; overflow:hidden; background:#2a2a2c; flex:none; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.08); }
+  .tag { width:30px; display:grid; place-items:center; font-weight:700; font-size:11px; writing-mode:vertical-rl; transform:rotate(180deg); letter-spacing:.06em; }
+  .th { width:92px; position:relative; }
+  .th img { width:100%; height:100%; object-fit:cover; display:block; }
+  .th span { position:absolute; left:0; right:0; bottom:0; padding:10px 5px 3px; font-size:9.5px; font-weight:500; background:linear-gradient(transparent,rgba(0,0,0,.75)); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .th.sel::after { content:""; position:absolute; inset:0; box-shadow:inset 0 0 0 2.5px var(--amber); border-radius:2px; }
+
+  /* Inspector */
+  .insp { width:286px; margin:0 8px 8px 0; background:var(--panel); border-radius:14px; box-shadow:inset 0 0 0 1px var(--sep); display:flex; flex-direction:column; }
+  .stockpick { margin:10px 10px 4px; height:30px; border-radius:8px; background:var(--ctl); display:flex; align-items:center; gap:8px; padding:0 10px; font-weight:600; }
+  .stockpick .chip { font-size:9.5px; font-weight:700; padding:2px 5px; border-radius:4px; background:#e8823a; color:#1d0f04; }
+  .stockpick small { color:var(--tx2); font-weight:400; }
+  .stockpick .chev { margin-left:auto; color:var(--tx2); }
+  .scroll { flex:1; overflow:hidden; padding:2px 10px; }
+  .sec { background:var(--panel2); border-radius:10px; margin-top:8px; padding:9px 11px 10px; }
+  .sh { display:flex; align-items:center; gap:8px; }
+  .sh b { font-size:12.5px; font-weight:600; }
+  .sh .r { margin-left:auto; display:flex; gap:9px; align-items:center; color:var(--tx3); }
+  .sh .r svg { width:13px; height:13px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; }
+  .sw { width:28px; height:16px; border-radius:999px; background:var(--amber); position:relative; }
+  .sw::after { content:""; position:absolute; top:2px; right:2px; width:12px; height:12px; border-radius:50%; background:#fff; }
+  .sw.offsw { background:var(--ctl2); }
+  .sw.offsw::after { right:auto; left:2px; }
+  .sec.collapsed { padding-bottom:9px; }
+  .ctl { margin-top:9px; }
+  .lv { display:flex; justify-content:space-between; font-size:11.5px; }
+  .lv span:first-child { color:var(--tx); }
+  .lv span:last-child { color:var(--tx2); }
+  .sl { position:relative; height:16px; display:flex; align-items:center; }
+  .sl .t { height:3px; border-radius:2px; width:100%; background:var(--ctl2); position:relative; }
+  .sl .t .f { position:absolute; top:0; bottom:0; background:var(--amber); border-radius:2px; }
+  .sl .k { position:absolute; top:50%; width:8px; height:14px; margin:-7px 0 0 -4px; border-radius:4px; background:#ececee; box-shadow:0 1px 2px rgba(0,0,0,.55); }
+  .sl .t.kelvin { background:linear-gradient(90deg,#4f8fe6,#e9e5dc 50%,#f0a640); height:4px; }
+  .sl .t.tint { background:linear-gradient(90deg,#46b85a,#e6e3df 50%,#d564c8); height:4px; }
+  .sl .t.ev { background:linear-gradient(90deg,#111,#fff); height:4px; }
+  .pop { display:flex; justify-content:space-between; align-items:center; font-size:11.5px; margin-top:9px; }
+  .pop .pv { height:22px; padding:0 8px 0 9px; border-radius:6px; background:var(--ctl); display:flex; align-items:center; gap:6px; min-width:130px; justify-content:space-between; }
+  .pop .pv i { font-style:normal; color:var(--tx2); font-size:9px; }
+  .seg { display:flex; background:var(--ctl); border-radius:7px; padding:2px; margin-top:9px; }
+  .seg span { flex:1; text-align:center; font-size:11px; padding:3px 0; border-radius:5px; color:var(--tx2); }
+  .seg span.on { background:#5a5a5e; color:var(--tx); }
+  .foot { padding:10px; display:flex; gap:8px; align-items:center; border-top:1px solid var(--sep); }
+  .foot .btn { flex:1; height:26px; border-radius:7px; background:var(--ctl); display:grid; place-items:center; font-size:12px; }
+  .foot .more { width:22px; height:22px; border-radius:50%; box-shadow:inset 0 0 0 1.3px var(--tx2); display:grid; place-items:center; color:var(--tx2); font-size:11px; letter-spacing:-1px; }
+
+  /* Numbered callouts */
+  .pin { position:absolute; z-index:5; width:20px; height:20px; border-radius:50%; background:#ff375f; color:#fff; font:700 11px/20px -apple-system,sans-serif; text-align:center; box-shadow:0 0 0 2px #1d1d1f; }
+
+  /* Legend */
+  .legend { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 22px; margin:14px 0 4px; font-size:13px; }
+  .legend div { display:flex; gap:9px; align-items:baseline; }
+  .legend b.n { flex:none; width:20px; height:20px; border-radius:50%; background:#ff375f; color:#fff; font-size:11px; line-height:20px; text-align:center; }
+  .legend em { font-style:normal; color:var(--muted-foreground,#666); font-size:12px; }
+  h3 { font-size:15px; margin:22px 0 6px; }
+
+  /* Mockup 2: microscope loupe */
+  .mk2 { min-width:1240px; height:430px; }
+  .mk2 .canvas { margin:8px; }
+  .loupe { position:absolute; right:14px; top:14px; width:300px; background:rgba(34,34,36,.86); backdrop-filter:blur(18px); border-radius:14px; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14), 0 10px 30px rgba(0,0,0,.45); padding:10px; }
+  .loupe .hd { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+  .loupe .hd b { font-size:12.5px; }
+  .loupe .hd .r { margin-left:auto; display:flex; gap:6px; align-items:center; }
+  .pill { height:22px; padding:0 9px; border-radius:999px; background:var(--ctl); display:flex; align-items:center; font-size:11px; }
+  .loupe .img { position:relative; border-radius:8px; overflow:hidden; aspect-ratio:1; }
+  .loupe .img img { width:100%; height:100%; display:block; }
+  .scale { position:absolute; left:10px; bottom:10px; font-size:10px; font-weight:600; text-shadow:0 0 3px #000; }
+  .scale i { display:block; width:72px; height:2.5px; background:var(--amber); margin-top:3px; box-shadow:0 0 3px #000; }
+  .reticle { position:absolute; width:46px; height:46px; border:1.5px solid var(--amber); border-radius:4px; box-shadow:0 0 0 1px rgba(0,0,0,.6); }
+  .reticle::before, .reticle::after { content:""; position:absolute; background:var(--amber); }
+  .reticle::before { left:50%; top:-8px; bottom:-8px; width:1px; }
+  .reticle::after { top:50%; left:-8px; right:-8px; height:1px; }
+  .meta { display:flex; justify-content:space-between; font-size:10.5px; color:var(--tx2); margin-top:8px; }
+</style>
+</head>
+<body>
+
+<p class="note">Target layout for Latent, drawn at roughly 1240×760. The red numbers match the notes below. Every thumbnail and the main image are real Latent renders of <code>sampleiPhone.dng</code>.</p>
+
+<div class="scroller">
+<div class="mk">
+
+  <!-- ===== Sidebar: Light Table ===== -->
+  <div class="side">
+    <div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <h6>Light Table <span>6 frames</span></h6>
+    <div class="row sel"><img src="mock-t-portra.jpg"><div style="min-width:0"><b>IMG_4821.dng</b><small class="num">4032×3024 · Portra 400</small></div></div>
+    <div class="row"><img src="mock-t-vision3_2383.jpg"><div style="min-width:0"><b>IMG_4822.dng</b><small class="num">4032×3024 · 500T → 2383<span class="dot"></span></small></div></div>
+    <div class="row"><img src="mock-t-trix.jpg"><div style="min-width:0"><b>DSC09117.ARW</b><small class="num">7008×4672 · Tri-X 400</small></div></div>
+    <div class="row"><img src="mock-t-e100.jpg"><div style="min-width:0"><b>DSC09118.ARW</b><small class="num">7008×4672 · E100</small></div></div>
+    <div class="row off"><img src="mock-t-liminal.jpg"><div style="min-width:0"><b>DSC09120.ARW</b><small>Offline · Locate…</small></div></div>
+    <div class="row"><div class="ph"></div><div style="min-width:0"><b>HDR Test Chart</b><small class="num">1440×960</small></div></div>
+    <div style="flex:1"></div>
+    <div style="padding:10px 14px; font-size:10.5px; color:var(--tx3)">Drop RAW files anywhere to add them</div>
+    <div class="pin" style="left:120px; top:12px">2</div>
+  </div>
+
+  <!-- ===== Right: toolbar spans canvas + inspector ===== -->
+  <div class="right">
+    <div class="tb" style="position:relative">
+      <div class="glass">
+        <div class="ib"><svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M6 2.5v11"/></svg></div>
+      </div>
+      <div class="glass">
+        <div class="ib" title="Before / After"><svg viewBox="0 0 16 16"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><path d="M8 3v10"/><path d="M8 3h5a1.5 1.5 0 011.5 1.5v7A1.5 1.5 0 0113 13H8z" fill="currentColor" stroke="none" opacity=".55"/></svg></div>
+        <div class="ib" title="Split"><svg viewBox="0 0 16 16"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><path d="M8 1.5v13" stroke-dasharray="2 1.5"/></svg></div>
+      </div>
+      <div class="title"><b>IMG_4821.dng</b><small class="num">4032 × 3024 · Kodak Portra 400 · Scanner</small></div>
+      <div class="glass zoom"><span>−</span><div class="trk"></div><span>+</span><em class="num">Fit</em></div>
+      <div class="sp"></div>
+      <div class="glass">
+        <div class="ib on" title="Grain Microscope (M)"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 1v3M8 12v3M1 8h3M12 8h3"/></svg></div>
+        <div class="ib" title="3D Emulsion Cutaway"><svg viewBox="0 0 16 16"><path d="M8 1.8l5.5 3.1v6.2L8 14.2l-5.5-3.1V4.9z"/><path d="M2.5 4.9L8 8l5.5-3.1M8 8v6.2"/></svg></div>
+      </div>
+      <div class="glass">
+        <div class="ib" title="History"><svg viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 105.5-5.5A5.6 5.6 0 003.6 5"/><path d="M3.3 2v3h3"/><path d="M8 5v3.2l2.2 1.4"/></svg></div>
+        <div class="ib" title="Export"><svg viewBox="0 0 16 16"><path d="M8 10V1.8M5.2 4.4L8 1.6l2.8 2.8"/><path d="M5 6.5H3.5v7.5h9V6.5H11"/></svg></div>
+        <div class="ib" title="More"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3"/><circle cx="5.2" cy="8" r=".5" fill="currentColor"/><circle cx="8" cy="8" r=".5" fill="currentColor"/><circle cx="10.8" cy="8" r=".5" fill="currentColor"/></svg></div>
+      </div>
+      <div class="develop"><svg viewBox="0 0 16 16"><path d="M8 1.5l1.6 4.4L14 7.5l-4.4 1.6L8 13.5 6.4 9.1 2 7.5l4.4-1.6z"/></svg>Develop</div>
+      <div class="pin" style="left:118px; top:-2px">1</div>
+    </div>
+  <div class="body">
+  <div class="main">
+
+    <div class="canvas">
+      <img class="photo" src="mock-canvas.jpg">
+      <div class="hist">
+        <svg viewBox="0 0 160 66" preserveAspectRatio="none">
+          <path d="M0 66 L0 60 C10 50 18 22 30 24 C42 26 48 46 60 44 C74 42 82 10 96 14 C110 18 118 40 130 46 C142 52 150 58 160 62 L160 66Z" fill="#ff453a" fill-opacity=".45"/>
+          <path d="M0 66 L0 58 C12 48 20 28 32 30 C44 32 52 40 64 36 C78 32 86 16 100 20 C114 24 122 44 134 50 C146 56 152 60 160 63 L160 66Z" fill="#30d158" fill-opacity=".42"/>
+          <path d="M0 66 L0 56 C10 42 22 18 34 20 C46 22 54 34 68 30 C82 26 90 24 104 30 C118 36 126 50 138 55 C148 59 154 62 160 64 L160 66Z" fill="#0a84ff" fill-opacity=".45"/>
+        </svg>
+        <small class="num"><span>R —</span><span>G —</span><span>B —</span></small>
+      </div>
+      <div class="prog"><span>Developing crystals</span><div class="bar"><i></i></div><span class="num" style="color:var(--tx2)">62%</span><div class="x">✕</div></div>
+      <div class="pin" style="left:174px; top:6px">3</div>
+      <div class="pin" style="left:calc(50% + 150px); bottom:18px">4</div>
+    </div>
+
+    <div class="strip" style="position:relative">
+      <div class="grp"><div class="tag" style="background:#8e8e93;color:#111">RAW</div><div class="th"><img src="mock-t-passthrough.jpg"><span>Linear Scan</span></div></div>
+      <div class="grp"><div class="tag" style="background:#f2f2f7;color:#111">BW</div><div class="th"><img src="mock-t-trix.jpg"><span>Tri-X 400</span></div></div>
+      <div class="grp"><div class="tag" style="background:#e8823a;color:#1d0f04">CN</div><div class="th sel"><img src="mock-t-portra.jpg"><span>Portra 400</span></div><div class="th"><img src="mock-t-liminal.jpg"><span>Liminal 640T</span></div></div>
+      <div class="grp"><div class="tag" style="background:#5aa8e0;color:#06121c">CINE</div><div class="th"><img src="mock-t-vision3.jpg"><span>Vision3 500T</span></div></div>
+      <div class="grp"><div class="tag" style="background:#a6dc5a;color:#101a05">E-6</div><div class="th"><img src="mock-t-e100.jpg"><span>Ektachrome E100</span></div></div>
+      <div class="grp"><div class="tag" style="background:#8a7cf0;color:#0e0a24">RECIPES</div><div class="th"><img src="mock-t-vision3_2383.jpg"><span>500T → 2383</span></div><div class="th"><img src="mock-t-portra_ra4.jpg"><span>Portra → Endura</span></div><div class="th"><img src="mock-t-liminal_85.jpg"><span>640T + 85B</span></div></div>
+      <div class="pin" style="left:6px; top:4px">5</div>
+    </div>
+  </div>
+
+  <!-- ===== Inspector ===== -->
+  <div class="insp" style="position:relative">
+    <div class="stockpick"><span class="chip">CN</span>Kodak Portra 400 <small class="num">ISO 400</small><span class="chev">⌄</span></div>
+
+    <div class="scroll">
+      <div class="sec">
+        <div class="sh"><b>Print &amp; Scan</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+        <div class="pop"><span>Readout</span><span class="pv">Scanner <i>⌃⌄</i></span></div>
+        <div class="pop"><span>Scanner</span><span class="pv">ISO Status M <i>⌃⌄</i></span></div>
+        <div class="seg"><span>Half</span><span class="on">35mm</span><span>120</span><span>4×5</span></div>
+      </div>
+
+      <div class="sec">
+        <div class="sh"><b>Exposure &amp; Light</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+        <div class="ctl"><div class="lv"><span>Exposure</span><span class="num">+0.30 EV</span></div><div class="sl"><div class="t ev"></div><div class="k" style="left:54%"></div></div></div>
+        <div class="ctl"><div class="lv"><span>Scene Light</span><span class="num">5,200 K</span></div><div class="sl"><div class="t kelvin"></div><div class="k" style="left:36%"></div></div></div>
+        <div class="ctl"><div class="lv"><span>Tint</span><span class="num">+0.0020 Δuv</span></div><div class="sl"><div class="t tint"></div><div class="k" style="left:57%"></div></div></div>
+        <div class="pop"><span>Illuminant</span><span class="pv">Kelvin / Daylight <i>⌃⌄</i></span></div>
+        <div class="pop"><span>Lens Filter</span><span class="pv">None <i>⌃⌄</i></span></div>
+        <div class="ctl"><div class="lv"><span>Scan Contrast</span><span class="num">1.00</span></div><div class="sl"><div class="t"><div class="f" style="left:44%;width:0"></div></div><div class="k" style="left:44%"></div></div></div>
+      </div>
+
+      <div class="sec" style="position:relative">
+        <div class="sh"><b>Halation</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><div class="sw"></div><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+        <div class="ctl"><div class="lv"><span>Strength</span><span class="num">1.25×</span></div><div class="sl"><div class="t"><div class="f" style="left:0;width:50%"></div></div><div class="k" style="left:50%"></div></div></div>
+        <div class="seg"><span class="on">Fresnel FFT</span><span>Gaussian</span></div>
+        <div class="pin" style="right:-6px; top:-8px">7</div>
+      </div>
+
+      <div class="sec collapsed"><div class="sh"><b>DIR Couplers</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><div class="sw"></div><svg viewBox="0 0 14 14"><path d="M5.5 3.5L9 7l-3.5 3.5"/></svg></div></div></div>
+      <div class="sec collapsed"><div class="sh"><b>Development</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><svg viewBox="0 0 14 14"><path d="M5.5 3.5L9 7l-3.5 3.5"/></svg></div></div></div>
+      <div class="sec collapsed"><div class="sh"><b>Grain</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><div class="sw offsw"></div><svg viewBox="0 0 14 14"><path d="M5.5 3.5L9 7l-3.5 3.5"/></svg></div></div></div>
+    </div>
+
+    <div class="foot"><div class="btn">Reset All</div><div class="more">•••</div></div>
+    <div class="pin" style="left:-10px; top:14px">6</div>
+    <div class="pin" style="left:-10px; top:200px">8</div>
+  </div>
+  </div>
+  </div>
+</div>
+</div>
+
+<div class="legend">
+  <div><b class="n">1</b><span><b>Unified toolbar.</b> Sidebar, before/after and split, file name with size and stock, zoom, Microscope and 3D, History, Export, the "…" menu and <b>Develop</b>. Replaces the old toolbar row and title bar. <em>Phase 1</em></span></div>
+  <div><b class="n">2</b><span><b>Native Light Table sidebar.</b> Floating panel with the window buttons inside it, thumbnail rows, an amber selection, a dot for developed frames and dimmed offline frames. The context menu stays as it is. <em>Phase 4</em></span></div>
+  <div><b class="n">3</b><span><b>Floating histogram</b> of the displayed image. <em>Phase 5</em></span></div>
+  <div><b class="n">4</b><span><b>Progress bar</b> floating over the canvas (develop and batch previews, with Cancel). The status bar goes; GPU and crystal counts move to an optional info overlay. <em>Phase 1</em></span></div>
+  <div><b class="n">5</b><span><b>Film stock strip</b> grouped by kind, each thumbnail rendered from the active frame with your current settings. Recipes get their own group. <em>Phase 3</em></span></div>
+  <div><b class="n">6</b><span><b>Floating inspector</b> with an active-stock menu at the top, the counterpart of Photomator's layer menu. Reset All and "…" at the bottom. <em>Phase 2</em></span></div>
+  <div><b class="n">7</b><span><b>Section header.</b> Reset ↺ for that section, an on/off switch only for Halation, DIR and Grain, and a collapse chevron. <em>Phase 2</em></span></div>
+  <div><b class="n">8</b><span><b>Sliders</b> with no tick marks and a value on the right. Gradient tracks where colour means something: Exposure dark→light, Scene Light cool→warm, Tint green→magenta. <em>Phase 2</em></span></div>
+</div>
+
+<h3>Grain Microscope as a floating panel (Phase 5)</h3>
+<p class="note" style="margin-top:0">It replaces the fixed 356 px column and floats over the canvas, so the photo keeps its full width. The reticle marks the sampled spot.</p>
+<div class="scroller">
+<div class="mk mk2">
+  <div class="main">
+    <div class="canvas">
+      <img class="photo" src="mock-canvas.jpg" >
+      <div class="reticle" style="left:calc(50% + 32px); top:38%"></div>
+      <div class="loupe">
+        <div class="hd"><b>Grain Microscope</b><div class="r"><span class="pill">3D</span><span class="pill">✕</span></div></div>
+        <div class="img"><img src="mock-micro.jpg"><div class="scale">50 µm<i></i></div></div>
+        <div class="ctl"><div class="lv"><span>Field of View</span><span class="num">0.35 mm · 0.68 µm/px</span></div><div class="sl"><div class="t"><div class="f" style="left:0;width:31%"></div></div><div class="k" style="left:31%"></div></div></div>
+        <div class="meta num"><span>X 62.0%  Y 42.0%</span><span>1.33M crystals · 217 ms</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+
+</body>
+</html>

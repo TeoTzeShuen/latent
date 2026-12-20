@@ -1,0 +1,162 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin:0; background:var(--background,#fff); color:var(--foreground,#171717); font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,sans-serif); }
+  .scroller { overflow-x:auto; padding-bottom:6px; }
+  .note { font-size:13px; color:var(--muted-foreground,#666); margin:4px 0 10px; }
+
+  .mk {
+    --win:#1d1d1f; --panel:#2a2a2c; --panel2:#323235;
+    --tx:#f2f2f7; --tx2:rgba(235,235,245,.62); --tx3:rgba(235,235,245,.34);
+    --sep:rgba(255,255,255,.08); --ctl:rgba(255,255,255,.09); --ctl2:rgba(255,255,255,.14);
+    --amber:#f2ab40;
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;
+    font-size:12px; color:var(--tx); -webkit-font-smoothing:antialiased;
+    position:relative; min-width:1240px; height:720px; background:var(--win);
+    border-radius:var(--radius,12px); overflow:hidden; box-shadow:0 0 0 1px rgba(0,0,0,.6), 0 18px 50px rgba(0,0,0,.35);
+    display:flex; flex-direction:column;
+  }
+  .mk * { box-sizing:border-box; }
+  .num { font-variant-numeric:tabular-nums; }
+
+  .tb { height:52px; display:flex; align-items:center; gap:10px; padding:0 12px 0 14px; flex:none; position:relative; }
+  .lights { display:flex; gap:8px; margin-right:6px; }
+  .lights i { width:12px; height:12px; border-radius:50%; display:block; }
+  .glass { display:flex; align-items:center; background:var(--ctl); border-radius:999px; height:30px; padding:0 4px; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.08); }
+  .ib { width:30px; height:26px; display:grid; place-items:center; border-radius:999px; color:var(--tx); }
+  .ib.on { background:rgba(242,171,64,.25); color:var(--amber); }
+  .ib svg { width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; }
+  .title { line-height:1.15; white-space:nowrap; }
+  .title b { font-size:13px; font-weight:600; display:block; }
+  .title small { font-size:11px; color:var(--tx2); }
+  .sp { flex:1; }
+  .stage { display:flex; height:30px; background:var(--ctl); border-radius:999px; padding:3px; box-shadow:inset 0 0 0 .5px rgba(255,255,255,.08); }
+  .stage span { padding:0 14px; display:grid; place-items:center; border-radius:999px; font-size:12px; color:var(--tx2); }
+  .stage span.on { background:rgba(242,171,64,.25); color:var(--amber); font-weight:600; }
+
+  .body { flex:1; display:flex; min-height:0; }
+  .canvas { flex:1; position:relative; margin:0 8px 8px; border-radius:10px; overflow:hidden; background:#0e0f13; }
+  .canvas > img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:50% 40%; }
+  .hint { position:absolute; bottom:14px; left:50%; transform:translateX(-50%); padding:6px 14px; border-radius:999px; background:rgba(34,34,36,.7); backdrop-filter:blur(14px); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12); font-size:11px; color:var(--tx2); white-space:nowrap; }
+  .loc { position:absolute; left:14px; bottom:14px; width:168px; padding:6px; border-radius:10px; background:rgba(34,34,36,.8); backdrop-filter:blur(14px); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14); }
+  .loc .f { position:relative; border-radius:5px; overflow:hidden; aspect-ratio:4/3; }
+  .loc .f img { width:100%; height:100%; display:block; object-fit:cover; }
+  .loc .r { position:absolute; left:47%; top:47%; width:9px; height:9px; border:1.5px solid var(--amber); box-shadow:0 0 0 1px rgba(0,0,0,.7); }
+  .loc small { display:flex; justify-content:space-between; font-size:10px; color:var(--tx2); margin-top:5px; padding:0 2px; }
+
+  .insp { width:276px; margin:0 8px 8px 0; background:var(--panel); border-radius:14px; box-shadow:inset 0 0 0 1px var(--sep); display:flex; flex-direction:column; position:relative; }
+  .scroll { flex:1; padding:2px 10px; overflow:hidden; }
+  .sec { background:var(--panel2); border-radius:10px; margin-top:8px; padding:9px 11px 10px; }
+  .sh { display:flex; align-items:center; gap:8px; }
+  .sh b { font-size:12.5px; font-weight:600; }
+  .sh .r { margin-left:auto; display:flex; gap:9px; align-items:center; color:var(--tx3); }
+  .sh .r svg { width:13px; height:13px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; }
+  .sw { width:28px; height:16px; border-radius:999px; background:var(--amber); position:relative; flex:none; }
+  .sw::after { content:""; position:absolute; top:2px; right:2px; width:12px; height:12px; border-radius:50%; background:#fff; }
+  .sw.offsw { background:var(--ctl2); }
+  .sw.offsw::after { right:auto; left:2px; }
+  .ctl { margin-top:9px; }
+  .lv { display:flex; justify-content:space-between; font-size:11.5px; }
+  .lv span:last-child { color:var(--tx2); }
+  .sl { position:relative; height:16px; display:flex; align-items:center; }
+  .sl .t { height:3px; border-radius:2px; width:100%; background:var(--ctl2); position:relative; }
+  .sl .t .fl { position:absolute; top:0; bottom:0; left:0; background:var(--amber); border-radius:2px; }
+  .sl .k { position:absolute; top:50%; width:8px; height:14px; margin:-7px 0 0 -4px; border-radius:4px; background:#ececee; box-shadow:0 1px 2px rgba(0,0,0,.55); }
+  .cap { font-size:10.5px; color:var(--tx3); margin-top:3px; line-height:1.3; }
+  .cap.warn { color:var(--amber); }
+  .tg { display:flex; justify-content:space-between; align-items:center; font-size:11.5px; margin-top:10px; }
+  .kv { display:flex; justify-content:space-between; font-size:11.5px; margin-top:6px; }
+  .kv span:first-child { color:var(--tx2); }
+  .bar { height:4px; border-radius:2px; background:var(--ctl2); margin-top:4px; overflow:hidden; }
+  .bar i { display:block; height:100%; width:24%; background:var(--amber); }
+
+  .pin { position:absolute; z-index:5; width:20px; height:20px; border-radius:50%; background:#ff375f; color:#fff; font:700 11px/20px -apple-system,sans-serif; text-align:center; box-shadow:0 0 0 2px #1d1d1f; }
+  .legend { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px 22px; margin:14px 0 4px; font-size:13px; }
+  .legend div { display:flex; gap:9px; align-items:baseline; }
+  .legend b.n { flex:none; width:20px; height:20px; border-radius:50%; background:#ff375f; color:#fff; font-size:11px; line-height:20px; text-align:center; }
+  .legend em { font-style:normal; color:var(--muted-foreground,#666); font-size:12px; }
+</style>
+</head>
+<body>
+
+<p class="note">The 3D Emulsion Cutaway window after the overhaul, drawn at roughly 1240×720. The canvas is the real cutaway capture from METHODOLOGY.md (Liminal 640T), with its old overlays cropped off.</p>
+
+<div class="scroller">
+<div class="mk">
+  <div class="tb">
+    <div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <div class="title"><b>Emulsion Cutaway</b><small class="num">Liminal 640T · 23 × 23 µm at 50.0%, 50.0%</small></div>
+    <div class="sp"></div>
+    <div class="stage"><span>Latent AgX</span><span class="on">Crystals + Dye</span><span>Developed</span></div>
+    <div class="sp"></div>
+    <div class="glass">
+      <div class="ib on" title="Isometric"><svg viewBox="0 0 16 16"><path d="M8 1.8l5.5 3.1v6.2L8 14.2l-5.5-3.1V4.9z"/><path d="M2.5 4.9L8 8l5.5-3.1M8 8v6.2"/></svg></div>
+      <div class="ib" title="Cross-Section"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1"/><path d="M2 6.3h12M2 9.6h12"/></svg></div>
+      <div class="ib" title="Top-Down"><svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/></svg></div>
+    </div>
+    <div class="glass">
+      <div class="ib" title="Capture image"><svg viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="9.5" rx="2"/><circle cx="8" cy="8.8" r="2.6"/><path d="M5.5 4l1-1.8h3l1 1.8"/></svg></div>
+      <div class="ib on" title="Inspector"><svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M10 2.5v11"/></svg></div>
+    </div>
+    <div class="pin" style="left:214px; top:4px">1</div>
+    <div class="pin" style="left:calc(50% + 200px); top:16px">2</div>
+  </div>
+
+  <div class="body">
+    <div class="canvas">
+      <img src="mock-3d-canvas.jpg">
+      <div class="loc">
+        <div class="f"><img src="mock-canvas.jpg"><div class="r"></div></div>
+        <small class="num"><span>Click to move patch</span><span>50%, 50%</span></small>
+      </div>
+      <div class="hint">Drag to orbit · Scroll to zoom · Double-click to reset</div>
+      <div class="pin" style="left:174px; bottom:120px">4</div>
+      <div class="pin" style="left:calc(50% + 160px); bottom:18px">5</div>
+    </div>
+
+    <div class="insp">
+      <div class="scroll">
+        <div class="sec">
+          <div class="sh"><b>Patch</b><div class="r"><svg viewBox="0 0 14 14"><path d="M2.5 7a4.5 4.5 0 104.5-4.5H5"/><path d="M6.5 .8L4.6 2.5l1.9 1.8"/></svg><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+          <div class="ctl"><div class="lv"><span>Size</span><span class="num">23 µm</span></div><div class="sl"><div class="t"><div class="fl" style="width:12%"></div></div><div class="k" style="left:12%"></div></div><div class="cap">15–80 µm. Smaller patches orbit more smoothly.</div></div>
+          <div class="ctl"><div class="lv"><span>Explode Layers</span><span class="num">22%</span></div><div class="sl"><div class="t"><div class="fl" style="width:22%"></div></div><div class="k" style="left:22%"></div></div></div>
+        </div>
+
+        <div class="sec">
+          <div class="sh"><b>Show</b><div class="r"><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+          <div class="tg"><span>Halation light rays</span><div class="sw"></div></div>
+          <div class="tg"><span>Undeveloped AgX</span><div class="sw"></div></div>
+          <div class="tg"><span>Layer callouts</span><div class="sw"></div></div>
+        </div>
+
+        <div class="sec" style="position:relative">
+          <div class="sh"><b>Patch Stats</b><div class="r"><svg viewBox="0 0 14 14"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg></div></div>
+          <div class="kv num"><span>Crystals</span><span>6K</span></div>
+          <div class="kv num"><span>Developed</span><span>1K · 24%</span></div>
+          <div class="bar"><i></i></div>
+          <div class="kv num"><span>Rendered</span><span>6K</span></div>
+          <div class="kv"><span>Grain habit</span><span>Tabular</span></div>
+          <div class="kv"><span>Backing</span><span>Remjet removed</span></div>
+          <div class="kv num"><span>Red halation</span><span>36%</span></div>
+          <div class="kv num"><span>Extract</span><span>0.2 ms GPU</span></div>
+          <div class="pin" style="left:-10px; top:-8px">3</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+
+<div class="legend">
+  <div><b class="n">1</b><span><b>Unified toolbar.</b> The title says what you're looking at: stock, patch size and reticle position. That replaces the floating header box on the canvas. <em>Same look as the main window</em></span></div>
+  <div><b class="n">2</b><span><b>Emulsion stage in the toolbar</b>, since it's the main mode switch. Camera presets become three icon buttons. A capture button saves the current view as a PNG (new, optional). The last button toggles the inspector.</span></div>
+  <div><b class="n">3</b><span><b>Same inspector as the main window</b>, sharing the Phase 2 section and slider components. Amber switches instead of the system blue, no tick marks, no monospace. The GPU-budget card becomes a one-line caption under Size, and the "capped / high density" warning appears there in amber only when it applies.</span></div>
+  <div><b class="n">4</b><span><b>Frame locator</b> (new, optional): a thumbnail of the frame with the patch marked. Clicking it moves the reticle, so you no longer have to go back to the main window.</span></div>
+  <div><b class="n">5</b><span><b>Orbit hint</b> as a small capsule that fades after a few seconds, or after your first drag.</span></div>
+  <div><span style="color:var(--muted-foreground,#666)">It stays a separate window, so it can go on a second display. It still opens from the toolbar's 3D button or the microscope panel, and still closes with the 2D microscope.</span></div>
+</div>
+
+</body>
+</html>

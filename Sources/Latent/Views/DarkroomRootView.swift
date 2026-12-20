@@ -1,0 +1,155 @@
+import AppKit
+import FilmSimCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct DarkroomRootView: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if model.showRollSidebar {
+                LightTableSidebar(model: model)
+                    .frame(width: 224)
+                Divider().overlay(DarkroomTheme.subtleBorder)
+            }
+
+            VStack(spacing: 0) {
+                ViewportToolbar(model: model, showRollSidebar: $model.showRollSidebar)
+                Divider().overlay(DarkroomTheme.subtleBorder)
+
+                HStack(spacing: 0) {
+                    ZStack {
+                        MetalViewportRepresentable(
+                            context: model.metalContext,
+                            afterTexture: model.displayedAfterTexture,
+                            beforeTexture: model.displayedBeforeTexture,
+                            transform: model.transform,
+                            compareMode: model.compareMode,
+                            splitX: model.splitX,
+                            beforeGain: model.beforeGain,
+                            nearestFilter: model.transform.zoom > 4.0,
+                            interactionEnabled: true,
+                            microscopeActive: model.microscopeEnabled,
+                            microscopeCenter: model.microscopeCenter,
+                            microscopeFovFraction: model.microscopeFovFraction,
+                            onTransformChange: { model.transform = $0 },
+                            onSplitXChange: { model.splitX = $0 },
+                            onMicroscopePoint: { x, y in
+                                model.setMicroscopePoint(normX: x, normY: y)
+                            },
+                            onViewportSizeChange: { model.viewportSize = $0 }
+                        )
+
+                        if model.isDecodingRaw {
+                            ProgressView("Decoding linear RAW…")
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        }
+
+                        if model.isDropTargeted {
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(DarkroomTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                                .background(DarkroomTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                                .padding(14)
+                                .overlay {
+                                    Label("Drop RAW files to load onto Light Table", systemImage: "film.stack")
+                                        .font(.headline)
+                                        .foregroundStyle(DarkroomTheme.amber)
+                                        .padding(12)
+                                        .background(.black.opacity(0.75), in: Capsule())
+                                }
+                                .allowsHitTesting(false)
+                        }
+
+                        if let err = model.errorMessage {
+                            VStack {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(err)
+                                        .font(.caption)
+                                        .lineLimit(2)
+                                    Button("Dismiss") { model.errorMessage = nil }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                                .padding(.top, 10)
+                                Spacer()
+                            }
+                        }
+                    }
+
+                    if model.microscopeEnabled {
+                        Divider().overlay(DarkroomTheme.subtleBorder)
+                        GrainMicroscopePanel(model: model)
+                            .frame(width: 356)
+                    }
+                }
+
+                Divider().overlay(DarkroomTheme.subtleBorder)
+                TelemetryStatusBar(model: model)
+            }
+
+            Divider().overlay(DarkroomTheme.subtleBorder)
+
+            InspectorSidebar(model: model)
+                .frame(width: 304)
+        }
+        .background(DarkroomTheme.panelBg)
+        .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
+            handleFileDrop(providers: providers)
+        }
+    }
+
+    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+        let group = DispatchGroup()
+        let collector = DroppedURLCollector()
+
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let data = item as? Data,
+                       let url = URL(dataRepresentation: data, relativeTo: nil) {
+                        collector.append(url)
+                    } else if let url = item as? URL {
+                        collector.append(url)
+                    }
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            let urls = collector.urls()
+            if !urls.isEmpty {
+                model.importFiles(urls: urls)
+            }
+        }
+        return true
+    }
+}
+
+private final class DroppedURLCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [URL] = []
+
+    func append(_ url: URL) {
+        // Finder may hand over file reference URLs (`file:///.file/id=...`); convert to a path URL first.
+        let resolved = ((url as NSURL).filePathURL ?? url).standardizedFileURL
+        lock.lock()
+        items.append(resolved)
+        lock.unlock()
+    }
+
+    func urls() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
