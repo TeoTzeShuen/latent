@@ -8,15 +8,14 @@ Latent replicates this chain on Apple Silicon GPUs by splitting the simulation a
 2. **Micro silver-halide crystal fields** (zero persistent crystal DRAM) evaluate billions of individual crystals deterministically in GPU registers and 12 KB of threadgroup SRAM, driving full-frame grain, the 2D Grain Microscope, and the live 3D Emulsion Cutaway from the same spatial crystal hash.
 
 ```mermaid
-flowchart TD
-    A["Camera RAW / Exposure Bracket / Float HDR<br/>(LibRaw linear decode, GPU Bayer HDR, bracket merge)"] --> B["1. Spectral Exposure (81 bands, 380–780 nm)<br/>Jakob–Hanika rgb2spec × Scene Illuminant × On-Lens Filter × Emulsion Sensitivity"]
-    B --> C["2. Emulsion Optics<br/>Per-channel Frieser MTF (core + flare) + 2D Fresnel-TIR FFT Halation"]
-    C --> D["3. Sensitometry & Chemical Development<br/>Kron–Halm Reciprocity → PCHIP Analytical H&D + Push/Pull → 2-Step Damped DIR / Eberhard"]
-    D --> E["4. Micro Silver-Halide Crystal Field (12 KB SRAM/tile)<br/>PCG32 Sites → 4-Photon Poisson Sublayers → Jarvis Dye Clouds / Nutting Silver"]
-    E --> F{"5. 81-Band Beer–Lambert Readout"}
-    F --> G["Virtual Scanner<br/>Status M / APD / ADX16 (+ .cube LUT)"]
-    F --> H["Optical Enlarger Print<br/>2383 Transmissive / RA-4 Williams–Clapper"]
-    F --> I["E-6 Slide Projection / Raw Negative<br/>D50 Light Table + Bradford CAT"]
+flowchart LR
+    A["RAW / HDR<br/>LibRaw · GPU Bayer<br/>Bracket Merge"] --> B["1. Spectral<br/>81-band rgb2spec<br/>Lamps · Filters"]
+    B --> C["2. Optics<br/>Frieser MTF<br/>Fresnel-TIR FFT"]
+    C --> D["3. Develop<br/>PCHIP H&D · RLF<br/>DIR · Eberhard"]
+    D --> E["4. Crystals<br/>PCG32 · 12 KB SRAM<br/>4-ph Poisson · Clouds"]
+    E --> F["Scanner<br/>Status M / APD / LUT"]
+    E --> G["Optical Print<br/>2383 · RA-4 W–C"]
+    E --> H["Slide / Neg<br/>E-6 D50 · Raw Neg"]
 ```
 
 For a breakdown of what this model approximates and where it still diverges from shooting physical film, see [LIMITATIONS.md](LIMITATIONS.md).
@@ -37,7 +36,7 @@ Because all silver-halide crystals are intrinsically sensitive to blue and ultra
 
 Film negative stocks preserve 5 to 7+ stops of highlight roll-off above 18% middle gray, whereas a single digital RAW frame typically clips 2.5 to 3.5 stops above middle gray. [`RawLoader.swift`](Sources/FilmSimCore/RawLoader.swift) decodes camera RAWs strictly linearly (gamma 1.0, auto-brightening disabled) and offers three ways to feed more physical headroom into the film shoulder:
 
-- Standard LibRaw unclip/blend/reconstruct modes (`--highlights unclip|blend|reconstruct`), rescaled by $\max(\text{pre\_mul}) / \min(\text{pre\_mul})$ so midtones stay anchored while linear values extend above 1.0.
+- Standard LibRaw unclip/blend/reconstruct modes (`--highlights unclip|blend|reconstruct`), rescaled by `max(pre_mul) / min(pre_mul)` so midtones stay anchored while linear values extend above 1.0.
 - A pure-Metal GPU Bayer highlight reconstructor (`--highlights gpu-bayer` in [`BayerHDR.metal`](Sources/FilmSimCore/Shaders/BayerHDR.metal)) that runs a 5×5 Malvar–He–Cutler (2004) gradient-corrected demosaic, spreads valid unclipped chromaticity ratios at 4× downsampling, recovers 1- and 2-channel clipped highlights in opponent-ratio space, and fills 3-channel clipped specular cores with a smooth guided dome.
 - Multi-frame exposure bracket merging (`filmsim-cli merge`) and native float32 OpenEXR / TIFF input for unclipped scene radiance.
 
