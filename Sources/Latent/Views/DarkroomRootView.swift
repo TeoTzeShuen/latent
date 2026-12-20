@@ -101,10 +101,10 @@ struct DarkroomRootView: View {
                 }
             }
 
-            Divider().overlay(DarkroomTheme.subtleBorder)
-
             InspectorSidebar(model: model)
-                .frame(width: 304)
+                .frame(width: 292)
+                .padding(.vertical, 8)
+                .padding(.horizontal, 8)
         }
         .background(DarkroomTheme.panelBg)
         .tint(DarkroomTheme.amber)

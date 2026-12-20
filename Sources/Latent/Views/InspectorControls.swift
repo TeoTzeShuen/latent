@@ -1,26 +1,6 @@
 import SwiftUI
 
-struct InspectorGroup<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-            content()
-        }
-        .padding(10)
-        .background(DarkroomTheme.cardBg.opacity(0.6), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(DarkroomTheme.subtleBorder, lineWidth: 1)
-        )
-    }
-}
-
+/// Label and value on one line, a `LatentSlider` below. Double-click the label to reset to `defaultValue`.
 struct SliderRow: View {
     let label: String
     let valueText: String
@@ -28,25 +8,33 @@ struct SliderRow: View {
     let range: ClosedRange<Float>
     let step: Float
     let defaultValue: Float
+    var track: LatentSliderTrack = .fill
+    var fillOrigin: Float? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(InspectorStyle.labelFont)
                     .onTapGesture(count: 2) {
                         value = defaultValue
                     }
                     .help("Double-click to reset")
                 Spacer()
                 Text(valueText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.primary)
+                    .font(InspectorStyle.valueFont)
+                    .foregroundStyle(.secondary)
             }
-            Slider(value: $value, in: range, step: step)
-                .tint(DarkroomTheme.amber)
-                .controlSize(.small)
+            LatentSlider(
+                value: $value,
+                range: range,
+                step: step,
+                track: track,
+                fillOrigin: fillOrigin,
+                accessibilityLabel: label,
+                accessibilityValueText: valueText
+            )
+            .frame(height: 18)
         }
     }
 }

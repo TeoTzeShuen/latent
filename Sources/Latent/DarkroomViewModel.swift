@@ -423,6 +423,9 @@ final class DarkroomViewModel {
         didSet { scheduleStatusNoticeDismiss() }
     }
     private var statusNoticeDismissTask: Task<Void, Never>?
+    /// Like `statusNotice`, but stays until dismissed or until another frame's edit is applied (missing add-ons,
+    /// unsupported drops / imports).
+    var warningNotice: String?
     /// Settings captured by Copy Settings (grain seed is ignored on paste).
     var copiedEdit: CatalogFrameEdit?
     var copiedFromName: String?
@@ -1003,6 +1006,7 @@ final class DarkroomViewModel {
     }
 
     private func applyFrameEdit(_ edit: CatalogFrameEdit) {
+        warningNotice = nil
         isApplyingFrameEdit = true
         decodeMode = edit.decodeMode
         highlightMode = edit.highlightMode
@@ -1014,7 +1018,7 @@ final class DarkroomViewModel {
         let missing = missingAddonDescriptions(for: edit.settings)
         activeEditHasMissingAddons = !missing.isEmpty
         if coerceMissingAddons() {
-            statusNotice = "Frame uses \(missing.joined(separator: " and ")), which \(missing.count == 1 ? "is" : "are") not installed — showing fallback settings. Saved settings are kept until you edit this frame."
+            warningNotice = "Frame uses \(missing.joined(separator: " and ")), which \(missing.count == 1 ? "is" : "are") not installed — showing fallback settings. Saved settings are kept until you edit this frame."
         }
         suppressParameterRender = wasSuppressed
     }
@@ -1109,7 +1113,7 @@ final class DarkroomViewModel {
     func importAddons(urls: [URL]) {
         let expanded = AddonLibrary.expandAddonFiles(from: urls)
         guard !expanded.isEmpty else {
-            statusNotice = "No supported add-on files found (.latentstock, .latentpaper, .cube, .latentrecipe)."
+            warningNotice = "No supported add-on files found (.latentstock, .latentpaper, .cube, .latentrecipe)."
             return
         }
 
@@ -1551,7 +1555,7 @@ final class DarkroomViewModel {
 
         guard !rawURLs.isEmpty else {
             if addonOrFolderURLs.isEmpty {
-                statusNotice = "Drop a camera RAW file, a pack folder, or a Latent add-on (.latentstock, .latentpaper, .cube, .latentrecipe)."
+                warningNotice = "Drop a camera RAW file, a pack folder, or a Latent add-on (.latentstock, .latentpaper, .cube, .latentrecipe)."
             }
             return
         }
@@ -2450,6 +2454,60 @@ final class DarkroomViewModel {
                 self.errorMessage = "Export failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    // MARK: - Inspector sections
+
+    static let collapsedSectionsKey = "collapsedInspectorSections"
+    /// Raw values of collapsed `InspectorSection`s, persisted across launches.
+    var collapsedSections: Set<String> = Set(UserDefaults.standard.stringArray(forKey: DarkroomViewModel.collapsedSectionsKey) ?? []) {
+        didSet { UserDefaults.standard.set(Array(collapsedSections).sorted(), forKey: Self.collapsedSectionsKey) }
+    }
+
+    func isCollapsed(_ section: InspectorSection) -> Bool {
+        collapsedSections.contains(section.rawValue)
+    }
+
+    func toggleCollapsed(_ section: InspectorSection) {
+        if collapsedSections.contains(section.rawValue) {
+            collapsedSections.remove(section.rawValue)
+        } else {
+            collapsedSections.insert(section.rawValue)
+        }
+    }
+
+    /// Resets one inspector section to its default values as a single history step ("Reset Halation").
+    func resetSection(_ section: InspectorSection) {
+        guard let id = activeFrameID else { return }
+        commitPendingHistory()
+        var edit = currentFrameEdit()
+        section.resetFields(of: &edit, to: defaultFrameEdit())
+        guard edit != currentFrameEdit() else { return }
+        applyEditAsStep(edit, to: id, label: "Reset \(section.title)", notice: "Reset \(section.title).")
+    }
+
+    /// Halation strength to restore when the Halation switch is turned back on (UI memory only, not saved).
+    private var halationScaleBeforeOff: Float = 1.0
+
+    /// The Halation section's switch: off sets the strength to 0, on restores the last strength.
+    var halationEnabled: Bool {
+        get { halationScale > 0.001 }
+        set {
+            if newValue {
+                guard halationScale <= 0.001 else { return }
+                halationScale = halationScaleBeforeOff > 0.001 ? halationScaleBeforeOff : 1.0
+            } else {
+                guard halationScale > 0.001 else { return }
+                halationScaleBeforeOff = halationScale
+                halationScale = 0.0
+            }
+        }
+    }
+
+    /// The Grain section's switch: live preview grain on (fast) or off. The full-res develop always renders crystals.
+    var previewGrainEnabled: Bool {
+        get { previewGrainMode != .none }
+        set { previewGrainMode = newValue ? .fast : .none }
     }
 
     // MARK: - Viewport Controls

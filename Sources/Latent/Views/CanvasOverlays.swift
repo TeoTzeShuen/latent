@@ -9,6 +9,26 @@ struct CanvasProgressCapsules: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            if let warning = model.warningNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DarkroomTheme.amber)
+                    Text(warning)
+                        .lineLimit(3)
+                    Button {
+                        model.warningNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Dismiss")
+                }
+                .floatingCapsule()
+                .frame(maxWidth: 620)
+                .transition(.opacity)
+            }
+
             if let batch = model.batchProgress {
                 progressCapsule(
                     text: "Generating previews \(batch.done) of \(batch.total)",
@@ -49,6 +69,7 @@ struct CanvasProgressCapsules: View {
         .font(.system(size: 11.5))
         .animation(.easeInOut(duration: 0.2), value: model.statusNotice)
         .animation(.easeInOut(duration: 0.2), value: model.isDeveloping)
+        .animation(.easeInOut(duration: 0.2), value: model.warningNotice)
     }
 
     private func progressCapsule(
