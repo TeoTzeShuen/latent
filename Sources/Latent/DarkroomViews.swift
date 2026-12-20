@@ -213,6 +213,7 @@ private struct LightTableSidebar: View {
                                         .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .opacity(frame.isOffline ? 0.5 : 1)
 
                                     HStack(spacing: 6) {
                                         if frame.fullWidth > 0 {
@@ -227,6 +228,14 @@ private struct LightTableSidebar: View {
                                                 .padding(.horizontal, 4)
                                                 .padding(.vertical, 1)
                                                 .background(DarkroomTheme.amber.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                                        }
+                                        if frame.isOffline {
+                                            Text("OFFLINE")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(Color.red.opacity(0.85))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Color.red.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
                                         }
                                     }
                                 }
@@ -244,6 +253,11 @@ private struct LightTableSidebar: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Remove from Light Table") {
+                                model.removeFrame(frame.id)
+                            }
+                        }
                     }
                 }
                 .padding(10)

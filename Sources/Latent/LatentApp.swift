@@ -9,6 +9,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
             drainPendingOpenURLs()
         }
     }
+    var onWillTerminate: (() -> Void)?
     private var pendingOpenURLs: [URL] = []
 
     private func drainPendingOpenURLs() {
@@ -31,6 +32,10 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             pendingOpenURLs.append(contentsOf: urls)
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -84,6 +89,9 @@ struct LatentApp: App {
                 .onAppear {
                     appDelegate.onOpenURLs = { urls in
                         model.importFiles(urls: urls)
+                    }
+                    appDelegate.onWillTerminate = {
+                        model.saveCatalogNow()
                     }
                 }
         }

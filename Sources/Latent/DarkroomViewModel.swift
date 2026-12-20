@@ -22,12 +22,66 @@ final class AtomicCancelFlag: @unchecked Sendable {
 struct RollFrame: Identifiable, Sendable {
     let id: UUID
     let name: String
-    let sourceURL: URL?
+    var sourceURL: URL?
     var bracketURLs: [URL]? = nil
     var fullWidth: Int
     var fullHeight: Int
     var isDeveloped: Bool = false
     var developedCrystals: UInt64 = 0
+    var addedAt: Date = Date()
+    /// Catalog reference to `sourceURL`; nil only for the HDR test chart (never persisted).
+    var fileRef: CatalogFileRef? = nil
+    var bracketRefs: [CatalogFileRef]? = nil
+    /// nil = never edited, use defaults.
+    var edit: CatalogFrameEdit? = nil
+    var isOffline: Bool = false
+
+    /// Re-resolves the stored file references (bookmark first, then last known path) and updates `sourceURL`,
+    /// `bracketURLs` and `isOffline`. Returns true when a stored reference was refreshed and should be saved.
+    mutating func resolveFileRefs() -> Bool {
+        guard let fileRef else { return false }
+        var changed = false
+        var offline = false
+
+        var newFileRef = fileRef
+        var url = URL(fileURLWithPath: fileRef.path)
+        if let resolved = fileRef.resolve() {
+            url = resolved.url
+            if let refreshed = resolved.refreshed {
+                newFileRef = refreshed
+                changed = true
+            }
+        } else {
+            offline = true
+        }
+
+        var newBracketRefs = bracketRefs
+        var newBracketURLs = bracketURLs
+        if let refs = bracketRefs {
+            var outRefs: [CatalogFileRef] = []
+            var outURLs: [URL] = []
+            for ref in refs {
+                if let resolved = ref.resolve() {
+                    outURLs.append(resolved.url)
+                    outRefs.append(resolved.refreshed ?? ref)
+                    if resolved.refreshed != nil { changed = true }
+                } else {
+                    outURLs.append(URL(fileURLWithPath: ref.path))
+                    outRefs.append(ref)
+                    offline = true
+                }
+            }
+            newBracketRefs = outRefs
+            newBracketURLs = outURLs
+        }
+
+        self.fileRef = newFileRef
+        self.sourceURL = url
+        self.bracketRefs = newBracketRefs
+        self.bracketURLs = newBracketURLs
+        self.isOffline = offline
+        return changed
+    }
 }
 
 private struct LoadedFramePayload: Sendable {
@@ -353,15 +407,21 @@ final class DarkroomViewModel {
     var exposureEV: Float = 0.0 { didSet { onParameterChanged() } }
     var decodeMode: RawDecodeMode = .cameraWB {
         didSet {
-            if oldValue != decodeMode, let id = activeFrameID, activeFrame?.sourceURL != nil {
-                reloadActiveFrameForDecodeChange(id)
+            if !isApplyingFrameEdit, oldValue != decodeMode {
+                captureActiveFrameEdit()
+                if let id = activeFrameID, activeFrame?.sourceURL != nil {
+                    reloadActiveFrameForDecodeChange(id)
+                }
             }
         }
     }
     var highlightMode: RawHighlightMode = .clip {
         didSet {
-            if oldValue != highlightMode, let id = activeFrameID, activeFrame?.sourceURL != nil {
-                reloadActiveFrameForDecodeChange(id)
+            if !isApplyingFrameEdit, oldValue != highlightMode {
+                captureActiveFrameEdit()
+                if let id = activeFrameID, activeFrame?.sourceURL != nil {
+                    reloadActiveFrameForDecodeChange(id)
+                }
             }
         }
     }
@@ -416,6 +476,18 @@ final class DarkroomViewModel {
     private var worker: RenderWorker?
     private var pendingLaunchURLs: [URL] = []
     private var suppressParameterRender: Bool = false
+    /// True while a stored frame edit is being assigned: decode/highlight didSets must not reload or capture.
+    private var isApplyingFrameEdit: Bool = false
+    /// True while edits are changed by add-on fallback coercion, which is not a user edit.
+    private var suppressEditCapture: Bool = false
+    /// True when the active frame's stored edit references add-ons that are not installed (live values were coerced).
+    private var activeEditHasMissingAddons: Bool = false
+    private let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
+    private var catalogSaveTask: Task<Void, Never>?
+    /// Active frame ID from the loaded catalog, kept until the first frame selection so an early quit doesn't lose it.
+    private var restoredActiveFrameID: UUID?
+    /// Catalog load warning, shown once the first frame is selected (selectFrame clears errorMessage).
+    private var catalogLoadWarning: String?
     private var isLoadingLoopActive: Bool = false
     private var pendingLoadFrameID: UUID?
     private var loadGeneration: UInt64 = 0
@@ -436,9 +508,137 @@ final class DarkroomViewModel {
             self.manualKelvin = initial.balancedKelvin
         }
 
+        restoreCatalog()
+
         Task {
             await bootstrapEngine()
         }
+    }
+
+    // MARK: - Catalog
+
+    private func restoreCatalog() {
+        let result = catalogStore.load()
+        var refreshedAny = false
+        for entry in result.catalog.frames {
+            var frame = RollFrame(
+                id: entry.id,
+                name: entry.name,
+                sourceURL: URL(fileURLWithPath: entry.file.path),
+                bracketURLs: entry.brackets?.map { URL(fileURLWithPath: $0.path) },
+                fullWidth: entry.fullWidth,
+                fullHeight: entry.fullHeight,
+                addedAt: entry.addedAt,
+                fileRef: entry.file,
+                bracketRefs: entry.brackets,
+                edit: entry.edit
+            )
+            if frame.resolveFileRefs() { refreshedAny = true }
+            frames.append(frame)
+        }
+        restoredActiveFrameID = result.catalog.activeFrameID
+        if let warning = result.warning {
+            catalogLoadWarning = warning
+        }
+        if refreshedAny {
+            scheduleCatalogSave()
+        }
+    }
+
+    func scheduleCatalogSave() {
+        catalogSaveTask?.cancel()
+        catalogSaveTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            self?.saveCatalogNow()
+        }
+    }
+
+    func saveCatalogNow() {
+        catalogSaveTask?.cancel()
+        catalogSaveTask = nil
+        let persisted: [CatalogFrame] = frames.compactMap { frame in
+            guard frame.sourceURL != nil, let fileRef = frame.fileRef else { return nil }
+            return CatalogFrame(
+                id: frame.id,
+                name: frame.name,
+                file: fileRef,
+                brackets: frame.bracketRefs,
+                addedAt: frame.addedAt,
+                fullWidth: frame.fullWidth,
+                fullHeight: frame.fullHeight,
+                edit: frame.edit
+            )
+        }
+        let activeID = (activeFrameID ?? restoredActiveFrameID).flatMap { id in
+            persisted.contains(where: { $0.id == id }) ? id : nil
+        }
+        do {
+            try catalogStore.save(LatentCatalog(activeFrameID: activeID, frames: persisted))
+        } catch {
+            errorMessage = "Could not save catalog: \(error.localizedDescription)"
+        }
+    }
+
+    private func captureActiveFrameEdit() {
+        guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        activeEditHasMissingAddons = false
+        frames[idx].edit = currentFrameEdit()
+        scheduleCatalogSave()
+    }
+
+    func currentFrameEdit() -> CatalogFrameEdit {
+        CatalogFrameEdit(
+            settings: captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil),
+            decodeMode: decodeMode,
+            highlightMode: highlightMode
+        )
+    }
+
+    /// Reproduces the parameter values of a fresh launch (see `init` and the property initial values).
+    func defaultFrameEdit() -> CatalogFrameEdit {
+        let stockID = (stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first)?.id ?? "liminal_640t"
+        return CatalogFrameEdit(
+            settings: DarkroomRecipe(id: "frame-edit", name: "Frame Edit", stockID: stockID, seed: 42),
+            decodeMode: .cameraWB,
+            highlightMode: .clip
+        )
+    }
+
+    private func applyFrameEdit(_ edit: CatalogFrameEdit) {
+        isApplyingFrameEdit = true
+        decodeMode = edit.decodeMode
+        highlightMode = edit.highlightMode
+        isApplyingFrameEdit = false
+
+        let wasSuppressed = suppressParameterRender
+        suppressParameterRender = true
+        assignParameters(from: edit.settings)
+        let missing = missingAddonDescriptions(for: edit.settings)
+        activeEditHasMissingAddons = !missing.isEmpty
+        if coerceMissingAddons() {
+            statusNotice = "Frame uses \(missing.joined(separator: " and ")), which \(missing.count == 1 ? "is" : "are") not installed — showing fallback settings. Saved settings are kept until you edit this frame."
+        }
+        suppressParameterRender = wasSuppressed
+    }
+
+    private func missingAddonDescriptions(for recipe: DarkroomRecipe) -> [String] {
+        var missing: [String] = []
+        if !stocks.contains(where: { $0.id == recipe.stockID }) {
+            missing.append("stock '\(recipe.stockID)'")
+        }
+        switch recipe.readout {
+        case let .print(paperID) where !loadedPapers.contains(where: { $0.profile.id == paperID }):
+            missing.append("print paper '\(paperID)'")
+        case let .lut(lutID) where !loadedLUTs.contains(where: { $0.lut.id == lutID }):
+            missing.append("3D LUT '\(lutID)'")
+        default:
+            break
+        }
+        return missing
     }
 
     func reloadAddons(triggerRender: Bool = true) {
@@ -450,29 +650,50 @@ final class DarkroomViewModel {
         self.addonWarnings = AddonLibrary.shared.loadWarnings
 
         suppressParameterRender = true
+        if coerceMissingAddons() {
+            activeEditHasMissingAddons = true
+        }
+        suppressParameterRender = false
+
+        // The user just installed what the active frame's saved edit was missing: restore that edit.
+        if activeEditHasMissingAddons, let edit = activeFrame?.edit,
+           missingAddonDescriptions(for: edit.settings).isEmpty {
+            applyFrameEdit(edit)
+        }
+
+        if triggerRender, activeFrameID != nil {
+            suppressEditCapture = true
+            onParameterChanged()
+            suppressEditCapture = false
+        }
+    }
+
+    /// Falls back to an installed stock / scanner readout when the current ones are no longer installed.
+    /// Returns true if anything was changed. Callers are responsible for suppressing parameter renders.
+    private func coerceMissingAddons() -> Bool {
+        var changed = false
         if !stocks.contains(where: { $0.id == stockID }), let fallback = stocks.first {
             stockID = fallback.id
             if useNativeWB {
                 manualKelvin = fallback.balancedKelvin
             }
+            changed = true
         }
         switch readout {
         case let .print(paperID):
             if !loadedPapers.contains(where: { $0.profile.id == paperID }) {
                 readout = .scanner
+                changed = true
             }
         case let .lut(lutID):
             if !loadedLUTs.contains(where: { $0.lut.id == lutID }) {
                 readout = .scanner
+                changed = true
             }
         case .scanner, .negative:
             break
         }
-        suppressParameterRender = false
-
-        if triggerRender, activeFrameID != nil {
-            onParameterChanged()
-        }
+        return changed
     }
 
     func presentImportAddonPanel() {
@@ -600,6 +821,17 @@ final class DarkroomViewModel {
         }
 
         suppressParameterRender = true
+        assignParameters(from: recipe)
+        suppressParameterRender = false
+
+        errorMessage = nil
+        statusNotice = "Applied recipe '\(recipe.name)'."
+        onParameterChanged()
+    }
+
+    /// Assigns every darkroom parameter from `recipe`. The caller suppresses parameter renders.
+    /// `stockID` must be assigned before the white-balance fields (its didSet resets `manualKelvin`).
+    private func assignParameters(from recipe: DarkroomRecipe) {
         stockID = recipe.stockID
         readout = recipe.readout
         gauge = recipe.gauge
@@ -641,11 +873,6 @@ final class DarkroomViewModel {
         if let s = recipe.seed {
             seed = s
         }
-        suppressParameterRender = false
-
-        errorMessage = nil
-        statusNotice = "Applied recipe '\(recipe.name)'."
-        onParameterChanged()
     }
 
     func presentSaveRecipePanel() {
@@ -669,11 +896,31 @@ final class DarkroomViewModel {
         let stem = url.deletingPathExtension().lastPathComponent
         let hasIDCharacters = stem.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
         let recipeID = hasIDCharacters ? CubeLUT.sanitizeID(stem) : "custom_recipe"
-        let recipe = DarkroomRecipe(
-            schemaVersion: 1,
+        let recipe = captureRecipe(
             id: recipeID,
             name: stem.isEmpty ? "Custom Recipe" : stem,
-            author: NSFullUserName(),
+            author: NSFullUserName()
+        )
+
+        do {
+            try recipe.validate()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(recipe)
+            try data.write(to: url, options: .atomic)
+            reloadAddons(triggerRender: false)
+            statusNotice = "Saved recipe '\(recipe.name)'."
+        } catch {
+            errorMessage = "Failed to save recipe: \(error.localizedDescription)"
+        }
+    }
+
+    private func captureRecipe(id: String, name: String, author: String?) -> DarkroomRecipe {
+        DarkroomRecipe(
+            schemaVersion: 1,
+            id: id,
+            name: name,
+            author: author,
             stockID: stockID,
             readout: readout,
             gauge: gauge,
@@ -700,18 +947,6 @@ final class DarkroomViewModel {
             microDirStrength: microDirStrength > 1e-4 ? microDirStrength : nil,
             seed: seed
         )
-
-        do {
-            try recipe.validate()
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(recipe)
-            try data.write(to: url, options: .atomic)
-            reloadAddons(triggerRender: false)
-            statusNotice = "Saved recipe '\(recipe.name)'."
-        } catch {
-            errorMessage = "Failed to save recipe: \(error.localizedDescription)"
-        }
     }
 
     func exportStockTemplate(stockID: String) {
@@ -849,10 +1084,14 @@ final class DarkroomViewModel {
                 pendingLaunchURLs.removeAll()
                 importFiles(urls: queued)
                 if activeFrameID == nil {
-                    loadSyntheticChart()
+                    selectRestoredFrameOrChart()
                 }
             } else if activeFrameID == nil {
-                loadSyntheticChart()
+                selectRestoredFrameOrChart()
+            }
+            if let warning = catalogLoadWarning {
+                errorMessage = warning
+                catalogLoadWarning = nil
             }
         } catch {
             self.errorMessage = "Metal initialization failed: \(error.localizedDescription)"
@@ -860,6 +1099,17 @@ final class DarkroomViewModel {
     }
 
     // MARK: - Frame Import & Selection
+
+    /// Re-selects the frame that was active when the catalog was saved (falling back to the first frame
+    /// whose file is present), or loads the HDR test chart when the Light Table has no usable frame.
+    private func selectRestoredFrameOrChart() {
+        let onDisk = frames.filter { $0.sourceURL != nil && !$0.isOffline }
+        if let target = onDisk.first(where: { $0.id == restoredActiveFrameID }) ?? onDisk.first {
+            selectFrame(target.id)
+        } else {
+            loadSyntheticChart()
+        }
+    }
 
     func loadSyntheticChart() {
         if let existing = frames.first(where: { $0.sourceURL == nil }) {
@@ -915,7 +1165,9 @@ final class DarkroomViewModel {
                 name: url.lastPathComponent,
                 sourceURL: url,
                 fullWidth: 0,
-                fullHeight: 0
+                fullHeight: 0,
+                addedAt: Date(),
+                fileRef: CatalogFileRef(url: url)
             )
             frames.append(frame)
             if firstAddedID == nil { firstAddedID = frame.id }
@@ -937,7 +1189,7 @@ final class DarkroomViewModel {
     }
 
     private func reloadActiveFrameForDecodeChange(_ frameID: UUID) {
-        guard worker != nil else { return }
+        guard worker != nil, activeFrame?.isOffline != true else { return }
         cancelDevelop()
         showingFullRes = false
         isLoadingFrame = true
@@ -953,16 +1205,33 @@ final class DarkroomViewModel {
     }
 
     func selectFrame(_ frameID: UUID) {
-        guard worker != nil, frames.contains(where: { $0.id == frameID }) else { return }
+        guard worker != nil, let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
         cancelDevelop()
-        activeFrameID = frameID
-        showingFullRes = false
-        isLoadingFrame = true
         errorMessage = nil
         statusNotice = nil
+        // The file may have reappeared since the catalog was restored.
+        if frames[idx].isOffline, frames[idx].resolveFileRefs() {
+            scheduleCatalogSave()
+        }
+        // The outgoing frame's edit is already current (captured on every change); swap in the incoming one
+        // before the load starts, which reads decodeMode / highlightMode / the render options.
+        applyFrameEdit(frames[idx].edit ?? defaultFrameEdit())
+        restoredActiveFrameID = nil
+        activeFrameID = frameID
+        scheduleCatalogSave()
+        showingFullRes = false
         resetZoom()
 
         loadGeneration &+= 1
+        if frames[idx].isOffline {
+            pendingLoadFrameID = nil
+            isLoadingFrame = false
+            displayedAfterTexture = nil
+            displayedBeforeTexture = nil
+            errorMessage = "File not found: \(frames[idx].sourceURL?.path ?? frames[idx].name)"
+            return
+        }
+        isLoadingFrame = true
         pendingLoadFrameID = frameID
         guard !isLoadingLoopActive else { return }
         isLoadingLoopActive = true
@@ -1012,6 +1281,7 @@ final class DarkroomViewModel {
                     self.frames[i].fullWidth = payload.fullWidth
                     self.frames[i].fullHeight = payload.fullHeight
                     self.frames[i].isDeveloped = false
+                    self.scheduleCatalogSave()
                 }
                 self.activeFullSize = (payload.fullWidth, payload.fullHeight)
                 self.activeProxySize = (payload.proxyWidth, payload.proxyHeight)
@@ -1038,6 +1308,22 @@ final class DarkroomViewModel {
                 self.errorMessage = "Failed to load frame: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Removes a frame from the Light Table and the catalog. The photo file on disk is never touched.
+    func removeFrame(_ frameID: UUID) {
+        guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
+        let wasActive = frameID == activeFrameID
+        frames.remove(at: idx)
+        if wasActive {
+            cancelDevelop()
+            if frames.isEmpty {
+                loadSyntheticChart()
+            } else {
+                selectFrame(frames[min(idx, frames.count - 1)].id)
+            }
+        }
+        scheduleCatalogSave()
     }
 
     func presentMergeBracketsPanel() {
@@ -1069,7 +1355,10 @@ final class DarkroomViewModel {
             sourceURL: urls[0],
             bracketURLs: urls,
             fullWidth: 0,
-            fullHeight: 0
+            fullHeight: 0,
+            addedAt: Date(),
+            fileRef: CatalogFileRef(url: urls[0]),
+            bracketRefs: urls.map { CatalogFileRef(url: $0) }
         )
         frames.append(frame)
         statusNotice = "Merging \(urls.count) exposure brackets into unbounded HDR…"
@@ -1095,6 +1384,9 @@ final class DarkroomViewModel {
 
     private func onParameterChanged() {
         guard !suppressParameterRender else { return }
+        if !suppressEditCapture {
+            captureActiveFrameEdit()
+        }
         showingFullRes = false
         statusNotice = nil
         scheduleProxyRender()
