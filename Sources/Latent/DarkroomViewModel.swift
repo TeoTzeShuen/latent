@@ -484,6 +484,10 @@ final class DarkroomViewModel {
 
     // Viewport state
     var showRollSidebar: Bool = true
+    static let showInspectorKey = "showInspector"
+    var showInspector: Bool = (UserDefaults.standard.object(forKey: DarkroomViewModel.showInspectorKey) as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(showInspector, forKey: Self.showInspectorKey) }
+    }
     static let showInfoOverlayKey = "showInfoOverlay"
     /// GPU / proxy / timing readout over the canvas (View → Show Render Info). Off by default.
     var showInfoOverlay: Bool = UserDefaults.standard.bool(forKey: DarkroomViewModel.showInfoOverlayKey) {

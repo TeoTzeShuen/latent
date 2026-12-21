@@ -106,6 +106,11 @@ struct LatentApp: App {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .control])
 
+                Button(model.showInspector ? "Hide Inspector" : "Show Inspector") {
+                    model.showInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .control])
+
                 Button(model.showInfoOverlay ? "Hide Render Info" : "Show Render Info") {
                     model.showInfoOverlay.toggle()
                 }

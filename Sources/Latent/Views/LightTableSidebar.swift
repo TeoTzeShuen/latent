@@ -27,6 +27,8 @@ struct LightTableSidebar: View {
                             .monospacedDigit()
                     }
                 }
+                // Lines the count up with the rows' trailing edge; the header alone runs to the column edge.
+                .padding(.trailing, 12)
             }
         }
         // Selection uses the system accent colour: an app accent needs an asset catalog (actool, Xcode only), and

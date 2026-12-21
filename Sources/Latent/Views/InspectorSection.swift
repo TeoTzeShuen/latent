@@ -166,7 +166,8 @@ struct InspectorSectionCard<Content: View>: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
-        .background(InspectorStyle.cardBg, in: RoundedRectangle(cornerRadius: 10))
+        // A plain translucent fill: the inspector itself is glass, and glass should not sit on glass.
+        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var header: some View {

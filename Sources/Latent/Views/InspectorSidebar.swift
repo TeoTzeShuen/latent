@@ -4,41 +4,33 @@ import SwiftUI
 
 // MARK: - Right Inspector
 
-/// Floating inspector panel: active-stock menu, collapsible sections, Reset All + "…" footer.
+/// The window's inspector column: active-stock menu, collapsible sections, Reset All + "…" footer.
 struct InspectorSidebar: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                printScanSection
+                exposureLightSection
+                halationSection
+                dirSection
+                developmentSection
+                grainSection
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+        }
+        // `safeAreaBar` fades the sections out as they scroll under the header and footer.
+        .safeAreaBar(edge: .top) {
             stockHeader
                 .padding(.horizontal, 10)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    printScanSection
-                    exposureLightSection
-                    halationSection
-                    dirSection
-                    developmentSection
-                    grainSection
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
-            }
-            .scrollIndicators(.automatic)
-
-            Divider().overlay(DarkroomTheme.subtleBorder)
-
+                .padding(.vertical, 6)
+        }
+        .safeAreaBar(edge: .bottom) {
             footer
                 .padding(10)
         }
-        .background(InspectorStyle.panelBg, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
     }
 
     // MARK: Stock header

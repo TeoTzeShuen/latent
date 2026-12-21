@@ -68,6 +68,13 @@ struct DarkroomToolbar: ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             developButton
         }
+
+        ToolbarItem(placement: .primaryAction) {
+            Toggle(isOn: $model.showInspector) {
+                Label("Inspector", systemImage: "sidebar.trailing")
+            }
+            .help("Show or hide the inspector (⌃⌘I)")
+        }
     }
 
     // MARK: - Pieces
@@ -154,7 +161,8 @@ struct DarkroomToolbar: ToolbarContent {
                 Label("Develop", systemImage: "sparkles")
                     .labelStyle(.titleAndIcon)
             }
-            .buttonStyle(AmberPillButtonStyle())
+            .buttonStyle(.glassProminent)
+            .tint(DarkroomTheme.amber)
             .help("Develop the full-resolution crystal render (⌘D)")
             .disabled(model.isLoadingFrame || model.activeFrameID == nil)
         }
@@ -228,24 +236,5 @@ extension DarkroomViewModel {
         case let .lut(id):
             return loadedLUTs.first(where: { $0.lut.id == id }).map { "LUT: \($0.lut.title)" } ?? id
         }
-    }
-}
-
-/// Filled amber pill for the toolbar's Develop button. A custom style because the system toolbar restyles the built-in
-/// prominent styles into plain glass buttons.
-private struct AmberPillButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(Color.black.opacity(0.85))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(DarkroomTheme.amber.opacity(configuration.isPressed ? 0.75 : 1.0))
-            )
-            .opacity(isEnabled ? 1.0 : 0.4)
-            .contentShape(Capsule())
     }
 }
