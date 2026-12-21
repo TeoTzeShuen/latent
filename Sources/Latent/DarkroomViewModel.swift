@@ -492,6 +492,7 @@ final class DarkroomViewModel {
     var showHistoryPopover: Bool = false
     var isDropTargeted: Bool = false
     var transform: ViewportTransform = ViewportTransform()
+    /// Canvas area not covered by the toolbar or panels, in points.
     var viewportSize: CGSize = CGSize(width: 900, height: 650)
     var compareMode: CompareMode = .after
     var splitX: Float = 0.5

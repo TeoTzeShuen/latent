@@ -56,6 +56,9 @@ final class MetalCanvasNSView: NSView {
     private var beforeGain: Float = 1.0
     private var nearestFilter: Bool = false
     private var interactionEnabled: Bool = true
+    /// Edges covered by the toolbar and panels; the photo is fitted into what is left.
+    private var insets = ViewportLayout.Insets()
+    private var reportedClearSize: CGSize = .zero
 
     // Grain Microscope overlay reticle state
     private var microscopeActive: Bool = false
@@ -65,6 +68,7 @@ final class MetalCanvasNSView: NSView {
     var onTransformChange: ((ViewportTransform) -> Void)?
     var onSplitXChange: ((Float) -> Void)?
     var onMicroscopePoint: ((Float, Float) -> Void)?
+    /// Size of the area no panel covers.
     var onViewportSizeChange: ((CGSize) -> Void)?
 
     private enum DragKind {
@@ -142,16 +146,20 @@ final class MetalCanvasNSView: NSView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        let sizeChanged = newSize != frame.size
         super.setFrameSize(newSize)
         updateDrawableSize()
-        if sizeChanged {
-            // Report asynchronously so SwiftUI state isn't mutated during AppKit layout.
-            DispatchQueue.main.async { [weak self] in
-                self?.onViewportSizeChange?(newSize)
-            }
-        }
+        reportClearSize()
         needsRedraw()
+    }
+
+    private func reportClearSize() {
+        let size = layout(imageSize: CGSize(width: 1, height: 1)).clearArea.size
+        guard size != reportedClearSize else { return }
+        reportedClearSize = size
+        // Asynchronous so SwiftUI state isn't mutated during AppKit layout.
+        DispatchQueue.main.async { [weak self] in
+            self?.onViewportSizeChange?(size)
+        }
     }
 
     override func layout() {
@@ -180,6 +188,7 @@ final class MetalCanvasNSView: NSView {
         beforeGain: Float,
         nearestFilter: Bool,
         interactionEnabled: Bool,
+        insets: ViewportLayout.Insets,
         microscopeActive: Bool,
         microscopeCenter: SIMD2<Float>,
         microscopeFovFraction: SIMD2<Float>
@@ -191,7 +200,8 @@ final class MetalCanvasNSView: NSView {
             (self.compareMode != compareMode) ||
             (self.splitX != splitX) ||
             (self.beforeGain != beforeGain) ||
-            (self.nearestFilter != nearestFilter)
+            (self.nearestFilter != nearestFilter) ||
+            (self.insets != insets)
 
         let reticleChanged =
             (self.afterTexture !== afterTexture) ||
@@ -209,6 +219,8 @@ final class MetalCanvasNSView: NSView {
         self.beforeGain = beforeGain
         self.nearestFilter = nearestFilter
         self.interactionEnabled = interactionEnabled
+        self.insets = insets
+        reportClearSize()
         self.microscopeActive = microscopeActive
         self.microscopeCenter = microscopeCenter
         self.microscopeFovFraction = microscopeFovFraction
@@ -251,12 +263,14 @@ final class MetalCanvasNSView: NSView {
             return
         }
 
+        let layout = layout(imageSize: CGSize(width: tex.width, height: tex.height))
+        let shader = layout.shaderTransform
         var uniforms = DisplayBlitUniforms(
             viewportSize: SIMD2<Float>(Float(drawable.texture.width), Float(drawable.texture.height)),
             imageSize: SIMD2<Float>(Float(tex.width), Float(tex.height)),
-            pan: transform.pan,
-            zoom: transform.zoom,
-            splitX: splitX,
+            pan: shader.pan,
+            zoom: shader.zoom,
+            splitX: Float(layout.canvasX(ofSplit: splitX) / bounds.width),
             beforeGain: beforeGain,
             compareMode: compareMode.shaderCode,
             nearestFilter: nearestFilter ? 1 : 0,
@@ -274,42 +288,37 @@ final class MetalCanvasNSView: NSView {
         cmdBuf.commit()
     }
 
-    // MARK: - Coordinate Mapping (matches DisplayBlit.metal exactly)
+    // MARK: - Coordinate Mapping
 
-    private func fitScale() -> SIMD2<Float> {
-        guard let tex = afterTexture, bounds.width > 0, bounds.height > 0 else {
-            return SIMD2<Float>(1, 1)
-        }
-        let vpAspect = Float(bounds.width / bounds.height)
-        let imgAspect = Float(tex.width) / Float(max(tex.height, 1))
-        return (imgAspect > vpAspect)
-            ? SIMD2<Float>(1.0, vpAspect / imgAspect)
-            : SIMD2<Float>(imgAspect / vpAspect, 1.0)
+    private func layout(imageSize: CGSize) -> ViewportLayout {
+        ViewportLayout(canvasSize: bounds.size, insets: insets, imageSize: imageSize, zoom: transform.zoom, pan: transform.pan)
+    }
+
+    /// Layout of the photo on screen; nil when there is nothing to show.
+    private var currentLayout: ViewportLayout? {
+        guard let tex = afterTexture, bounds.width > 0, bounds.height > 0 else { return nil }
+        return layout(imageSize: CGSize(width: tex.width, height: tex.height))
+    }
+
+    /// `ViewportLayout` uses a top-left origin, AppKit a bottom-left one.
+    private func flipped(_ pt: CGPoint) -> CGPoint {
+        CGPoint(x: pt.x, y: bounds.height - pt.y)
     }
 
     private func viewPointToImageUV(_ pt: CGPoint) -> SIMD2<Float>? {
-        guard afterTexture != nil, bounds.width > 0, bounds.height > 0 else { return nil }
-        // AppKit y=0 is bottom, Metal UV y=0 is top.
-        let vpUV = SIMD2<Float>(
-            Float(pt.x / bounds.width),
-            Float(1.0 - pt.y / bounds.height)
-        )
-        let fs = fitScale()
-        let centered = (vpUV - SIMD2<Float>(repeating: 0.5)) / (fs * max(transform.zoom, 0.1))
-        let imgUV = centered + SIMD2<Float>(repeating: 0.5) - transform.pan
-        if imgUV.x < 0 || imgUV.x > 1 || imgUV.y < 0 || imgUV.y > 1 {
-            return nil
-        }
-        return imgUV
+        currentLayout?.imagePosition(at: flipped(pt))
     }
 
     private func imageUVToViewPoint(_ imgUV: SIMD2<Float>) -> CGPoint {
-        let fs = fitScale()
-        let vpUV = (imgUV + transform.pan - SIMD2<Float>(repeating: 0.5)) * (fs * max(transform.zoom, 0.1)) + SIMD2<Float>(repeating: 0.5)
-        return CGPoint(
-            x: CGFloat(vpUV.x) * bounds.width,
-            y: CGFloat(1.0 - vpUV.y) * bounds.height
-        )
+        currentLayout.map { flipped($0.canvasPoint(for: imgUV)) } ?? .zero
+    }
+
+    /// Moves the photo by `delta` points (x right, y down).
+    private func pan(by delta: CGSize) {
+        guard transform.zoom > 1.001, let layout = currentLayout else { return }
+        transform.pan = layout.pan(draggedBy: delta)
+        needsRedraw()
+        onTransformChange?(transform)
     }
 
     private func updateReticleLayer() {
@@ -370,8 +379,7 @@ final class MetalCanvasNSView: NSView {
         }
 
         if compareMode == .split {
-            let splitPx = CGFloat(splitX) * bounds.width
-            if abs(pt.x - splitPx) < 16 {
+            if let splitPx = currentLayout?.canvasX(ofSplit: splitX), abs(pt.x - splitPx) < 16 {
                 activeDrag = .split
                 return
             }
@@ -395,7 +403,8 @@ final class MetalCanvasNSView: NSView {
 
         switch activeDrag {
         case .split:
-            let nx = Float(min(max(pt.x / max(bounds.width, 1), 0.02), 0.98))
+            guard let layout = currentLayout else { return }
+            let nx = clamp(layout.splitX(at: pt.x), 0.02, 0.98)
             splitX = nx
             needsRedraw()
             onSplitXChange?(nx)
@@ -406,16 +415,7 @@ final class MetalCanvasNSView: NSView {
             }
 
         case .pan:
-            guard transform.zoom > 1.001, bounds.width > 0, bounds.height > 0 else { return }
-            let dx = Float((pt.x - lastDragPoint.x) / bounds.width)
-            let dy = Float(-(pt.y - lastDragPoint.y) / bounds.height)
-            let fs = fitScale()
-            var next = transform
-            next.pan.x = clamp(next.pan.x + dx / (fs.x * next.zoom), -0.5, 0.5)
-            next.pan.y = clamp(next.pan.y + dy / (fs.y * next.zoom), -0.5, 0.5)
-            transform = next
-            needsRedraw()
-            onTransformChange?(next)
+            pan(by: CGSize(width: pt.x - lastDragPoint.x, height: lastDragPoint.y - pt.y))
 
         case .none:
             break
@@ -457,16 +457,8 @@ final class MetalCanvasNSView: NSView {
             transform = next
             needsRedraw()
             onTransformChange?(next)
-        } else if transform.zoom > 1.001, bounds.width > 0, bounds.height > 0 {
-            let dx = Float(event.scrollingDeltaX / bounds.width)
-            let dy = Float(event.scrollingDeltaY / bounds.height)
-            let fs = fitScale()
-            var next = transform
-            next.pan.x = clamp(next.pan.x + dx / (fs.x * next.zoom), -0.5, 0.5)
-            next.pan.y = clamp(next.pan.y + dy / (fs.y * next.zoom), -0.5, 0.5)
-            transform = next
-            needsRedraw()
-            onTransformChange?(next)
+        } else {
+            pan(by: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
         }
     }
 
@@ -485,6 +477,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     var beforeGain: Float = 1.0
     var nearestFilter: Bool = false
     var interactionEnabled: Bool = true
+    var insets = ViewportLayout.Insets()
     var microscopeActive: Bool = false
     var microscopeCenter: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
     var microscopeFovFraction: SIMD2<Float> = SIMD2<Float>(0.01, 0.01)
@@ -520,6 +513,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             beforeGain: beforeGain,
             nearestFilter: nearestFilter,
             interactionEnabled: interactionEnabled,
+            insets: insets,
             microscopeActive: microscopeActive,
             microscopeCenter: microscopeCenter,
             microscopeFovFraction: microscopeFovFraction
