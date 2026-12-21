@@ -45,6 +45,13 @@ if [[ ! -x "$BIN_PATH" ]]; then
     exit 1
 fi
 
+# macOS runs an app stamped with an SDK older than 26 in the pre-Liquid Glass look, without any warning.
+SDK_STAMP="$(vtool -show-build "$BIN_PATH" | awk '/ sdk / {print $2; exit}')"
+if [[ "${SDK_STAMP%%.*}" -lt 26 ]]; then
+    echo "Error: $BIN_PATH is stamped sdk $SDK_STAMP; Liquid Glass needs 26 or later (see docs/specs/liquid-glass.md)." >&2
+    exit 1
+fi
+
 APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -121,7 +128,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.photography</string>
     <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
+    <string>26.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

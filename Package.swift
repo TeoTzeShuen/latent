@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import Foundation
 import PackageDescription
 
@@ -12,7 +12,8 @@ let testSwiftSettings: [SwiftSetting] = FileManager.default.fileExists(atPath: c
 let package = Package(
     name: "FilmSimulation",
     platforms: [
-        .macOS(.v15)
+        // The linker stamps this version as the binary's SDK, and macOS only gives Liquid Glass to apps stamped 26 or later.
+        .macOS(.v26)
     ],
     products: [
         .library(name: "FilmSimCore", targets: ["FilmSimCore"]),

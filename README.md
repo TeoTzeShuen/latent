@@ -73,7 +73,7 @@ python3 scripts/generate_packs.py --list
 
 ## Prerequisites
 
-- macOS 15+ on Apple Silicon (M1 or later)
+- macOS 26+ on Apple Silicon (M1 or later)
 - Swift 6+ (Xcode Command Line Tools — **full Xcode is not required**; Metal shaders compile at runtime via `MTLCompilerService` and cache with `MTLBinaryArchive`)
 - `libraw` & `pkg-config`:
   ```bash
