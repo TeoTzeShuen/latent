@@ -154,6 +154,11 @@ kernel void bayer_chroma_downsample_4x(
     outChroma.write(float4(acc, wSum), gid);
 }
 
+// Gaussian weight shared by the spread passes. They write plain sums, so a reader must divide by the accumulated weight.
+inline float spreadWeight(int k) {
+    return exp(-0.5f * float(k * k) / 14.0f);
+}
+
 // Pass 2b: Propagate valid unclipped chromaticity outward into clipped regions via separable box blur.
 kernel void bayer_chroma_spread_h(
     texture2d<float, access::read> inTex [[texture(0)]],
@@ -167,7 +172,7 @@ kernel void bayer_chroma_spread_h(
     float4 acc = float4(0.0f);
     for (int k = -8; k <= 8; ++k) {
         int sx = clamp(int(gid.x) + k, 0, w - 1);
-        float gw = exp(-0.5f * float(k * k) / 14.0f);
+        float gw = spreadWeight(k);
         acc += inTex.read(uint2(uint(sx), gid.y)) * gw;
     }
     outTex.write(acc, gid);
@@ -185,7 +190,7 @@ kernel void bayer_chroma_spread_v(
     float4 acc = float4(0.0f);
     for (int k = -8; k <= 8; ++k) {
         int sy = clamp(int(gid.y) + k, 0, h - 1);
-        float gw = exp(-0.5f * float(k * k) / 14.0f);
+        float gw = spreadWeight(k);
         acc += inTex.read(uint2(gid.x, uint(sy))) * gw;
     }
     outTex.write(acc, gid);
@@ -279,7 +284,9 @@ kernel void bayer_color_orient(
     if (p.a > 0.5f) {
         constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 uv = (float2(float(sx), float(sy)) + 0.5f) / float2(float(u.width), float(u.height));
-        float3 dome = domeTex.sample(linSampler, uv).rgb;
+        float weightSum = 0.0f;
+        for (int k = -8; k <= 8; ++k) weightSum += spreadWeight(k);
+        float3 dome = domeTex.sample(linSampler, uv).rgb / (weightSum * weightSum);   // horizontal and vertical pass
         camRGB = max(camRGB, dome * 1.06f);
     }
 

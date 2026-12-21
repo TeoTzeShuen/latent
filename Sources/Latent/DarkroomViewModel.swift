@@ -593,7 +593,7 @@ final class DarkroomViewModel {
             }
         }
     }
-    var highlightMode: RawHighlightMode = .clip {
+    var highlightMode: RawHighlightMode = .reconstruct {
         didSet {
             if !isApplyingFrameEdit, oldValue != highlightMode {
                 captureActiveFrameEdit()
@@ -1054,7 +1054,7 @@ final class DarkroomViewModel {
         return CatalogFrameEdit(
             settings: DarkroomRecipe(id: "frame-edit", name: "Frame Edit", stockID: stockID, seed: 42),
             decodeMode: .cameraWB,
-            highlightMode: .clip
+            highlightMode: .reconstruct
         )
     }
 

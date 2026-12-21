@@ -14,7 +14,7 @@ Even an ideal, noise-free digital RAW file only records three broadband sensor c
 
 ## 2. Digital RAW Highlight Clipping vs. Film Overexposure Headroom
 
-Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and `RawLoader` decodes with hard highlight clipping by default (`--highlights clip`).
+Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and `filmsim-cli` decodes with hard highlight clipping by default (`--highlights clip`). The app defaults to Reconstruct, which recovers part of that range.
 
 - **More headroom from one RAW:** `--highlights unclip|blend|reconstruct` use LibRaw's highlight modes, and `--highlights gpu-bayer` runs Latent's GPU Bayer highlight reconstruction. Reconstructed highlights are estimates, not measured scene radiance.
 - **Real headroom:** Merge an exposure bracket with `filmsim-cli merge <bracket1> <bracket2> … -o merged.tiff`, or feed an unclipped float EXR/TIFF. With true HDR input, the shoulder roll-off and halation bloom behave like real film.

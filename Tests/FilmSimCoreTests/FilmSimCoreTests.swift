@@ -2714,6 +2714,32 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     #expect(asymTilt > asymNoTilt + 0.005, "Wide-angle chief-ray tilt must shift corner halation radially outward: noTilt=\(asymNoTilt) tilt=\(asymTilt)")
 }
 
+/// A lamp that clips all three channels takes the "dome fill" path. The fill once skipped dividing by its blur weights and
+/// made lamps about 80x too bright, which overstated halation.
+@Test(arguments: [3, 40]) func gpuBayerKeepsFullyClippedLampsInRange(radius: Int) throws {
+    let w = 256, h = 256
+    let maxVal: Float = 16383.0
+    var cfa = [UInt16](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let isLamp = hypot(Float(x - 128), Float(y - 128)) < Float(radius)
+            // Neutral scene through a camera with twice the sensitivity in green (wb = [2, 1, 2]).
+            let isGreen = (x + y) & 1 == 1
+            cfa[y * w + x] = UInt16(isLamp ? maxVal : 0.2 * (isGreen ? 1.0 : 0.5) * maxVal)
+        }
+    }
+    let hdr = try BayerHDRReconstructor.shared().reconstruct(
+        cfa: cfa, width: w, height: h, bayerPattern: SIMD4<UInt32>(0, 1, 1, 2), maximum: maxVal,
+        wbGain: SIMD3<Float>(2.0, 1.0, 2.0), camToWork: [1, 0, 0, 0, 1, 0, 0, 0, 1], flip: 0,
+        colorSpace: .linearDisplayP3, metadata: RawImageMetadata()
+    )
+    let i = (128 * w + 128) * 4
+    let lamp = Array(hdr.pixels[i..<(i + 3)])
+    #expect(lamp.min()! >= 1.9, "A clipped lamp keeps the headroom white balance gives it: \(lamp)")
+    #expect(lamp.max()! <= 5.7, "Reconstruction adds at most about 2.5 EV over sensor white: \(lamp)")
+    #expect(lamp.max()! / lamp.min()! < 1.12, "A neutral lamp stays neutral: \(lamp)")
+}
+
 @Test func gpuBayerHighlightReconstructionAndMultiBracketHDRMerge() throws {
     // 1. Synthetic RGGB Bayer CFA with clipped Green (true neutral 1.5x -> R=0.75, G=clipped@1.0, B=0.75 -> wbGain R=2,G=1,B=2).
     let w = 128, h = 128

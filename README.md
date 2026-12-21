@@ -9,6 +9,8 @@
 
 ![Remjet-free halation: Digital RAW vs Vision3 500T vs Liminal 640T](docs/images/spread_halation.jpg)
 
+*Rendered at +1.5 EV with Highlights set to GPU Bayer HDR (`--highlights gpu-bayer`). The app's default, Reconstruct, recovers less highlight light, so halation is weaker.*
+
 ## Architecture
 
 Instead of LUT filters or baked grain overlays, the engine models physical photographic emulsion on Apple Silicon GPUs using a two-scale Metal compute pipeline:
@@ -120,7 +122,7 @@ Run `swift run filmsim-cli --help` for the full list.
 | `--readout scanner\|print2383\|print_ra4\|lut:<id>\|negative` | Scan the negative, print it optically, apply a `.cube` LUT, or view the raw negative |
 | `--scanner status_m\|apd\|adx16\|gaussian` | Virtual scanner spectral response |
 | `--decode-wb camera\|auto\|ambient` | RAW white balance; `ambient` keeps the real light color for the film to react to |
-| `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode |
+| `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode (default: `clip`; the app defaults to `reconstruct`) |
 | `--wb`, `--duv`, `--illuminant`, `--filter` | Scene light (Kelvin, tint, measured CIE lamp SPDs) and on-lens conversion filters |
 | `--halation-model fresnel_fft\|gaussian`, `--chief-ray-tilt` | Halation PSF model |
 | `--shutter`, `--push-pull` | Reciprocity failure (auto from EXIF) and push/pull development |

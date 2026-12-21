@@ -131,7 +131,7 @@ Add the fields needed to round-trip to `CatalogFrame`: `addedAt: Date`, `fileRef
 - Extract from `applyRecipe(_:)` the block that assigns every parameter (between `suppressParameterRender = true` and `= false`) into `private func assignParameters(from recipe: DarkroomRecipe)`. `applyRecipe` keeps its add-on checks, then calls it. Behaviour of `applyRecipe` must be unchanged.
 - Extract from `presentSaveRecipePanel()` the `DarkroomRecipe(...)` construction into `private func captureRecipe(id: String, name: String, author: String?) -> DarkroomRecipe`. `presentSaveRecipePanel` uses it; behaviour unchanged.
 - `func currentFrameEdit() -> CatalogFrameEdit` — `captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil)` with `seed` always set, plus `decodeMode`, `highlightMode`.
-- `static/func defaultFrameEdit() -> CatalogFrameEdit` — stock = `liminal_640t` if installed else first stock (same rule as `init`), `DarkroomRecipe` initializer defaults otherwise, `seed: 42`, `.cameraWB`, `.clip`.
+- `static/func defaultFrameEdit() -> CatalogFrameEdit` — stock = `liminal_640t` if installed else first stock (same rule as `init`), `DarkroomRecipe` initializer defaults otherwise, `seed: 42`, `.cameraWB`, `.reconstruct` (`.clip` until 2026-12-21).
   Applying `defaultFrameEdit()` must reproduce exactly the parameter values a fresh launch has today (check the property initial values at `DarkroomViewModel.swift` ~343–413: e.g. `halationModel .fresnelFFT`, `scannerProfile .statusM`, `useAutoShutter true`, `useNativeWB true` with `manualKelvin = stock.balancedKelvin`).
 - `private func applyFrameEdit(_ edit: CatalogFrameEdit)`:
   - Sets `isApplyingFrameEdit = true` (new private flag) for the duration.

@@ -109,6 +109,8 @@ On a night street scene, removing the carbon remjet backing turns specular light
 
 ![Remjet-free halation: Digital RAW vs Vision3 500T vs Liminal 640T](docs/images/spread_halation.jpg)
 
+*Rendered at +1.5 EV with Highlights set to GPU Bayer HDR (`--highlights gpu-bayer`). The app's default, Reconstruct, recovers less highlight light, so halation is weaker.*
+
 ## 3. Sensitometry, reciprocity, push/pull, and chemical development
 
 ### What happens in physical film
