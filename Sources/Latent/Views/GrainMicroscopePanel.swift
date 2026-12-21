@@ -49,7 +49,7 @@ struct GrainMicroscopePanel: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
-        .floatingBackground(RoundedRectangle(cornerRadius: 14))
+        .floatingBackground(RoundedRectangle(cornerRadius: 22))
     }
 
     private var header: some View {
@@ -106,7 +106,7 @@ struct GrainMicroscopePanel: View {
                 interactionEnabled: false
             )
             .aspectRatio(1, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
 
             // Physical micron scale bar + live 3D cutaway patch border overlay
             GeometryReader { geo in

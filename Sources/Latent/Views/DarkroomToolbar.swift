@@ -13,11 +13,13 @@ struct DarkroomToolbar: ToolbarContent {
             Toggle(isOn: beforeBinding) {
                 Label("Before", systemImage: "rectangle.lefthalf.filled")
             }
+            .tint(DarkroomTheme.amberFill)
             .help("Show the unprocessed scan (\\)")
 
             Toggle(isOn: splitBinding) {
                 Label("Split", systemImage: "rectangle.split.2x1")
             }
+            .tint(DarkroomTheme.amberFill)
             .help("Split before / after (⇧\\)")
 
             zoomControl
@@ -28,11 +30,13 @@ struct DarkroomToolbar: ToolbarContent {
                 Toggle(isOn: microscopeBinding) {
                     Label("Grain Microscope", systemImage: "scope")
                 }
+                .tint(DarkroomTheme.amberFill)
                 .help("Grain Microscope (M)")
 
                 Toggle(isOn: cutawayBinding) {
                     Label("3D Cutaway", systemImage: "cube.transparent")
                 }
+                .tint(DarkroomTheme.amberFill)
                 .help("3D Emulsion Cutaway")
                 .disabled(model.activeFrameID == nil)
             }
@@ -70,7 +74,9 @@ struct DarkroomToolbar: ToolbarContent {
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Toggle(isOn: $model.showInspector) {
+            Button {
+                model.showInspector.toggle()
+            } label: {
                 Label("Inspector", systemImage: "sidebar.trailing")
             }
             .help("Show or hide the inspector (⌃⌘I)")
@@ -92,6 +98,7 @@ struct DarkroomToolbar: ToolbarContent {
 
             Slider(value: $model.zoomSliderPosition, in: 0...1)
                 .controlSize(.small)
+                .tint(DarkroomTheme.amber)
                 .frame(width: 90)
                 .help("Zoom")
                 .accessibilityLabel("Zoom")
@@ -160,6 +167,7 @@ struct DarkroomToolbar: ToolbarContent {
             } label: {
                 Label("Develop", systemImage: "sparkles")
                     .labelStyle(.titleAndIcon)
+                    .foregroundStyle(.black.opacity(0.85))
             }
             .buttonStyle(.glassProminent)
             .tint(DarkroomTheme.amber)

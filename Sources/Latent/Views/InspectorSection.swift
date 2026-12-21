@@ -195,6 +195,7 @@ struct InspectorSectionCard<Content: View>: View {
             if let isOn {
                 Toggle("", isOn: isOn)
                     .toggleStyle(.switch)
+                    .tint(DarkroomTheme.amber)
                     .controlSize(.mini)
                     .labelsHidden()
                     .accessibilityLabel(section.title)
@@ -235,6 +236,7 @@ struct InspectorRow<Control: View>: View {
             Spacer(minLength: 6)
             control()
                 .controlSize(.small)
+                .buttonSizing(controlWidth == nil ? .automatic : .flexible)
                 .frame(width: controlWidth)
         }
     }
@@ -253,6 +255,7 @@ struct InspectorToggleRow: View {
             Spacer(minLength: 6)
             Toggle("", isOn: $isOn)
                 .toggleStyle(.switch)
+                .tint(DarkroomTheme.amber)
                 .controlSize(.mini)
                 .labelsHidden()
                 .accessibilityLabel(label)

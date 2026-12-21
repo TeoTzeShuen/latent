@@ -49,6 +49,10 @@ struct FilmStripView: View {
     private static let cellHeight: CGFloat = 70
     private static let tagWidth: CGFloat = 26
     private static let corner: CGFloat = 8
+    private static let groupGap: CGFloat = 8
+    private static let trayPadding: CGFloat = 8
+    /// Concentric with the thumbnails' corners.
+    private static let trayShape = RoundedRectangle(cornerRadius: corner + trayPadding)
 
     /// Flattened so `LazyHStack` can track each thumbnail's visibility on its own.
     private enum Element: Identifiable {
@@ -76,6 +80,16 @@ struct FilmStripView: View {
         return out
     }
 
+    /// `LazyHStack` doesn't report its full width, so add it up.
+    private var contentWidth: CGFloat {
+        elements.reduce(2 * Self.trayPadding - Self.groupGap) { width, element in
+            switch element {
+            case .tag: return width + Self.tagWidth
+            case let .item(_, isLast): return width + Self.cellWidth + (isLast ? Self.groupGap : 0)
+            }
+        }
+    }
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
@@ -92,15 +106,21 @@ struct FilmStripView: View {
                                     topTrailingRadius: isLast ? Self.corner : 0
                                 )
                             )
-                            .padding(.trailing, isLast ? 8 : 0)
+                            .padding(.trailing, isLast ? Self.groupGap : 0)
                             .onAppear { model.stripItemAppeared(item.id) }
                             .onDisappear { model.stripItemDisappeared(item.id) }
                     }
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, Self.trayPadding)
         }
-        .frame(height: Self.cellHeight + 16)
+        .frame(height: Self.cellHeight + 2 * Self.trayPadding)
+        // Hug the thumbnails when they fit, scroll when they don't.
+        .frame(maxWidth: contentWidth)
+        .clipShape(Self.trayShape)
+        .glassEffect(.regular, in: Self.trayShape)
+        .padding(10)
+        .frame(maxWidth: .infinity)
     }
 
     private func tagView(_ group: FilmStripItem.Group) -> some View {

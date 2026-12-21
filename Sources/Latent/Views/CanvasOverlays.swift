@@ -86,6 +86,7 @@ struct CanvasProgressCapsules: View {
                 .lineLimit(1)
             ProgressView(value: min(max(fraction, 0), 1))
                 .progressViewStyle(.linear)
+                .tint(DarkroomTheme.amber)
                 .frame(width: 120)
             if showPercent {
                 Text("\(Int(fraction * 100))%")
@@ -137,19 +138,16 @@ struct RenderInfoOverlay: View {
 }
 
 extension View {
-    /// Translucent capsule used for everything that floats over the canvas.
+    /// Glass capsule used for the messages that float over the canvas.
     func floatingCapsule() -> some View {
         padding(.horizontal, 14)
             .padding(.vertical, 7)
             .floatingBackground(Capsule())
     }
 
-    /// Blur plus a dark tint, so text on floating panels stays readable over bright parts of the photo.
+    /// Liquid Glass for panels over the canvas; it bends and picks up the photo behind it.
     func floatingBackground<S: InsettableShape>(_ shape: S) -> some View {
-        background(Color(white: 0.11).opacity(0.72), in: shape)
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.13), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        glassEffect(.regular, in: shape)
     }
 }
 
@@ -179,7 +177,7 @@ struct HistogramOverlay: View {
         }
         .frame(width: 168, height: 66)
         .padding(8)
-        .floatingBackground(RoundedRectangle(cornerRadius: 10))
+        .floatingBackground(RoundedRectangle(cornerRadius: 16))
         .accessibilityLabel("Histogram")
     }
 }

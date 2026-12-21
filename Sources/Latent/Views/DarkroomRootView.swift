@@ -18,7 +18,6 @@ struct DarkroomRootView: View {
                 .navigationTitle(model.windowTitle)
                 .navigationSubtitle(model.windowSubtitle)
         }
-        .tint(DarkroomTheme.amber)
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }

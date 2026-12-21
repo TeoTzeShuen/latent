@@ -220,8 +220,10 @@ struct InspectorSidebar: View {
                 Text("4×5").tag(FilmGauge.largeFormat4x5)
             }
             .pickerStyle(.segmented)
+            .tint(DarkroomTheme.amberFill)
             .labelsHidden()
             .controlSize(.small)
+            .buttonSizing(.flexible)
         }
     }
 
@@ -262,6 +264,7 @@ struct InspectorSidebar: View {
                             Text("Ambient").tag(RawDecodeMode.physicalAmbient)
                         }
                         .pickerStyle(.segmented)
+                        .tint(DarkroomTheme.amberFill)
                         .labelsHidden()
                     }
 
@@ -383,8 +386,10 @@ struct InspectorSidebar: View {
                 Text("Gaussian").tag(HalationModel.gaussianMultiBounce)
             }
             .pickerStyle(.segmented)
+            .tint(DarkroomTheme.amberFill)
             .labelsHidden()
             .controlSize(.small)
+            .buttonSizing(.flexible)
             .help("Halation point-spread model")
 
             InspectorToggleRow(label: "EXIF chief-ray corner tilt", isOn: $model.chiefRayTilt)

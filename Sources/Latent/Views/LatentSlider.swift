@@ -9,7 +9,7 @@ enum LatentSliderTrack: Equatable {
     case gradient([NSColor])
 }
 
-/// Photomator-style slider: thin rounded track, small pill knob, no tick marks.
+/// Photomator-style slider: thin rounded track, small pill knob that turns to glass while dragged, no tick marks.
 /// Wraps `NSSlider` so keyboard and VoiceOver behaviour stay native.
 struct LatentSlider: NSViewRepresentable {
     @Binding var value: Float
@@ -122,9 +122,42 @@ final class LatentNSSlider: NSSlider {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         isDragging = true
-        defer { isDragging = false }
+        showGlassKnob()
+        defer {
+            isDragging = false
+            glassKnob?.removeFromSuperview()
+            glassKnob = nil
+            needsDisplay = true
+        }
         super.mouseDown(with: event) // blocks in the tracking loop until mouse up
+    }
+
+    // MARK: Glass knob
+
+    /// Replaces the drawn knob during a drag, like the system sliders. The cell keeps it on the value.
+    private var glassKnob: NSGlassEffectView?
+    private static let glassKnobSize = NSSize(width: 24, height: 16)
+
+    private func showGlassKnob() {
+        let glass = NSGlassEffectView()
+        glass.style = .clear
+        glass.cornerRadius = Self.glassKnobSize.height / 2
+        addSubview(glass)
+        glassKnob = glass
+        placeGlassKnob(on: latentCell.knobRect(flipped: isFlipped))
+        needsDisplay = true
+    }
+
+    /// Returns false when there is no glass knob, so the cell draws its own.
+    @discardableResult
+    func placeGlassKnob(on knob: NSRect) -> Bool {
+        guard let glassKnob else { return false }
+        let size = Self.glassKnobSize
+        let x = min(max(knob.midX - size.width / 2, 0), bounds.width - size.width)
+        glassKnob.frame = NSRect(x: x, y: knob.midY - size.height / 2, width: size.width, height: size.height)
+        return true
     }
 
     /// Arrow keys move by exactly one step (NSSlider's default is a fraction of the range).
@@ -235,6 +268,7 @@ final class LatentSliderCell: NSSliderCell {
     }
 
     override func drawKnob(_ knobRect: NSRect) {
+        if (controlView as? LatentNSSlider)?.placeGlassKnob(on: knobRect) == true { return }
         let flipped = controlView?.isFlipped ?? false
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow()
