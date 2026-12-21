@@ -92,6 +92,8 @@ final class Microscope3DNSView: NSView {
     var showRays: Bool = true
     var showUndeveloped: Bool = true
     var showLabels: Bool = true
+    /// Edges covered by the toolbar and inspector; the scene and its callouts are centred in what is left.
+    var insets = ViewportLayout.Insets()
 
     // Interactive orbit camera
     private var yaw: Float = 0.62
@@ -508,6 +510,24 @@ final class Microscope3DNSView: NSView {
         return tris
     }
 
+    /// The part of the view no panel covers, in view coordinates (origin bottom left).
+    private var clearArea: CGRect {
+        let area = ViewportLayout(canvasSize: bounds.size, insets: insets, imageSize: bounds.size, zoom: 1, pan: .zero).clearArea
+        return CGRect(x: area.minX, y: bounds.height - area.maxY, width: area.width, height: area.height)
+    }
+
+    /// Clip-space transform that squeezes a full-view projection into `clearArea`.
+    private func clearAreaTransform() -> simd_float4x4 {
+        let area = clearArea
+        var m = matrix_identity_float4x4
+        m.columns.0.x = Float(area.width / bounds.width)
+        m.columns.1.y = Float(area.height / bounds.height)
+        // The offset multiplies w, so it is constant on screen after the perspective divide.
+        m.columns.3.x = Float(2 * area.midX / bounds.width - 1)
+        m.columns.3.y = Float(2 * area.midY / bounds.height - 1)
+        return m
+    }
+
     // MARK: - Projected 3D Layer Labels
 
     private func updateLayerLabels(
@@ -522,8 +542,9 @@ final class Microscope3DNSView: NSView {
 
         let w = bounds.width
         let h = bounds.height
+        let area = clearArea
 
-        guard showLabels, w > 120, h > 120 else {
+        guard showLabels, area.width > 120, area.height > 120 else {
             leaderShapeLayer.path = nil
             for tl in labelLayers { tl.isHidden = true }
             return
@@ -629,8 +650,8 @@ final class Microscope3DNSView: NSView {
             ])
             let boxW = ceil(textSize.width) + 8.0
             let boxH: CGFloat = 18.0
-            let lx = min(w - boxW - rightMargin, max(item.anchor.x + 26.0, w * 0.68))
-            let ly = min(max(item.labelY - boxH * 0.5, 42.0), h - boxH - 42.0)
+            let lx = min(area.maxX - boxW - rightMargin, max(item.anchor.x + 26.0, area.minX + area.width * 0.68))
+            let ly = min(max(item.labelY - boxH * 0.5, area.minY + 42.0), area.maxY - boxH - 42.0)
 
             tl.frame = CGRect(x: lx, y: ly, width: boxW, height: boxH)
             tl.isHidden = false
@@ -717,9 +738,8 @@ final class Microscope3DNSView: NSView {
         }
         guard let msaaColorTex, let depthTex else { return nil }
 
-        let drawW = max(1.0, Float(texW))
-        let drawH = max(1.0, Float(texH))
-        let aspect = drawW / drawH
+        let area = clearArea
+        let aspect = Float(area.width / area.height)
 
         guard let cmdBuf = context.commandQueue.makeCommandBuffer() else { return nil }
 
@@ -759,7 +779,7 @@ final class Microscope3DNSView: NSView {
 
             let view = makeLookAtMatrix(eye: eye, target: target, up: worldUp)
             let proj = makePerspectiveMatrix(fovYRadians: 38.0 * .pi / 180.0, aspect: aspect, nearZ: 0.5, farZ: camDist * 8.0)
-            let viewProj = proj * view
+            let viewProj = clearAreaTransform() * proj * view
 
             let timeSec = Float(CFAbsoluteTimeGetCurrent() - startTime)
             // Automatically adjust crystal visual scale slightly with FOV so tiny Portra crystals stay crisp
@@ -929,7 +949,8 @@ final class Microscope3DNSView: NSView {
     // MARK: - Capture
 
     /// Renders the current view offscreen at the drawable's size, then draws the leader lines and callout labels
-    /// on top (they are CoreAnimation layers, not part of the Metal pass). Returns nil if nothing can be rendered.
+    /// on top (they are CoreAnimation layers, not part of the Metal pass), and crops to the area no panel covers.
+    /// Returns nil if nothing can be rendered.
     func captureImage() -> CGImage? {
         guard let device = metalContext?.device, let metalLayer, bounds.width > 1, bounds.height > 1 else { return nil }
         updateDrawableSize()
@@ -963,7 +984,14 @@ final class Microscope3DNSView: NSView {
             ctx.restoreGState()
         }
         ctx.restoreGState()
-        return ctx.makeImage()
+        let area = clearArea
+        // CGImage rows start at the top.
+        return ctx.makeImage()?.cropping(to: CGRect(
+            x: area.minX * scale,
+            y: (bounds.height - area.maxY) * scale,
+            width: area.width * scale,
+            height: area.height * scale
+        ).integral)
     }
 
     // MARK: - Orbit & Zoom Input
@@ -1037,6 +1065,7 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
     let showRays: Bool
     let showUndeveloped: Bool
     let showLabels: Bool
+    let insets: ViewportLayout.Insets
     let presetNonce: Int
     let activePreset: Microscope3DCameraPreset
     let captureNonce: Int
@@ -1069,6 +1098,7 @@ private struct Microscope3DCanvasRepresentable: NSViewRepresentable {
         nsView.showRays = showRays
         nsView.showUndeveloped = showUndeveloped
         nsView.showLabels = showLabels
+        nsView.insets = insets
         nsView.onInteraction = onInteraction
         nsView.updateAnimationTimer()
 
@@ -1094,21 +1124,11 @@ struct Microscope3DWindowView: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
-        HStack(spacing: 0) {
-            canvas
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .padding(.leading, 8)
-                .padding(.trailing, model.cutawayInspectorVisible ? 0 : 8)
-                .padding(.vertical, 8)
-
-            if model.cutawayInspectorVisible {
+        canvas
+            .inspector(isPresented: $model.cutawayInspectorVisible) {
                 CutawayInspector(model: model)
-                    .frame(width: 276)
-                    .padding(8)
+                    .inspectorColumnWidth(min: 260, ideal: 280, max: 340)
             }
-        }
-        .background(DarkroomTheme.panelBg)
-        .tint(DarkroomTheme.amber)
         .navigationTitle("Emulsion Cutaway")
         .navigationSubtitle(subtitle)
         .toolbar { toolbarContent }
@@ -1121,29 +1141,38 @@ struct Microscope3DWindowView: View {
         let stock = model.microscope3DData?.stockName ?? model.activeStockName
         // Patch first: the centred stage switch leaves little room and long stock names truncate.
         return String(
-            format: "%.0f × %.0f µm at %.1f%%, %.1f%% · %@",
+            format: "%.0f × %.0f µm at %.0f%%, %.0f%% · %@",
             model.microscope3DFovUm, model.microscope3DFovUm,
             model.microscopeCenter.x * 100, model.microscopeCenter.y * 100, stock
         )
     }
 
     private var canvas: some View {
-        Microscope3DCanvasRepresentable(
-            context: model.metalContext,
-            data: model.microscope3DData,
-            stage: model.microscope3DStage,
-            explode: model.microscope3DExplode,
-            showRays: model.microscope3DShowRays,
-            showUndeveloped: model.microscope3DShowUndeveloped,
-            showLabels: model.microscope3DShowLabels,
-            presetNonce: model.microscope3DCameraPresetNonce,
-            activePreset: model.microscope3DCameraPreset,
-            captureNonce: model.microscope3DCaptureNonce,
-            onCapture: { model.save3DCapture($0) },
-            onInteraction: {
-                if model.cutawayHintVisible { model.cutawayHintVisible = false }
-            }
-        )
+        GeometryReader { geo in
+            Microscope3DCanvasRepresentable(
+                context: model.metalContext,
+                data: model.microscope3DData,
+                stage: model.microscope3DStage,
+                explode: model.microscope3DExplode,
+                showRays: model.microscope3DShowRays,
+                showUndeveloped: model.microscope3DShowUndeveloped,
+                showLabels: model.microscope3DShowLabels,
+                insets: ViewportLayout.Insets(
+                    top: geo.safeAreaInsets.top,
+                    left: geo.safeAreaInsets.leading,
+                    bottom: geo.safeAreaInsets.bottom,
+                    right: geo.safeAreaInsets.trailing
+                ),
+                presetNonce: model.microscope3DCameraPresetNonce,
+                activePreset: model.microscope3DCameraPreset,
+                captureNonce: model.microscope3DCaptureNonce,
+                onCapture: { model.save3DCapture($0) },
+                onInteraction: {
+                    if model.cutawayHintVisible { model.cutawayHintVisible = false }
+                }
+            )
+                .ignoresSafeArea()
+        }
         .overlay(alignment: .topTrailing) {
             if model.isRenderingMicroscope3D {
                 ProgressView()
@@ -1177,6 +1206,7 @@ struct Microscope3DWindowView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .tint(DarkroomTheme.amberFill)
             .labelsHidden()
             .help("Emulsion stage")
         }
@@ -1205,8 +1235,10 @@ struct Microscope3DWindowView: View {
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Toggle(isOn: $model.cutawayInspectorVisible) {
-                Label("Inspector", systemImage: "sidebar.right")
+            Button {
+                model.cutawayInspectorVisible.toggle()
+            } label: {
+                Label("Inspector", systemImage: "sidebar.trailing")
             }
             .help("Show or hide the cutaway controls")
         }
@@ -1267,6 +1299,7 @@ private struct CutawayInspector: View {
                             statRow("Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) · \(developedPercent(d))%")
                             ProgressView(value: Double(developedPercent(d)), total: 100)
                                 .progressViewStyle(.linear)
+                                .tint(DarkroomTheme.amber)
                                 .controlSize(.small)
                             statRow("Rendered", DarkroomViewModel.formatCrystals(UInt64(d.instanceCount)))
                             statRow("Grain habit", d.grainHabit.rawValue.capitalized)
@@ -1279,11 +1312,6 @@ private struct CutawayInspector: View {
             }
             .padding(10)
         }
-        .background(InspectorStyle.panelBg, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
     }
 
     private var isDensePatch: Bool {
@@ -1351,7 +1379,7 @@ private struct CutawayFrameLocator: View {
                     )
                 }
                 .aspectRatio(thumb.size.width / thumb.size.height, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 HStack {
                     Text("Click to move patch")
@@ -1363,8 +1391,8 @@ private struct CutawayFrameLocator: View {
                 .foregroundStyle(.secondary)
             }
             .frame(width: 168)
-            .padding(6)
-            .floatingBackground(RoundedRectangle(cornerRadius: 10))
+            .padding(8)
+            .floatingBackground(RoundedRectangle(cornerRadius: 16))
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Frame locator: click to move the sampled patch")
         }
@@ -1396,7 +1424,7 @@ final class Microscope3DWindowController: NSObject, NSWindowDelegate {
         win.title = "Latent — 3D Emulsion Cutaway"
         win.setContentSize(NSSize(width: 1040, height: 660))
         win.minSize = NSSize(width: 880, height: 560)
-        win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.072, alpha: 1.0)
         win.isReleasedWhenClosed = false
