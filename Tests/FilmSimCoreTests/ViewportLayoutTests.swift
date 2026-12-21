@@ -58,11 +58,32 @@ private let panels = ViewportLayout.Insets(top: 60, left: 240, bottom: 110, righ
     #expect(layout.pan == SIMD2(0.5, -0.5))
 }
 
-@Test func splitStaysInTheClearArea() {
-    let layout = ViewportLayout(canvasSize: canvas, insets: panels, imageSize: CGSize(width: 3, height: 2), zoom: 1, pan: .zero)
-    #expect(near(layout.canvasX(ofSplit: 0.5), layout.clearArea.midX))
-    #expect(near(layout.canvasX(ofSplit: layout.splitX(at: 777)), 777))
-    #expect(layout.canvasX(ofSplit: 0.02) > panels.left)
+@Test func splitMovesWithThePhoto() {
+    var layout = ViewportLayout(canvasSize: canvas, insets: panels, imageSize: CGSize(width: 3, height: 2), zoom: 1, pan: .zero)
+    for (zoom, pan) in [(1, .zero), (3, SIMD2(0.1, 0)), (6, SIMD2(-0.3, 0.2))] as [(CGFloat, SIMD2<Float>)] {
+        layout.zoom = zoom
+        layout.pan = pan
+        #expect(near(layout.canvasX(ofSplit: 0.3), layout.canvasPoint(for: SIMD2(0.3, 0.5)).x))
+    }
+}
+
+@Test func splitDragStopsAtTheVisiblePhoto() {
+    // Fit, portrait photo: the clear area is wider than the photo, so the photo's edges are the limit.
+    var layout = ViewportLayout(canvasSize: canvas, insets: panels, imageSize: CGSize(width: 2, height: 3), zoom: 1, pan: .zero)
+    #expect(abs(layout.splitX(draggedTo: 0)) < 1e-4 && abs(layout.splitX(draggedTo: 5000) - 1) < 1e-4)
+    let middle = layout.imageFrame.midX + 20
+    #expect(near(layout.canvasX(ofSplit: layout.splitX(draggedTo: middle)), middle))
+    // Zoomed in, the photo runs under the panels, so the panels are the limit.
+    layout.zoom = 8
+    #expect(near(layout.canvasX(ofSplit: layout.splitX(draggedTo: 0)), panels.left))
+}
+
+@Test func splitTurnedOnOffScreenStartsInView() {
+    let layout = ViewportLayout(canvasSize: canvas, insets: panels, imageSize: CGSize(width: 3, height: 2), zoom: 6, pan: SIMD2(0.4, 0))
+    #expect(!(layout.clearArea.minX...layout.clearArea.maxX).contains(layout.canvasX(ofSplit: 0.5)))
+    #expect(near(layout.canvasX(ofSplit: layout.splitXInView(0.5)), layout.clearArea.midX))
+    let visible = layout.splitX(draggedTo: 600)
+    #expect(layout.splitXInView(visible) == visible)
 }
 
 @Test func tinyCanvasDoesNotDivideByZero() {

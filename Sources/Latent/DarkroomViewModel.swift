@@ -499,6 +499,7 @@ final class DarkroomViewModel {
     /// Canvas area not covered by the toolbar or panels, in points.
     var viewportSize: CGSize = CGSize(width: 900, height: 650)
     var compareMode: CompareMode = .after
+    /// Split divider position as a fraction of the photo's width.
     var splitX: Float = 0.5
 
     // Grain Microscope state

@@ -25,7 +25,7 @@ Every phase: `swift build`, `swift test`, bundle, screenshots.
 - **G0 Build fix.** Package and Info.plist minimum 26; `bundle-app.sh` fails if the stamped SDK is below 26; README.
 - **G1 Full-window canvas.** The Metal view fills the window behind the chrome; Fit centres the photo in the clear area.
   The mapping (fit, zoom, pan, split, reticle, clicks) is `FilmSimCore/ViewportLayout`, unit-tested; zero insets must equal
-  the old behaviour. The split position is a fraction of the clear area, so the divider can't get lost under a panel.
+  the old behaviour. The split position was first a fraction of the clear area; since changed to a fraction of the photo, so it moves with it.
 - **G2 Sidebar, inspector, toolbar.** Remove painted backgrounds; `.inspector` with a persisted toggle; toolbar groups;
   system `.glassProminent` Develop; Light Table header padding.
 - **G3 Floating panels.** `glassEffect` for the strip tray, histogram, microscope, capsules. Section cards stay plain fills

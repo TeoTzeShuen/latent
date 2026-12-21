@@ -203,6 +203,8 @@ final class MetalCanvasNSView: NSView {
             (self.nearestFilter != nearestFilter) ||
             (self.insets != insets)
 
+        let splitTurnedOn = compareMode == .split && self.compareMode != .split
+
         let reticleChanged =
             (self.afterTexture !== afterTexture) ||
             (self.transform != transform) ||
@@ -224,6 +226,13 @@ final class MetalCanvasNSView: NSView {
         self.microscopeActive = microscopeActive
         self.microscopeCenter = microscopeCenter
         self.microscopeFovFraction = microscopeFovFraction
+
+        // Zoomed in, the divider may be off screen; start it where it can be seen and grabbed.
+        if splitTurnedOn, let inView = currentLayout?.splitXInView(splitX), inView != splitX {
+            self.splitX = inView
+            // Asynchronous so SwiftUI state isn't mutated during its view update.
+            DispatchQueue.main.async { [weak self] in self?.onSplitXChange?(inView) }
+        }
 
         if renderChanged {
             needsRedraw()
@@ -404,7 +413,7 @@ final class MetalCanvasNSView: NSView {
         switch activeDrag {
         case .split:
             guard let layout = currentLayout else { return }
-            let nx = clamp(layout.splitX(at: pt.x), 0.02, 0.98)
+            let nx = layout.splitX(draggedTo: pt.x)
             splitX = nx
             needsRedraw()
             onSplitXChange?(nx)

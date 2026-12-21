@@ -87,14 +87,29 @@ public struct ViewportLayout: Equatable, Sendable {
         return simd_clamp(next, SIMD2<Float>(repeating: -0.5), SIMD2<Float>(repeating: 0.5))
     }
 
-    // MARK: - Split divider (a fraction of the clear area, so it can't get lost under a panel)
-
-    public func splitX(at canvasX: CGFloat) -> Float {
-        Float((canvasX - clearArea.minX) / clearArea.width)
-    }
+    // MARK: - Split divider (a fraction of the photo's width, so it moves with the photo)
 
     public func canvasX(ofSplit splitX: Float) -> CGFloat {
-        clearArea.minX + CGFloat(splitX) * clearArea.width
+        imageFrame.minX + CGFloat(splitX) * imageFrame.width
+    }
+
+    /// The part of the photo's width that is on screen and not under a panel.
+    private var visibleImageX: ClosedRange<CGFloat> {
+        let lower = max(imageFrame.minX, clearArea.minX)
+        return lower...max(lower, min(imageFrame.maxX, clearArea.maxX))
+    }
+
+    /// Split position for a divider dragged to `canvasX`; it stops at the edges of the visible photo.
+    public func splitX(draggedTo canvasX: CGFloat) -> Float {
+        let x = min(max(canvasX, visibleImageX.lowerBound), visibleImageX.upperBound)
+        return Float((x - imageFrame.minX) / imageFrame.width)
+    }
+
+    /// `splitX` if the divider is visible there, otherwise the middle of the visible photo.
+    public func splitXInView(_ splitX: Float) -> Float {
+        let visible = visibleImageX
+        if visible.contains(canvasX(ofSplit: splitX)) { return splitX }
+        return self.splitX(draggedTo: (visible.lowerBound + visible.upperBound) / 2)
     }
 
     // MARK: - DisplayBlit.metal uniforms
