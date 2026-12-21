@@ -82,6 +82,9 @@ if [[ ! -d "$RESOURCES_DIR/$CORE_BUNDLE" ]]; then
     exit 1
 fi
 
+# The layered Liquid Glass icon, compiled by scripts/make_icon.py and committed so this script needs no Xcode.
+cp "Assets/Assets.car" "$RESOURCES_DIR/Assets.car"
+
 # Copy AppIcon.icns (or generate from AppIcon.png if only PNG is present).
 ICON_ICNS="Sources/Latent/Resources/AppIcon.icns"
 ICON_PNG="Sources/Latent/Resources/AppIcon.png"
@@ -112,6 +115,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
     <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>

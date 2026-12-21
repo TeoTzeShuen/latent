@@ -51,5 +51,5 @@ Every phase: `swift build`, `swift test`, bundle, screenshots.
   20.07 ms, p99 30.11 ms.
 - **Reduce Transparency** checked by forcing SwiftUI's environment value in a scratch build (panels turn opaque). **Increase
   Contrast was not tested**: it is a system-wide setting.
-- **Not done:** layered app icon (dark/tinted variants). Xcode is now installed, so `actool` is available; an asset catalog
-  would also allow an amber app accent for the Light Table selection.
+- **Layered app icon:** done afterwards with `scripts/make_icon.py` (`Assets/AppIcon.icon`, compiled `Assets/Assets.car`).
+- **Not done:** an amber app accent for the Light Table selection, which that asset catalog would allow.

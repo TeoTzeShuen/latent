@@ -21,7 +21,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        applyCustomIconIfPresent()
+        applyIconIfUnbundled()
         NSApp.activate(ignoringOtherApps: true)
         drainPendingOpenURLs()
     }
@@ -42,37 +42,13 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    /// Loads the bundled `AppIcon.icns` or `AppIcon.png`, falling back to local workspace paths if present.
-    private func applyCustomIconIfPresent() {
-        let bundledCandidates: [URL?] = [
-            Bundle.module.url(forResource: "AppIcon", withExtension: "icns", subdirectory: "Resources"),
-            Bundle.module.url(forResource: "AppIcon", withExtension: "png", subdirectory: "Resources"),
-            Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-            Bundle.main.url(forResource: "AppIcon", withExtension: "png")
-        ]
-        for case let url? in bundledCandidates {
-            if let img = NSImage(contentsOf: url) {
-                NSApp.applicationIconImage = img
-                return
-            }
-        }
-
-        let fm = FileManager.default
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-        let candidates: [URL] = [
-            cwd.appendingPathComponent("AppIcon.icns"),
-            cwd.appendingPathComponent("AppIcon.png"),
-            cwd.appendingPathComponent("Assets/AppIcon.icns"),
-            cwd.appendingPathComponent("Assets/AppIcon.png"),
-            cwd.appendingPathComponent("Sources/Latent/Resources/AppIcon.icns"),
-            cwd.appendingPathComponent("Sources/Latent/Resources/AppIcon.png")
-        ]
-        for url in candidates where fm.fileExists(atPath: url.path) {
-            if let img = NSImage(contentsOf: url) {
-                NSApp.applicationIconImage = img
-                return
-            }
-        }
+    /// A bare `swift run` binary has no icon of its own. Never set one in the .app: it would replace the Liquid Glass icon
+    /// (Assets.car) with a flat picture that ignores the dark, clear and tinted styles.
+    private func applyIconIfUnbundled() {
+        guard Bundle.main.bundleURL.pathExtension != "app",
+              let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png", subdirectory: "Resources"),
+              let image = NSImage(contentsOf: url) else { return }
+        NSApp.applicationIconImage = image
     }
 }
 

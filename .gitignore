@@ -10,6 +10,7 @@ dist/
 out/
 samples/
 icon/
+docs/specs/app-icon/
 Packs/Generated/
 HANDOFF.md
 TODO.md

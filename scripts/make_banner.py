@@ -1,34 +1,39 @@
 #!/usr/bin/env python3
-"""Build the animated README banner: "Latent" wordmark + app icon, with a photon
-glow that travels down the amber ray and splits along the Br and e- arrows.
+"""Build the animated README banner: "Latent" wordmark + app icon. A photon flies in, hits the
+middle silver halide crystal and exposes it: the crystal flashes and turns amber.
 
-Writes docs/images/banner_dark.webp and banner_light.webp (animated WebP, 2x scale).
-Requires Python 3 + NumPy + Pillow, and macOS for the SF Pro system font.
+Writes banner_dark.webp and banner_light.webp (animated WebP, 2x scale) to docs/images, or to the given folder.
+Requires Python 3 + NumPy + Pillow + Shapely, full Xcode (Icon Composer's ictool renders the icon),
+and macOS for the SF Pro system font.
 
-    python3 scripts/make_banner.py
+    python3 scripts/make_banner.py [out-dir]
 """
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import make_icon
+
 ROOT = Path(__file__).resolve().parent.parent
-ICON = ROOT / 'Sources/Latent/Resources/AppIcon.png'
-OUT = ROOT / 'docs/images'
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'docs/images'
 FONT = '/System/Library/Fonts/SFNS.ttf'
 S = 2                      # retina scale; the README displays it at half size
-ICON_PX = 150 * S
+ICON_PX = 128 * S
 TEXT_PX = 104 * S
-GAP = 26 * S
+GAP = 38 * S
 PAD = 16 * S
 FPS = 20
-SECONDS = 4.0
+SECONDS = 5.0
 
-# Glow paths in 1024-px icon coordinates: photon ray, then the e- and Br arrows.
-RAY = [(815, 192), (490, 518)]
-ELECTRON = [(490, 522), (522, 698)]
-BROMINE = [(470, 540), (442, 557), (179, 410)]
-GLOW_RGB = np.array([1.0, 0.86, 0.6], np.float32)
+# Timeline (s). Frame 0 is the finished icon, so a paused or still banner looks right.
+FADE = (1.0, 1.6)          # amber drains back to silver
+FLIGHT = (2.0, 2.6)        # photon crosses the icon
+HIT = 2.6                  # flash, then amber develops outwards from the point of impact
+DEVELOP = 0.7
+GLOW_RGB = np.array([1.0, 0.80, 0.45], np.float32)
 
 
 def smooth(x):
@@ -36,50 +41,45 @@ def smooth(x):
     return x * x * (3 - 2 * x)
 
 
-icon = Image.open(ICON).convert('RGBA').resize((ICON_PX, ICON_PX), Image.LANCZOS)
-a = np.asarray(icon).astype(np.float32) / 255
-rgb, alpha = a[..., :3], a[..., 3:]
-line_mask = smooth((rgb.mean(-1, keepdims=True) - 0.30) / 0.35)   # white + amber strokes
+def render_icon(tmp, colours):
+    """The icon as macOS draws it, with the middle crystal in the given colours."""
+    png = make_icon.render(make_icon.write_icon(Path(tmp) / 'AppIcon.icon', colours), f'{tmp}/icon.png')
+    im = Image.open(png).convert('RGBA').resize((ICON_PX, ICON_PX), Image.LANCZOS)
+    return np.asarray(im).astype(np.float32) / 255
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    exposed = render_icon(tmp, make_icon.AMBER)
+    silver = render_icon(tmp, make_icon.SILVER)
+
+alpha = exposed[..., 3:]
 K = ICON_PX / 1024
-yy, xx = np.mgrid[0:ICON_PX, 0:ICON_PX].astype(np.float32)
-
-
-def along(path, f):
-    """Point at fraction f of the way along a polyline."""
-    pts = np.array(path, np.float32) * K
-    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-    d = np.clip(f, 0, 1) * seg.sum()
-    for p0, p1, length in zip(pts[:-1], pts[1:], seg):
-        if d <= length:
-            return p0 + (p1 - p0) * (d / length)
-        d -= length
-    return pts[-1]
+yy, xx = (np.mgrid[0:ICON_PX, 0:ICON_PX].astype(np.float32) + 0.5) / K   # 1024-px icon coordinates
+START, IMPACT = np.array([1010.0, 14.0]), np.array([540.0, 484.0])
+dist = np.hypot(xx - IMPACT[0], yy - IMPACT[1])
 
 
 def spot(p, sigma, amp):
-    return amp * np.exp(-((xx - p[0]) ** 2 + (yy - p[1]) ** 2) / (2 * (sigma * K) ** 2))
-
-
-def comet(path, f, amp):
-    """Glow head plus a short fading tail behind it."""
-    g = np.zeros_like(xx)
-    for k, back in enumerate((0, 0.04, 0.08, 0.12)):
-        if f - back >= 0:
-            g += spot(along(path, f - back), 22, amp * (1 - 0.25 * k))
-    return g
+    return amp * np.exp(-((xx - p[0]) ** 2 + (yy - p[1]) ** 2) / (2 * sigma ** 2))
 
 
 def icon_frame(t):
+    if t < HIT:
+        m = np.full_like(xx, 1 - smooth((t - FADE[0]) / (FADE[1] - FADE[0])))
+    else:
+        front = 340 * smooth((t - HIT) / DEVELOP)          # radius the amber has reached
+        m = smooth((front - dist) / 90 + 0.5) if t < HIT + DEVELOP else np.ones_like(xx)
+    out = silver[..., :3] * (1 - m[..., None]) + exposed[..., :3] * m[..., None]
     g = np.zeros_like(xx)
-    if 0.3 <= t <= 1.15:                                   # photon travels down the ray
-        g += comet(RAY, smooth((t - 0.3) / 0.8), 1.0)
-    if 1.05 <= t <= 1.6:                                   # absorption flash at the crystal
-        g += spot(along(RAY, 1), 40, 0.9 * np.sin(np.pi * (t - 1.05) / 0.55))
-    if 1.25 <= t <= 2.2:                                   # split into e- and Br, fade at tips
-        f = smooth((t - 1.25) / 0.85)
-        fade = 1 - smooth((t - 1.9) / 0.3)
-        g += comet(ELECTRON, f, 1.3 * fade) + comet(BROMINE, f, 1.3 * fade)
-    out = rgb + GLOW_RGB * g[..., None] * (0.75 * line_mask + 0.22)   # brighten strokes + bloom
+    if FLIGHT[0] <= t <= FLIGHT[1]:
+        f = (t - FLIGHT[0]) / (FLIGHT[1] - FLIGHT[0])
+        for k in range(14):                                # bright head, tapering tail
+            if f - k * 0.02 >= 0:
+                g = np.maximum(g, spot(START + (IMPACT - START) * (f - k * 0.02), 24 - k, 1.6 * (1 - k / 14)))
+    if t >= HIT:
+        g += spot(IMPACT, 60 + 260 * (t - HIT), 1.1 * np.exp(-(t - HIT) / 0.22))
+    g = g[..., None]
+    out = out * (1 - np.clip(g, 0, 1)) + np.clip(g, 0, 1) * (GLOW_RGB + (1 - GLOW_RGB) * np.clip(g - 0.7, 0, 1))
     o = np.concatenate([np.clip(out, 0, 1), alpha], -1)
     return Image.fromarray((o * 255).astype(np.uint8), 'RGBA')
 

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner_dark.webp">
-    <img src="docs/images/banner_light.webp" alt="Latent" width="503">
+    <img src="docs/images/banner_light.webp" alt="Latent" width="493">
   </picture>
 </p>
 

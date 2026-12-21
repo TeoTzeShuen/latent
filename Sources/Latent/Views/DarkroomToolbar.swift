@@ -73,6 +73,9 @@ struct DarkroomToolbar: ToolbarContent {
             developButton
         }
 
+        // Without this, macOS merges Develop into the inspector button's glass whenever it is disabled or shows Cancel.
+        ToolbarSpacer(.fixed, placement: .primaryAction)
+
         ToolbarItem(placement: .primaryAction) {
             Button {
                 model.showInspector.toggle()
@@ -167,13 +170,17 @@ struct DarkroomToolbar: ToolbarContent {
             } label: {
                 Label("Develop", systemImage: "sparkles")
                     .labelStyle(.titleAndIcon)
-                    .foregroundStyle(.black.opacity(0.85))
+                    .foregroundStyle(canDevelop ? AnyShapeStyle(.black.opacity(0.85)) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.glassProminent)
             .tint(DarkroomTheme.amber)
             .help("Develop the full-resolution crystal render (⌘D)")
-            .disabled(model.isLoadingFrame || model.activeFrameID == nil)
+            .disabled(!canDevelop)
         }
+    }
+
+    private var canDevelop: Bool {
+        !model.isLoadingFrame && model.activeFrameID != nil
     }
 
     // MARK: - Bindings onto model actions
