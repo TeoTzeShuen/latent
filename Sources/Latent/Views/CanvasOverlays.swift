@@ -19,7 +19,7 @@ struct CanvasProgressCapsules: View {
                         model.warningNotice = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DarkroomTheme.secondaryText)
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss")
@@ -57,7 +57,7 @@ struct CanvasProgressCapsules: View {
                         model.statusNotice = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DarkroomTheme.secondaryText)
                     }
                     .buttonStyle(.borderless)
                     .help("Dismiss")
@@ -91,12 +91,12 @@ struct CanvasProgressCapsules: View {
             if showPercent {
                 Text("\(Int(fraction * 100))%")
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DarkroomTheme.secondaryText)
                     .frame(width: 34, alignment: .trailing)
             }
             Button(action: cancel) {
                 Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DarkroomTheme.secondaryText)
             }
             .buttonStyle(.borderless)
             .help(cancelHelp)
@@ -116,7 +116,7 @@ struct RenderInfoOverlay: View {
             Text(parts.joined(separator: "  ·  "))
                 .font(.system(size: 11))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DarkroomTheme.secondaryText)
                 .floatingCapsule()
         }
     }
@@ -145,9 +145,10 @@ extension View {
             .floatingBackground(Capsule())
     }
 
-    /// Liquid Glass for panels over the canvas; it bends and picks up the photo behind it.
+    /// Liquid Glass for panels over the canvas; it bends and picks up the photo behind it. The slight dark tint keeps
+    /// small text readable over a bright sky.
     func floatingBackground<S: InsettableShape>(_ shape: S) -> some View {
-        glassEffect(.regular, in: shape)
+        glassEffect(.regular.tint(.black.opacity(0.3)), in: shape)
     }
 }
 

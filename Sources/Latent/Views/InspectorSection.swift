@@ -134,8 +134,6 @@ enum StockGroup: Int, CaseIterable, Comparable, Sendable {
 // MARK: - Shared inspector components
 
 enum InspectorStyle {
-    static let panelBg = Color(white: 0.165)
-    static let cardBg = Color(white: 0.20)
     static let labelFont = Font.system(size: 11.5)
     static let valueFont = Font.system(size: 11.5).monospacedDigit()
 }
@@ -166,8 +164,9 @@ struct InspectorSectionCard<Content: View>: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
-        // A plain translucent fill: the inspector itself is glass, and glass should not sit on glass.
-        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 14))
+        // A plain fill: the inspector itself is glass, and glass should not sit on glass. Darkening rather than
+        // lightening keeps small text readable when a bright photo shows through.
+        .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var header: some View {

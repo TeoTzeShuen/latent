@@ -68,13 +68,13 @@ struct InspectorSidebar: View {
                     if let stock = model.activeStock {
                         Text("ISO \(stock.iso)")
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DarkroomTheme.secondaryText)
                             .fixedSize()
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DarkroomTheme.secondaryText)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 30)
@@ -93,7 +93,7 @@ struct InspectorSidebar: View {
                         .foregroundStyle(DarkroomTheme.amber)
                     Text("\(model.addonWarnings.count) add-on issue\(model.addonWarnings.count == 1 ? "" : "s"): \(firstWarn.fileName) — \(firstWarn.message)")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DarkroomTheme.secondaryText)
                         .lineLimit(3)
                 }
                 .padding(.horizontal, 2)
@@ -253,7 +253,7 @@ struct InspectorSidebar: View {
                         if let peak = model.activeMetadata.peakLinearValue {
                             Text(String(format: "Peak %.2f (%.1f EV)", peak, log2(max(peak, 0.01) / 0.18)))
                                 .font(InspectorStyle.valueFont)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DarkroomTheme.secondaryText)
                         }
                         Spacer()
                     }
@@ -283,7 +283,7 @@ struct InspectorSidebar: View {
                         let duvStr = model.activeMetadata.asShotDuv.map { String(format: " · Δuv %+.4f", $0) } ?? ""
                         Text("Ambient \(Int(cct.rounded())) K\(duvStr)")
                             .font(InspectorStyle.valueFont)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DarkroomTheme.secondaryText)
                             .lineLimit(1)
                         Spacer()
                         if model.decodeMode != .physicalAmbient {
@@ -474,7 +474,7 @@ struct InspectorSidebar: View {
                 HStack(spacing: 6) {
                     Text("#\(model.seed)")
                         .font(InspectorStyle.valueFont)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DarkroomTheme.secondaryText)
                     Button {
                         model.randomizeSeed()
                     } label: {

@@ -106,6 +106,7 @@ and the 3D window compared with `docs/specs/ui-overhaul/baseline/`, and a hand-t
 - **Phase 2 moved the stock list out early.** The Film Stock card list left the inspector in Phase 2 (the stock menu replaced
   it), not Phase 3; its context actions went to the inspector's "…" footer and later to the strip's context menus. The
   inspector's Recipes section was removed in Phase 3 (strip + toolbar "…" menu cover it).
+- **Superseded in part by `liquid-glass.md`** (minimum macOS 26, docked inspector, system Develop button, glass panels).
 - **Develop pill** uses a custom `ButtonStyle`: the macOS 26+ toolbar restyles `.borderedProminent` / `.glassProminent` into a
   plain glass button.
 - **No RAW / passthrough strip group:** `passthrough` is a CLI stock, not an installed one; the Before toggle shows the scan.

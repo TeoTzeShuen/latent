@@ -23,7 +23,7 @@ struct SliderRow: View {
                 Spacer()
                 Text(valueText)
                     .font(InspectorStyle.valueFont)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DarkroomTheme.secondaryText)
             }
             LatentSlider(
                 value: $value,

@@ -42,7 +42,7 @@ struct LightTableSidebar: View {
                         .foregroundStyle(.tertiary)
                     Text("Drop RAW files here")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DarkroomTheme.secondaryText)
                     Button("Open RAW…") { model.presentOpenPanel() }
                         .controlSize(.small)
                 }
@@ -136,7 +136,7 @@ private struct LightTableRow: View {
                 Text(subtitle)
                     .font(.system(size: 10.5))
                     .monospacedDigit()
-                    .foregroundStyle(frame.isOffline ? AnyShapeStyle(Color.red.opacity(0.85)) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(frame.isOffline ? AnyShapeStyle(Color.red.opacity(0.85)) : AnyShapeStyle(DarkroomTheme.secondaryText))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -157,7 +157,7 @@ private struct LightTableRow: View {
                 Color(white: 0.2)
                 Image(systemName: frame.sourceURL == nil ? "checkerboard.rectangle" : "camera.aperture")
                     .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DarkroomTheme.secondaryText)
             }
         }
     }

@@ -118,7 +118,7 @@ struct FilmStripView: View {
         // Hug the thumbnails when they fit, scroll when they don't.
         .frame(maxWidth: contentWidth)
         .clipShape(Self.trayShape)
-        .glassEffect(.regular, in: Self.trayShape)
+        .floatingBackground(Self.trayShape)
         .padding(10)
         .frame(maxWidth: .infinity)
     }

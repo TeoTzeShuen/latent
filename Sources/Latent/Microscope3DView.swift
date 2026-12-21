@@ -1188,7 +1188,7 @@ struct Microscope3DWindowView: View {
             if model.cutawayHintVisible {
                 Text("Drag to orbit · Scroll to zoom · Double-click to reset")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DarkroomTheme.secondaryText)
                     .floatingCapsule()
                     .padding(.bottom, 14)
                     .allowsHitTesting(false)
@@ -1332,7 +1332,7 @@ private struct CutawayInspector: View {
     private func statRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DarkroomTheme.secondaryText)
             Spacer()
             Text(value)
                 .monospacedDigit()
@@ -1388,7 +1388,7 @@ private struct CutawayFrameLocator: View {
                         .monospacedDigit()
                 }
                 .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DarkroomTheme.secondaryText)
             }
             .frame(width: 168)
             .padding(8)

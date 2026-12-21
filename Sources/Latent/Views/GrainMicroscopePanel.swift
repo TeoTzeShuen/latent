@@ -41,11 +41,11 @@ struct GrainMicroscopePanel: View {
             }
             .font(.system(size: 10.5))
             .monospacedDigit()
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DarkroomTheme.secondaryText)
 
             Text("Click or drag on the photo to move the reticle. Hold Option to pan while zoomed.")
                 .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DarkroomTheme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
