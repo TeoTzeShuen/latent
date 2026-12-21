@@ -1351,11 +1351,11 @@ private struct CutawayFrameLocator: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
-        if let id = model.activeFrameID, let thumb = model.thumbnails[id], thumb.size.height > 0 {
+        if let id = model.activeFrameID, let thumb = model.thumbnails.image(id) {
             VStack(alignment: .leading, spacing: 5) {
                 GeometryReader { geo in
                     ZStack(alignment: .topLeading) {
-                        Image(nsImage: thumb)
+                        Image(decorative: thumb, scale: 1)
                             .resizable()
                             .frame(width: geo.size.width, height: geo.size.height)
                         Rectangle()
@@ -1378,7 +1378,7 @@ private struct CutawayFrameLocator: View {
                             }
                     )
                 }
-                .aspectRatio(thumb.size.width / thumb.size.height, contentMode: .fit)
+                .aspectRatio(CGFloat(thumb.width) / CGFloat(thumb.height), contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 HStack {

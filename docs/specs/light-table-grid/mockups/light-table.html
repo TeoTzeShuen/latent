@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Latent: Light Table grid mockup</title>
+<style>
+:root{--side:#1d2125;--canvas:#161617;--cell:#202123;--cellsel:#3a3c40;--tx:#f2f2f5;--tx2:rgba(255,255,255,.72);--tx3:rgba(255,255,255,.45);--sep:rgba(255,255,255,.08);--ctl:rgba(255,255,255,.09);--ctl2:rgba(255,255,255,.16);--amber:#f2ab40;--amberFill:#ad7314;--red:#ff6b5a;--cell-w:172px}
+*{box-sizing:border-box}
+body{margin:0;background:#0b0b0c;color:var(--tx);font:12px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;-webkit-font-smoothing:antialiased;display:grid;place-items:center;min-height:100vh;user-select:none}
+button,select,input{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;display:block}
+.win{width:1460px;height:920px;border-radius:14px;overflow:hidden;display:flex;background:var(--canvas);box-shadow:0 0 0 1px #000,0 0 0 2px rgba(255,255,255,.1);position:relative}
+.num{font-variant-numeric:tabular-nums}
+/* sidebar */
+.side{width:236px;background:linear-gradient(160deg,#20252a,#1b1e22 60%,#1d2028);border-right:1px solid var(--sep);display:flex;flex-direction:column;flex:none}
+.side .top{height:52px;display:flex;align-items:center;padding:0 8px 0 20px;gap:8px;flex:none}
+.side .top i{width:12px;height:12px;border-radius:50%}
+.pill{height:34px;border-radius:17px;background:var(--ctl);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18);display:flex;align-items:center;padding:0 4px;flex:none}
+.pill.r{width:34px;justify-content:center;padding:0}
+.ib{width:32px;height:28px;border-radius:14px;display:grid;place-items:center}
+.ib.on{background:var(--amberFill)}
+.ib:disabled{opacity:.35}
+.scroll{overflow:auto;flex:1;scrollbar-width:none}
+.scroll::-webkit-scrollbar{display:none}
+.side h6{margin:14px 16px 4px;font-size:11px;font-weight:600;color:var(--tx3);display:flex;justify-content:space-between}
+.src{display:flex;align-items:center;gap:8px;margin:1px 10px;padding:0 8px;height:28px;border-radius:7px;width:216px;text-align:left}
+.src.on{background:rgba(255,255,255,.14)}
+.src span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.src em{font-style:normal;color:var(--tx3)}
+.src svg{color:var(--tx2);flex:none}.src.warn em,.src.warn svg{color:var(--red)}
+.src.drop{box-shadow:inset 0 0 0 1.5px var(--amber)}
+.foot{height:40px;display:flex;align-items:center;padding:0 14px;color:var(--tx2);gap:8px}
+.row{display:flex;gap:9px;align-items:center;margin:1px 10px;padding:5px 7px;border-radius:8px;width:216px;text-align:left}
+.row.on{background:rgba(255,255,255,.14)}.row img{width:46px;height:34px;object-fit:cover;border-radius:4px}
+.row b{font-weight:500;display:block}.row small{color:var(--tx2);font-size:10.5px}
+/* main */
+.right{flex:1;display:flex;flex-direction:column;min-width:0}
+.tb{height:52px;display:flex;align-items:center;gap:8px;padding:0 10px;background:linear-gradient(#1f2225,#1b1c1e);border-bottom:1px solid var(--sep);flex:none}
+.tabs{display:flex;padding:3px}
+.tabs button{height:28px;padding:0 14px;border-radius:14px;font-weight:600;color:var(--tx2)}
+.tabs button.on{background:var(--amberFill);color:#fff}
+.ttl{margin-left:6px;line-height:1.2;white-space:nowrap;min-width:0;overflow:hidden}.ttl b{font-size:13px;display:block}.ttl small{font-size:11px;color:var(--tx2)}
+.sp{flex:1}
+.size{gap:8px;padding:0 12px;color:var(--tx2)}
+input[type=range]{-webkit-appearance:none;appearance:none;height:3px;border-radius:2px;background:var(--ctl2);width:86px;margin:0}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:17px;height:12px;border-radius:6px;background:#fff}
+.search{width:170px;padding:0 10px;gap:6px;color:var(--tx3)}.search input{background:none;border:0;outline:0;width:100%;color:var(--tx)}
+.dev{background:var(--amber);color:#1a1205;font-weight:600;padding:0 16px;gap:6px}
+.body{flex:1;display:flex;min-height:0}
+.mid{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
+.fb{height:40px;display:flex;align-items:center;gap:8px;padding:0 14px;flex:none;border-bottom:1px solid var(--sep)}
+.seg{display:flex;background:var(--ctl);border-radius:7px;height:26px;padding:2px}
+.seg button{padding:0 8px;border-radius:5px;color:var(--tx2);display:flex;align-items:center;gap:5px;white-space:nowrap}
+.seg button.on{background:var(--amberFill);color:#fff}
+.seg svg{width:13px;height:13px}
+.stars button{padding:0 2px;font-size:13px;color:rgba(255,255,255,.28)}.stars button.on{background:none;color:var(--amber)}
+.sel{appearance:none;-webkit-appearance:none;background:var(--ctl) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14' fill='none' stroke='%23bbb' stroke-width='1.4'%3E%3Cpath d='M2 5l3-3 3 3M2 9l3 3 3-3'/%3E%3C/svg%3E") no-repeat right 7px center/8px;border:0;border-radius:7px;height:26px;padding:0 22px 0 9px}
+.sel.on{background-color:var(--amberFill)}
+.link{color:var(--amber)}
+.grid{flex:1;overflow:auto;scroll-padding:48px 0 150px;padding:0 14px 128px;scrollbar-width:none}.grid::-webkit-scrollbar{display:none}
+.day{display:flex;gap:8px;align-items:baseline;padding:14px 4px 8px;font-weight:600;font-size:13px;position:sticky;top:0;background:var(--canvas);z-index:2}.day small{color:var(--tx3);font-weight:400;font-size:11.5px}
+.cells{display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--cell-w),1fr));gap:8px}
+.cell{background:var(--cell);border-radius:9px;padding:8px 8px 6px;position:relative;display:flex;flex-direction:column;gap:6px;min-width:0}
+.cell .im{aspect-ratio:1;display:grid;place-items:center;min-height:0;position:relative}
+.cell .im img{max-width:100%;max-height:100%;position:absolute;inset:0;margin:auto;display:block}
+.cell.sel1{background:var(--cellsel)}.cell.foc{box-shadow:inset 0 0 0 2.5px var(--amber)}
+.cell.rej .im img{opacity:.3}
+.meta{display:flex;align-items:center;gap:5px;height:17px;min-width:0}
+.meta .nm{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:var(--tx2)}
+.chip{font-size:9px;font-weight:700;border-radius:3.5px;padding:1px 4px;color:#15100a;flex:none}
+.r2{display:flex;justify-content:space-between;height:15px;align-items:center;font-size:11px;letter-spacing:1px;color:var(--amber)}
+.r2 .none{color:rgba(255,255,255,.16)}
+.flag{position:absolute;top:7px;left:7px;width:20px;height:20px;border-radius:6px;background:rgba(0,0,0,.62);display:grid;place-items:center;z-index:1}.flag svg{width:12px;height:12px}
+.flag.x{color:var(--red)}
+.stale{position:absolute;right:7px;top:7px;width:16px;height:16px;border-radius:50%;border:2px solid var(--ctl2);border-top-color:var(--amber);animation:s 1s linear infinite;z-index:1}@keyframes s{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){.stale{animation:none}}
+.glass{background:rgba(38,39,42,.82);backdrop-filter:blur(22px);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2),0 8px 26px rgba(0,0,0,.45)}
+.strip{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);border-radius:16px;padding:8px;z-index:5}
+.strip .cap{display:flex;justify-content:space-between;padding:0 3px 6px;color:var(--tx2);font-size:11px;gap:20px}
+.strip .g{display:flex;gap:8px}.grp{display:flex;border-radius:8px;overflow:hidden;height:66px}
+.tag{width:24px;writing-mode:vertical-rl;transform:rotate(180deg);display:grid;place-items:center;font-weight:700;font-size:10px;color:#15100a;letter-spacing:.05em}
+.th{width:92px;height:66px;position:relative}.th img{width:100%;height:100%;object-fit:cover;display:block}
+.th span{position:absolute;left:0;right:0;bottom:0;padding:12px 5px 3px;font-size:10px;font-weight:600;text-align:left;background:linear-gradient(transparent,rgba(0,0,0,.78));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.th.on::after{content:"";position:absolute;inset:0;box-shadow:inset 0 0 0 2.5px var(--amber)}
+.toast{position:absolute;bottom:132px;left:50%;transform:translateX(-50%);height:32px;border-radius:16px;padding:0 6px 0 14px;display:flex;align-items:center;gap:10px;white-space:nowrap;z-index:6}
+.toast button{height:22px;border-radius:11px;padding:0 10px;background:var(--ctl2);font-weight:600}
+.empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:var(--tx2)}
+.empty b{display:block;font-size:15px;color:var(--tx);margin-bottom:4px}
+.empty .z{border:2px dashed rgba(255,255,255,.18);border-radius:16px;padding:44px 70px}
+.btn{height:26px;border-radius:7px;background:var(--ctl2);padding:0 12px;font-weight:500}
+.btn.w{width:100%}.btn:disabled{opacity:.4}
+/* loupe */
+.lp{flex:1;display:flex;gap:10px;padding:16px 16px 74px;min-height:0}
+.lp figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;gap:7px;border-radius:9px;padding:8px}
+.lp figure.multi{justify-content:center}.lp .multi .ph{flex:none}.lp .multi img{position:static;height:auto;max-height:700px;display:block}.lp .multi.foc img{box-shadow:0 0 0 3px var(--amber)}
+.lp .ph{flex:1;min-height:0;position:relative}.lp img{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;height:100%;object-fit:contain;width:100%}
+.lp .rej img{opacity:.3}
+.lp figcaption{display:flex;gap:8px;justify-content:center;color:var(--tx2);font-size:11.5px;align-items:center}
+.cull{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);height:44px;border-radius:22px;display:flex;align-items:center;gap:4px;padding:0 8px;z-index:5;white-space:nowrap}
+.cull .k{height:32px;border-radius:16px;padding:0 12px;display:flex;align-items:center;gap:6px;color:var(--tx2)}
+.cull .k.on{background:var(--amberFill);color:#fff}.cull .k.x.on{background:#8e3027}
+.cull .st{font-size:17px;padding:0 2px;color:rgba(255,255,255,.28)}.cull .st.on{color:var(--amber)}
+.cull i{width:1px;height:20px;background:var(--ctl2);margin:0 6px}
+.badge{position:absolute;top:14px;left:16px;border-radius:9px;padding:6px 10px;z-index:4}
+/* inspector */
+.insp{width:300px;border-left:1px solid var(--sep);background:linear-gradient(200deg,#1f2327,#1a1c20);padding:10px;flex:none}
+.sec{background:rgba(0,0,0,.28);border-radius:11px;padding:10px 12px 12px;margin-bottom:9px}
+.sec h5{margin:0 0 9px;font-size:13px;display:flex;justify-content:space-between}.sec h5 small{font-weight:400;color:var(--tx2);font-size:11.5px}
+.kv{display:flex;justify-content:space-between;gap:12px;margin:5px 0}.kv span:first-child{color:var(--tx2)}.kv span:last-child{text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+.prev{display:flex;height:112px;justify-content:center;margin-bottom:9px;position:relative}
+.prev img{height:104px;border-radius:4px;box-shadow:0 0 0 1px rgba(255,255,255,.12),0 3px 10px rgba(0,0,0,.5);margin-left:-52px;background:#222}.prev img:first-child{margin-left:0}
+.step{display:flex;gap:4px;align-items:center}.step button{width:34px;height:24px;border-radius:6px;background:var(--ctl2)}
+.sl{margin:10px 0}.sl .t{height:3px;border-radius:2px;background:var(--ctl2);margin-top:9px;position:relative}.sl .t i{position:absolute;left:0;top:0;height:3px;background:var(--amber);border-radius:2px}.sl .t u{position:absolute;top:-5px;width:9px;height:14px;margin-left:-4px;border-radius:4.5px;background:#fff}
+.cv{flex:1;position:relative;display:grid;place-items:center;padding:12px 12px 116px;min-height:0}.cv img{max-width:100%;max-height:100%;height:100%;object-fit:contain;min-height:0}
+kbd{font:600 10px/1 -apple-system,sans-serif;background:var(--ctl2);border-radius:4px;padding:3px 5px}
+</style></head><body><div class="win" id="win"></div>
+<script>
+// Demo data. Names, dates and camera details are invented; photos/ is gitignored.
+const S={portra:['Portra 400','CN','#e8823a'],liminal:['Liminal 640T','CN','#e8823a'],trix:['Tri-X 400','BW','#f2f2f2'],vision3:['Vision3 500T','CINE','#59a8e0'],e100:['Ektachrome E100','E-6','#a6db59']};
+const D=[['DSC04418','ARW','Harbour','2026-03-14','20:12',7],['DSC04391','ARW','Harbour','2026-03-14','18:52',7],['IMG_0118','DNG','Harbour','2026-03-14','07:32',4],
+['IMG_0231','DNG','Evenings','2026-04-02','18:49',3],['IMG_0232','DNG','Evenings','2026-04-02','18:49',3],['IMG_0240','DNG','Evenings','2026-04-02','18:55',3],['IMG_0241','DNG','Evenings','2026-04-02','18:55',3],['IMG_0242','DNG','Evenings','2026-04-02','18:55',3],['IMG_0247','DNG','Evenings','2026-04-02','18:58',3],
+['IMG_0302','DNG','Evenings','2026-04-11','18:53',3],['IMG_0303','DNG','Evenings','2026-04-11','18:53',3],['IMG_0306','DNG','Evenings','2026-04-11','18:54',3],['IMG_0311','DNG','Evenings','2026-04-11','19:06',3],['IMG_0312','DNG','Evenings','2026-04-11','19:06',3],['IMG_0313','DNG','Evenings','2026-04-11','19:06',3],['IMG_0318','DNG','Evenings','2026-04-11','19:09',3],['IMG_0319','DNG','Evenings','2026-04-11','19:09',3],['IMG_0325','DNG','Evenings','2026-04-11','19:15',3],['IMG_0326','DNG','Evenings','2026-04-11','19:15',3],['IMG_0327','DNG','Evenings','2026-04-11','19:15',3],['IMG_0355','DNG','Harbour','2026-04-19','16:26',4]];
+const P=D.map((d,i)=>({i,name:d[0]+'.'+d[1],folder:d[2],day:d[3],time:d[4],cam:d[1]=='ARW'?'Sony A7R II':'iPhone 14 Pro',lens:d[1]=='ARW'?'24–70 mm f/2.8':'6.9 mm f/1.8',iso:[1600,250,50][i]||50,flag:0,stars:0,film:null,ev:0}));
+const put=(ids,o)=>ids.forEach(i=>Object.assign(P[i],o));
+put([0],{film:'vision3',stars:4,flag:1});put([1],{film:'portra',stars:5,flag:1});put([2],{film:'trix',stars:3});
+put([3],{flag:1,stars:4});put([4],{flag:-1});put([5],{flag:-1});put([6],{stars:3});put([8],{film:'portra',flag:1,stars:4});
+put([9],{stars:2});put([11],{flag:1,stars:4,film:'e100'});put([12],{flag:1,stars:5});put([14],{flag:-1});put([18],{flag:1,stars:3});put([20],{film:'portra',flag:1,stars:4});
+const ROLLS=[['Harbour print set',[0,1,2,20]],['Evening skies',[3,8,11,12,18]]];
+let last=null,s={tab:'grid',view:'grid',src:'all',sel:new Set(),foc:12,flags:new Set(),stars:0,film:'',cam:'',q:'',sort:'time',size:172,cam0:false,strip:true,insp:true,toast:'',undo:[],empty:false,load:0};
+const I={side:'<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M6 3v10M3.2 5.5h1M3.2 7.5h1"/>',insp:'<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M10 3v10M12 5.5h1M12 7.5h1"/>',all:'<rect x="1.5" y="4" width="10" height="9" rx="1.5"/><path d="M4.5 4V2.5h10V11h-3"/>',last:'<path d="M8 2v7M5 6.5L8 9.5l3-3M2.5 10v3h11v-3"/>',miss:'<path d="M8 2l6.5 11.5h-13zM8 6.5v3.2M8 11.6v.1"/>',roll:'<rect x="2" y="3" width="8" height="10.5" rx="1.5"/><path d="M4.2 3V1.6h3.6V3M10 6h4v6h-4M12 8v2"/>',fold:'<path d="M1.5 4.5a1 1 0 011-1h3.3l1.5 1.7h6.2a1 1 0 011 1V12a1 1 0 01-1 1h-11a1 1 0 01-1-1z"/>',plus:'<path d="M8 3v10M3 8h10"/>',flag:'<path d="M4 14V2.5h8L9.8 5.7 12 9H4"/>',x:'<path d="M4 4l8 8M12 4l-8 8"/>',dot:'<circle cx="8" cy="8" r="4"/>',find:'<circle cx="7" cy="7" r="4.3"/><path d="M10.3 10.3L14 14"/>',more:'<circle cx="8" cy="8" r="6"/><path d="M5.3 8h.1M8 8h.1M10.7 8h.1"/>',strip:'<rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M5.8 4v8M10.2 4v8"/>',bef:'<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M8 3v10M4 6h2M4 8h2M4 10h2"/>',spl:'<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M8 3v10"/>',sm:'<rect x="4" y="4" width="8" height="8" rx="1"/>',lg:'<rect x="2" y="2" width="12" height="12" rx="1.5"/>',scope:'<circle cx="8" cy="8" r="5"/><path d="M8 1v4M8 11v4M1 8h4M11 8h4"/>',cube:'<path d="M8 1.8l5.5 3v6.4L8 14.2l-5.5-3V4.8zM2.5 4.8L8 8l5.5-3.2M8 8v6"/>',hist:'<path d="M3 8a5 5 0 105-5 5 5 0 00-4 2M3.5 2.5V5H6M8 5.5V8l2 1.3"/>',exp:'<path d="M8 10V2M5.5 4.2L8 1.8l2.5 2.4M4.5 7H3v7h10V7h-1.5"/>',spark:'<path d="M7 3l1.3 3.7L12 8l-3.7 1.3L7 13 5.7 9.3 2 8l3.7-1.3zM12.5 2v3M11 3.5h3"/>'};
+const ic=n=>`<svg viewBox="0 0 16 16" aria-hidden="true">${I[n]}</svg>`;
+const img=(p,f)=>`photos/p${String(p.i).padStart(2,'0')}-${f||(s.cam0?'camera':p.film||'liminal')}.jpg`;
+const inSrc=(p,k=s.src)=>k=='all'?true:k=='last'?p.day=='2026-04-19'||p.day=='2026-04-11':k=='miss'?false:k[0]=='r'?ROLLS[+k[1]][1].includes(p.i):p.folder==k.slice(2);
+function list(){let l=P.filter(p=>inSrc(p)&&(!s.flags.size||s.flags.has(p.flag))&&p.stars>=s.stars&&(!s.film||(s.film=='none'?!p.film:p.film==s.film))&&(!s.cam||p.cam==s.cam)&&p.name.toLowerCase().includes(s.q.toLowerCase()));
+ const k={time:p=>p.day+p.time+p.name,name:p=>p.name,stars:p=>9-p.stars+p.day+p.time}[s.sort];return l.sort((a,b)=>k(a)<k(b)?-1:1)}
+const T=()=>[...new Set([...s.sel,s.foc])].filter(i=>list().some(p=>p.i==i));
+const day=d=>new Date(d+'T12:00').toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric'});
+const srcName=()=>s.src=='all'?'All Photos':s.src=='last'?'Last Import':s.src=='miss'?'Missing Files':s.src[0]=='r'?ROLLS[+s.src[1]][0]:s.src.slice(2);
+function act(label,f){const t=T();if(!t.length)return;s.undo.push([label,t.map(i=>({...P[i]}))]);t.forEach(i=>f(P[i]));s.toast=label+(t.length>1?` · ${t.length} photos`:` · ${P[t[0]].name}`)}
+function undo(){const u=s.undo.pop();if(!u)return;u[1].forEach(o=>P[o.i]=o);s.toast='Undid: '+u[0]}
+const star=(n,c,f)=>[1,2,3,4,5].map(i=>`<button class="${c} ${i<=n?'on':''}" data-a="${f}:${i}" aria-label="${i} stars">★</button>`).join('');
+function side(){const n=k=>P.filter(p=>inSrc(p,k)).length;
+ const b=(k,i,t,c='')=>`<button class="src ${s.src==k?'on':''} ${c}" data-a="src:${k}">${ic(i)}<span>${t}</span><em class="num">${n(k)}</em></button>`;
+ const top=`<div class="top"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span class="sp"></span><button class="pill r" aria-label="Sidebar">${ic('side')}</button></div>`;
+ if(s.tab=='dark')return`<aside class="side">${top}<h6><span>${srcName()}${filtered()?' · filtered':''}</span><span class="num">${list().length} frames</span></h6><div class="scroll">${list().map(p=>`<button class="row ${p.i==s.foc?'on':''}" data-a="foc:${p.i}"><img src="${img(p)}" alt=""><span><b>${p.name}</b><small>${S[p.film||'liminal'][0]} ${p.stars?'· '+'★'.repeat(p.stars):''}</small></span></button>`).join('')}</div><div class="foot">${ic('plus')}</div></aside>`;
+ if(s.empty)return`<aside class="side">${top}<h6>Library</h6><button class="src on">${ic('all')}<span>All Photos</span><em>0</em></button><h6>Rolls</h6><h6>Folders</h6><span class="sp"></span><div class="foot">${ic('plus')}</div></aside>`;
+ return`<aside class="side">${top}<div class="scroll"><h6>Library</h6>${b('all','all','All Photos')}${b('last','last','Last Import')}<h6>Rolls</h6>${ROLLS.map((r,i)=>b('r'+i,'roll',r[0])).join('')}<h6>Folders</h6>${['Evenings','Harbour'].map(f=>b('f:'+f,'fold',f)).join('')}</div><div class="foot">${ic('plus')}<span>Add photos, folder or roll</span></div></aside>`}
+const filtered=()=>s.flags.size||s.stars||s.film||s.cam||s.q;
+function bar(){const l=list(),t=T(),tabs=`<div class="pill tabs" role="tablist"><button role="tab" class="${s.tab=='grid'?'on':''}" data-a="tab:grid">Light Table</button><button role="tab" class="${s.tab=='dark'?'on':''}" data-a="tab:dark">Darkroom</button></div>`;
+ if(s.tab=='dark'){const p=P[s.foc];return`<div class="tb">${tabs}<div class="pill"><button class="ib ${s.cam0?'on':''}" data-a="cam" aria-label="Before">${ic('bef')}</button><button class="ib" aria-label="Split">${ic('spl')}</button></div><div class="pill size">−<input type="range" value="0" aria-label="Zoom">+ <span style="color:var(--tx)">Fit</span></div><div class="ttl"><b>${p.name}</b><small>${S[p.film||'liminal'][0]} · Scanner</small></div><span class="sp"></span><div class="pill"><button class="ib" aria-label="Microscope">${ic('scope')}</button><button class="ib" aria-label="Cutaway">${ic('cube')}</button></div><div class="pill"><button class="ib" aria-label="History">${ic('hist')}</button><button class="ib" aria-label="Export">${ic('exp')}</button></div><button class="pill r" aria-label="More">${ic('more')}</button><button class="pill dev">${ic('spark')}Develop</button><button class="pill r" data-a="insp" aria-label="Inspector">${ic('insp')}</button></div>`}
+ return`<div class="tb">${tabs}${s.view=='loupe'?'':`<div class="pill size">${ic('sm')}<input type="range" id="size" min="120" max="330" value="${s.size}" aria-label="Thumbnail size">${ic('lg')}</div>`}<div class="ttl"><b>${s.empty?'Latent':srcName()}</b><small class="num">${s.empty?'':`${l.length} photo${l.length==1?'':'s'}${t.length?` · ${t.length} selected`:''}`}</small></div><span class="sp"></span>${s.load?`<div class="pill" style="padding:0 12px;gap:9px;color:var(--tx2)">Building previews ${s.load} of 21<span style="width:60px;height:4px;border-radius:2px;background:var(--ctl2)"><i style="display:block;height:4px;border-radius:2px;background:var(--amber);width:${s.load/21*100}%"></i></span></div>`:''}<label class="pill search">${ic('find')}<input id="q" placeholder="File name" value="${s.q}"></label>${s.view=='loupe'?'':`<button class="pill r" data-a="strip" aria-label="Film strip" style="${s.strip&&!s.empty?'background:var(--amberFill)':''}">${ic('strip')}</button>`}<button class="pill r" aria-label="More">${ic('more')}</button><button class="pill r" data-a="insp" aria-label="Inspector">${ic('insp')}</button></div>`}
+function fbar(){return`<div class="fb"><div class="seg">${[[1,'flag','Picks'],[0,'dot','Unflagged'],[-1,'x','Rejects']].map(([v,i,t])=>`<button class="${s.flags.has(v)?'on':''}" data-a="ff:${v}">${ic(i)}${t}</button>`).join('')}</div><div class="seg stars" aria-label="Minimum rating">${star(s.stars,'','fs')}</div>
+<select class="sel ${s.film?'on':''}" id="film"><option value="">Any film</option><option value="none">Not edited yet</option>${Object.keys(S).map(k=>`<option value="${k}" ${s.film==k?'selected':''}>${S[k][0]}</option>`).join('')}</select>
+<select class="sel ${s.cam?'on':''}" id="cam"><option value="">Any camera</option>${['Sony A7R II','iPhone 14 Pro'].map(c=>`<option ${s.cam==c?'selected':''}>${c}</option>`).join('')}</select>${filtered()?'<button class="link" data-a="clear">Clear filters</button>':''}<span class="sp"></span>
+<select class="sel" id="sort"><option value="time">Capture time</option><option value="name" ${s.sort=='name'?'selected':''}>File name</option><option value="stars" ${s.sort=='stars'?'selected':''}>Rating</option></select></div>`}
+function cell(p,n){const sel=s.sel.has(p.i),ld=s.load&&n>=s.load;const c=p.film&&S[p.film];
+ return`<div class="cell ${sel?'sel1':''} ${p.i==s.foc?'foc sel1':''} ${p.flag<0?'rej':''}" data-c="${p.i}">${p.flag?`<span class="flag ${p.flag<0?'x':''}">${ic(p.flag>0?'flag':'x')}</span>`:''}${ld&&n==s.load?'<span class="stale"></span>':''}<div class="im">${ld?`<span style="width:75%;height:100%;background:#2a2b2e;border-radius:2px"></span>`:`<img src="${img(p)}" alt="${p.name}" draggable="false">`}</div><div class="meta"><span class="nm">${p.name}</span>${c?`<span class="chip" style="background:${c[2]}">${c[1]}</span>`:''}</div><div class="r2"><span>${'★'.repeat(p.stars)||'<span class="none">· · · · ·</span>'}</span></div></div>`}
+function grid(){const l=list();if(s.empty)return`<div class="mid"><div class="empty"><div class="z"><b>Drop RAW files or a folder here</b>Photos stay where they are. Latent only remembers their location.<br><br><button class="btn">Add Photos…</button></div></div></div>`;
+ let h='',n=0;if(!l.length)h=`<div class="empty"><div><b>No photos match</b>${filtered()?'Clear the filters to see all of '+srcName()+'.':'Drag photos onto this roll to fill it.'}</div></div>`;
+ else if(s.sort=='time'){const g={};l.forEach(p=>(g[p.day]??=[]).push(p));for(const d in g)h+=`<div class="day">${day(d)}<small class="num">${g[d].length} photo${g[d].length>1?'s':''}</small></div><div class="cells">${g[d].map(p=>cell(p,n++)).join('')}</div>`}
+ else h=`<div class="cells" style="padding-top:14px">${l.map(p=>cell(p,n++)).join('')}</div>`;
+ return`<div class="mid">${fbar()}<div class="grid" id="grid">${h}</div>${s.strip&&T().length?strip(T().length):''}${toast()}</div>`}
+const toast=()=>s.toast?`<div class="toast glass" style="${s.view=='loupe'?'bottom:70px':''}">${s.toast}<button data-a="undo">Undo</button></div>`:'';
+function strip(n){const p=P[s.foc],G=[['BW',['trix']],['CN',['liminal','portra']],['CINE',['vision3']],['E-6',['e100']]],same=new Set(T().map(i=>P[i].film));
+ return`<div class="strip glass">${n?`<div class="cap"><span>${n>1?`Apply a film to <b style="color:var(--tx)">${n} photos</b>`:'Apply a film to '+p.name}</span><span>Preview: ${p.name}</span></div>`:''}<div class="g">${G.map(([t,k])=>`<div class="grp"><div class="tag" style="background:${S[k[0]][2]}">${t}</div>${k.map(f=>`<button class="th ${same.size==1&&same.has(f)?'on':''}" data-a="film:${f}"><img src="${img(p,f)}" alt=""><span>${S[f][0]}</span></button>`).join('')}</div>`).join('')}</div></div>`}
+function loupe(){const t=T(),m=t.length>1&&t.length<=4?list().filter(p=>t.includes(p.i)):[P[s.foc]],p=P[s.foc],l=t.length>1?list().filter(q=>t.includes(q.i)):list(),at=l.findIndex(q=>q.i==p.i)+1;
+ return`<div class="mid">${s.cam0?'<div class="badge glass">Before: no film look</div>':''}<div class="lp">${m.map(q=>`<figure class="${m.length>1?'multi':''} ${q.i==s.foc?'foc':''} ${q.flag<0?'rej':''}" data-c="${q.i}"><div class="ph"><img src="${img(q)}" alt="${q.name}"></div>${m.length>1?`<figcaption>${q.flag?ic(q.flag>0?'flag':'x'):''}${q.name}<span style="color:var(--amber)">${'★'.repeat(q.stars)}</span></figcaption>`:''}</figure>`).join('')}</div>
+ <div class="cull glass"><button class="k" data-a="view" aria-label="Back to grid">Grid <kbd>space</kbd></button><i></i><button class="k x ${p.flag<0?'on':''}" data-a="flag1:-1">${ic('x')}Reject <kbd>X</kbd></button><button class="k ${p.flag>0?'on':''}" data-a="flag1:1">${ic('flag')}Pick <kbd>P</kbd></button><i></i>${star(p.stars,'st','star1')}<i></i><span class="num" style="color:var(--tx2);padding:0 8px">${m.length>1?`Comparing ${m.length}`:`${at} of ${l.length}`}</span></div>${toast()}</div>`}
+function insp(){if(!s.insp)return'';const t=T().map(i=>P[i]),p=P[s.foc];
+ if(s.tab=='dark'){const sl=(n,v,x,f)=>`<div class="sl"><div class="kv" style="margin:0"><span style="color:var(--tx)">${n}</span><span>${v}</span></div><div class="t">${f?`<i style="width:${x}%"></i>`:''}<u style="left:${x}%"></u></div></div>`;
+  return`<aside class="insp scroll"><div class="sec" style="padding:9px 12px;display:flex;gap:8px;align-items:center"><span class="chip" style="background:${S[p.film||'liminal'][2]}">${S[p.film||'liminal'][1]}</span><b>${S[p.film||'liminal'][0]}</b></div><div class="sec"><h5>Print & Scan</h5><div class="kv"><span>Readout</span><span>Scanner</span></div><div class="kv"><span>Scanner</span><span>ISO Status M</span></div><div class="kv"><span>Gauge</span><span>35mm</span></div></div><div class="sec"><h5>Exposure & Light</h5>${sl('Exposure',(p.ev>=0?'+':'')+p.ev.toFixed(2)+' EV',50+p.ev*10)}${sl('Scan Contrast','1.00',45)}</div><div class="sec"><h5>Halation</h5>${sl('Strength','1.00×',40,1)}</div><div class="sec"><h5>Development</h5>${sl('Push / Pull','Normal',40)}${sl('Developer Exhaustion','0%',1)}</div></aside>`}
+ if(!t.length||s.empty)return`<aside class="insp"><div class="sec" style="color:var(--tx2);text-align:center;padding:26px">No photo selected</div></aside>`;
+ const one=t.length==1,mix=(f,z=v=>v)=>{const v=new Set(t.map(f));return v.size==1?z([...v][0]):'Mixed'};const st=mix(q=>q.stars);
+ return`<aside class="insp scroll"><div class="sec"><div class="prev">${[...t].sort((a,b)=>(b.i==s.foc)-(a.i==s.foc)).slice(0,4).map((q,i)=>`<img style="z-index:${9-i}" src="${img(q)}" alt="">`).join('')}</div><h5 style="justify-content:center;margin:0">${one?p.name:t.length+' photos selected'}</h5></div>
+ <div class="sec"><h5>Cull</h5><div style="display:flex;justify-content:space-between"><div class="seg">${[[1,'flag'],[0,'dot'],[-1,'x']].map(([v,i])=>`<button class="${mix(q=>q.flag)===v?'on':''}" data-a="flag:${v}" aria-label="flag ${v}">${ic(i)}</button>`).join('')}</div><div class="seg stars">${star(st=='Mixed'?0:st,'','star')}</div></div></div>
+ <div class="sec"><h5>Look</h5><div class="kv"><span>Film</span><span>${mix(q=>q.film,v=>v?S[v][0]:'Not edited yet')}</span></div><div class="kv" style="align-items:center"><span>Exposure</span><span class="step"><span class="num" style="margin-right:4px">${mix(q=>q.ev,v=>(v>=0?'+':'')+v.toFixed(2)+' EV')}</span><button data-a="ev:-.33">−⅓</button><button data-a="ev:.33">+⅓</button></span></div><div class="two"><button class="btn" ${one?'':'disabled'} data-a="copy">Copy Look</button><button class="btn" data-a="paste" ${s.clip===undefined?'disabled':''}>Paste Look</button></div><div class="two" style="grid-template-columns:1fr"><button class="btn" data-a="reset">Reset to Defaults</button></div></div>
+ <div class="sec"><h5>Info</h5><div class="kv"><span>Captured</span><span>${one?day(p.day)+', '+p.time:mix(q=>day(q.day))}</span></div><div class="kv"><span>Camera</span><span>${mix(q=>q.cam)}</span></div><div class="kv"><span>Lens</span><span>${mix(q=>q.lens)}</span></div><div class="kv"><span>ISO</span><span>${mix(q=>q.iso)}</span></div><div class="kv"><span>Folder</span><span>${mix(q=>q.folder)}</span></div><div class="kv"><span>Rolls</span><span>${mix(q=>ROLLS.filter(r=>r[1].includes(q.i)).map(r=>r[0]).join(', ')||'None')}</span></div></div></aside>`}
+function draw(){const g=document.getElementById('grid'),y=g?.scrollTop||0,fq=document.activeElement?.id=='q';
+ const mid=s.tab=='dark'?`<div class="mid"><div class="cv"><img src="${img(P[s.foc])}" alt="${P[s.foc].name}"></div>${strip(0)}</div>`:s.view=='loupe'?loupe():grid();
+ win.innerHTML=side()+`<div class="right">${bar()}<div class="body">${mid}${insp()}</div></div>`;win.style.setProperty('--cell-w',s.size+'px');
+ const n=document.getElementById('grid');if(n){n.scrollTop=y;if(s.foc!=last)n.querySelector('.foc')?.scrollIntoView({block:last==null?'center':'nearest'})}last=s.foc;if(fq){q.focus();q.setSelectionRange(9,9)}}
+function go(d,ext){let l=list();const t=T();if(s.view=='loupe'&&t.length>1)l=l.filter(p=>t.includes(p.i));const n=l[Math.max(0,Math.min(l.length-1,l.findIndex(p=>p.i==s.foc)+d))];if(!n)return;if(ext){s.sel.add(s.foc);s.sel.add(n.i)}else if(!(s.view=='loupe'&&t.length>1))s.sel.clear();s.foc=n.i}
+const single=f=>{const k=new Set(s.sel);if(s.view=='loupe')s.sel=new Set();f();s.sel=k;};
+function run(a){const[k,v]=[a.split(':')[0],a.slice(a.indexOf(':')+1)];if(k!='undo')s.toast='';
+ if(k=='tab'){s.tab=v;s.view='grid'}else if(k=='src'){s.src=v;s.sel.clear();const l=list();if(l.length&&!l.some(p=>p.i==s.foc))s.foc=l[0].i}
+ else if(k=='foc')s.foc=+v,s.sel.clear();else if(k=='ff')s.flags.has(+v)?s.flags.delete(+v):s.flags.add(+v);else if(k=='fs')s.stars=s.stars==+v?0:+v;
+ else if(k=='clear'){s.flags.clear();s.stars=0;s.film=s.cam=s.q=''}else if(k=='strip')s.strip=!s.strip;else if(k=='insp')s.insp=!s.insp;else if(k=='cam')s.cam0=!s.cam0;else if(k=='view')s.view=s.view=='grid'?'loupe':'grid';
+ else if(k=='undo')undo();else if(k=='flag')act({1:'Picked','-1':'Rejected',0:'Unflagged'}[v],p=>p.flag=+v);else if(k=='star')act('★'.repeat(+v)||'Rating cleared',p=>p.stars=+v);
+ else if(k=='flag1'||k=='star1'){const multi=T().length>1;single(()=>run(k.slice(0,4)+':'+v));if(!multi){go(1)}}
+ else if(k=='film'){if(s.tab=='dark')s.sel.clear();act(S[v][0]+' applied',p=>p.film=v);if(s.tab=='dark')s.toast=''}else if(k=='ev')act('Exposure '+(+v>0?'+⅓':'−⅓')+' EV',p=>p.ev=+(p.ev+ +v).toFixed(2));
+ else if(k=='copy'){s.clip={film:P[s.foc].film,ev:P[s.foc].ev};s.toast=''}else if(k=='paste')act('Look pasted',p=>Object.assign(p,s.clip));else if(k=='reset')act('Reset',p=>{p.film=null;p.ev=0})}
+win.onclick=e=>{const b=e.target.closest('[data-a]');if(b){run(b.dataset.a);draw();return}
+ const c=e.target.closest('[data-c]');if(c){const i=+c.dataset.c;s.toast='';if(s.view=='loupe'){s.foc=i;return draw()}
+  if(e.metaKey||e.ctrlKey){s.sel.add(s.foc);if(s.sel.has(i)&&s.sel.size>1){s.sel.delete(i);if(s.foc==i)s.foc=[...s.sel].pop()}else{s.sel.add(i);s.foc=i}}
+  else if(e.shiftKey){const l=list().map(p=>p.i),[a,z]=[l.indexOf(s.foc),l.indexOf(i)].sort((a,b)=>a-b);l.slice(a,z+1).forEach(x=>s.sel.add(x))}
+  else{s.sel=new Set([i]);s.foc=i}draw()}};
+win.ondblclick=e=>{if(e.target.closest('[data-c]')){s.tab='dark';s.view='grid';draw()}};
+win.oninput=e=>{const t=e.target;if(t.id=='size'){s.size=+t.value;win.style.setProperty('--cell-w',s.size+'px')}if(t.id=='q'){s.q=t.value;draw()}};
+win.onchange=e=>{const t=e.target;if(['film','cam','sort'].includes(t.id)){s[t.id]=t.value;draw()}};
+onkeydown=e=>{if(e.target.tagName=='INPUT'&&e.target.type!='range'){if(e.key=='Escape'){e.target.blur()}return}if(e.target.tagName=='SELECT')return;
+ const k=e.key.toLowerCase();let ok=1;if((e.metaKey||e.ctrlKey)&&k=='z')run('undo:');else if((e.metaKey||e.ctrlKey)&&k=='a')list().forEach(p=>s.sel.add(p.i));else if(e.metaKey||e.ctrlKey)return;
+ else if(k=='g')run('tab:grid');else if(k=='d'||k=='enter')run('tab:dark');else if(k=='arrowright')go(1,e.shiftKey);else if(k=='arrowleft')go(-1,e.shiftKey);else if(k=='\\')run('cam:');
+ else if(s.tab=='dark')ok=0;else if(k==' ')run('view:');else if(k=='escape'){s.view=='loupe'?s.view='grid':s.sel.clear()}
+ else if('pxu'.includes(k)&&k.length==1)run((s.view=='loupe'?'flag1:':'flag:')+{p:1,x:-1,u:0}[k]);else if(/^[0-5]$/.test(k))run((s.view=='loupe'?'star1:':'star:')+k);else ok=0;
+ if(ok){e.preventDefault();draw()}};
+// #batch #loupe #compare #darkroom #importing #empty #picks pick a starting state
+({batch(){s.sel=new Set([11,12,13,14,15,16]);s.foc=12;run('film:portra')},loupe(){s.view='loupe';s.foc=12},compare(){s.view='loupe';s.sel=new Set([12,13,14]);s.foc=12},darkroom(){s.tab='dark';s.src='r1';s.foc=12},importing(){s.load=9;s.strip=false;s.sel.clear();P.forEach(p=>Object.assign(p,{flag:0,stars:0,film:null}));s.foc=0;s.src='all'},empty(){s.empty=true},picks(){s.flags.add(1);s.stars=4;s.size=230;s.sel=new Set([1])||0;s.foc=1}}[location.hash.slice(1)]||(()=>{}))();
+draw();
+</script></body></html>

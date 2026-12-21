@@ -38,6 +38,14 @@ struct RollFrame: Identifiable, Sendable {
     /// Per-frame undo history; created lazily on the first edit (the HDR chart's is in-memory only).
     var history: EditHistory? = nil
     var isOffline: Bool = false
+    var flag: PhotoFlag? = nil
+    /// 0 = unrated.
+    var rating: Int = 0
+    var importID: UUID? = nil
+    /// nil = not read from the file yet.
+    var capture: CaptureInfo? = nil
+    /// `DarkroomViewModel.previewKey(for:)` of the look the saved thumbnail shows.
+    var previewKey: String? = nil
 
     /// Re-resolves the stored file references (bookmark first, then last known path) and updates `sourceURL`,
     /// `bracketURLs` and `isOffline`. Returns true when a stored reference was refreshed and should be saved.
@@ -87,7 +95,7 @@ struct RollFrame: Identifiable, Sendable {
     }
 }
 
-private struct LoadedFramePayload: Sendable {
+struct LoadedFramePayload: Sendable {
     let fullWidth: Int
     let fullHeight: Int
     let proxyWidth: Int
@@ -98,30 +106,30 @@ private struct LoadedFramePayload: Sendable {
     let metrics: RenderMetrics
 }
 
-private struct ProxyRenderPayload: Sendable {
+struct ProxyRenderPayload: Sendable {
     let afterTex: SendableTexture
     let beforeTex: SendableTexture
     let metrics: RenderMetrics
 }
 
-private struct MicroscopeRenderPayload: Sendable {
+struct MicroscopeRenderPayload: Sendable {
     let texture: SendableTexture
     let metrics: RenderMetrics
 }
 
-private struct FullDevelopPayload: Sendable {
+struct FullDevelopPayload: Sendable {
     let afterTex: SendableTexture
     let beforeTex: SendableTexture
     let metrics: RenderMetrics
 }
 
-private struct ProxyCacheKey: Hashable, Sendable {
+struct ProxyCacheKey: Hashable, Sendable {
     let frameID: UUID
     let decodeMode: RawDecodeMode
     let highlightMode: RawHighlightMode
 }
 
-private enum RenderWorkerError: Error {
+enum RenderWorkerError: Error {
     /// `loadFrame` was asked to use a cached proxy that is no longer there (evicted or never stored).
     case proxyNotCached
 }
@@ -131,7 +139,7 @@ let stripLog = Logger(subsystem: "app.latent", category: "strip")
 
 /// Dedicated background actor owning Metal sessions and heavy LibRaw / crystal-simulation work
 /// so the SwiftUI main thread stays 100% responsive.
-private actor RenderWorker {
+actor RenderWorker {
     let context: MetalContext
     let pipeline: FilmPipeline
 
@@ -250,6 +258,26 @@ private actor RenderWorker {
         fullImage = image
     }
 
+    /// Session of the Light Table's film strip (the focused photo, which needn't be the active frame).
+    private var tableStrip: (source: ProxyCacheKey, session: FilmRenderSession)?
+
+    /// Film-strip thumbnail for the Light Table from a small copy of the photo.
+    func renderTableStripThumbnail(
+        source: ProxyCacheKey, image: LinearImage, options: RenderOptions, maxLongEdge: Int
+    ) throws -> Data {
+        if tableStrip?.source != source {
+            tableStrip = (source, try FilmRenderSession(pipeline: pipeline, image: image.downsampled(maxLongEdge: 320)))
+        }
+        let session = tableStrip!.session
+        let (tex, _) = try session.renderTexture(options: options)
+        return try PreviewThumbnail.jpegData(
+            from: tex,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: maxLongEdge,
+            context: thumbnailCIContext()
+        )
+    }
+
     /// Renders and encodes a thumbnail from a temporary session; never touches the active session or frame.
     func makeBatchThumbnail(proxy: LinearImage, options: RenderOptions, maxLongEdge: Int) throws -> Data {
         let session = try FilmRenderSession(pipeline: pipeline, image: proxy)
@@ -258,6 +286,18 @@ private actor RenderWorker {
             from: afterTex,
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             maxLongEdge: maxLongEdge,
+            context: thumbnailCIContext()
+        )
+    }
+
+    /// The photo without the film look, brightened like the Darkroom's Before view.
+    func makeUnprocessedImage(_ image: LinearImage, exposureEV: Float) throws -> Data {
+        let session = try FilmRenderSession(pipeline: pipeline, image: image)
+        return try PreviewThumbnail.jpegData(
+            from: session.beforeDisplayTexture,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: max(image.width, image.height),
+            exposureEV: exposureEV,
             context: thumbnailCIContext()
         )
     }
@@ -308,17 +348,6 @@ private actor RenderWorker {
         return try PreviewHistogram.compute(
             from: texture.texture,
             linearColorSpace: session.colorSpace.linearCGColorSpace,
-            context: thumbnailCIContext()
-        )
-    }
-
-    /// JPEG thumbnail of `texture` for the Light Table; nil unless `frameID` is still the loaded frame.
-    func makeThumbnail(frameID: UUID, texture: SendableTexture, maxLongEdge: Int) throws -> Data? {
-        guard activeFrameID == frameID, let session = proxySession else { return nil }
-        return try PreviewThumbnail.jpegData(
-            from: texture.texture,
-            linearColorSpace: session.colorSpace.linearCGColorSpace,
-            maxLongEdge: maxLongEdge,
             context: thumbnailCIContext()
         )
     }
@@ -432,7 +461,7 @@ private actor RenderWorker {
 @MainActor
 @Observable
 final class DarkroomViewModel {
-    static let supportedRawExtensions: Set<String> = [
+    nonisolated static let supportedRawExtensions: Set<String> = [
         "dng", "arw", "cr3", "cr2", "nef", "nrw", "raf", "orf", "rw2", "pef", "srw", "iiq", "3fr", "fff", "raw",
         "exr", "tif", "tiff"
     ]
@@ -473,8 +502,10 @@ final class DarkroomViewModel {
     var displayedAfterTexture: SendableTexture? {
         didSet { scheduleHistogramUpdate() }
     }
-    /// Light Table thumbnails keyed by frame ID (cache of Previews/<id>.jpg).
-    var thumbnails: [UUID: NSImage] = [:]
+    /// Light Table thumbnails (Previews/<id>.jpg), loaded as they are shown.
+    let thumbnails: ThumbnailStore
+    let library = LibraryModel()
+    let loupeStore = LoupeStore()
     var displayedBeforeTexture: SendableTexture?
     var showingFullRes: Bool = false
     var lastMetrics: RenderMetrics?
@@ -495,6 +526,7 @@ final class DarkroomViewModel {
     }
     var showHistoryPopover: Bool = false
     var isDropTargeted: Bool = false
+    var isWindowNarrow: Bool = false
     var transform: ViewportTransform = ViewportTransform()
     /// Canvas area not covered by the toolbar or panels, in points.
     var viewportSize: CGSize = CGSize(width: 900, height: 650)
@@ -569,7 +601,6 @@ final class DarkroomViewModel {
     }
     /// (done, total) while a batch preview run is active; nil otherwise.
     var batchProgress: (done: Int, total: Int)?
-    var batchFailures: Int = 0
 
     // Darkroom parameters
     var stockID: String = "liminal_640t" {
@@ -651,15 +682,19 @@ final class DarkroomViewModel {
     var seed: UInt32 = 42 { didSet { onParameterChanged() } }
 
     // Internal worker & single-flight coalescing
-    private var worker: RenderWorker?
-    private let decoder = RawDecodeQueue()
+    var worker: RenderWorker?
+    let decoder = RawDecodeQueue()
     private var locateInvalidationTask: Task<Void, Never>?
-    private var batchTask: Task<Void, Never>?
-    private var batchToken: UUID?
-    /// Frames still to process; a request while a batch runs appends here (and grows `batchProgress.total`).
-    private var batchQueue: [UUID] = []
-    private var batchGenerated: Int = 0
-    private var pendingLaunchURLs: [URL] = []
+    // Preview queue (DarkroomViewModel+Previews.swift)
+    var previewTask: Task<Void, Never>?
+    var previewQueue: [UUID] = []
+    var queuedPreviews: Set<UUID> = []
+    /// Photos whose file couldn't be decoded in this session; not retried until relaunch or Locate.
+    var previewFailures: Set<UUID> = []
+    /// Set by Cancel: cells scrolling into view no longer start previews until more are asked for.
+    var previewsPaused = false
+    var sweepTask: Task<Void, Never>?
+    var pendingLaunchURLs: [URL] = []
     private var suppressParameterRender: Bool = false
     /// True while a stored frame edit is being assigned: decode/highlight didSets must not reload or capture.
     private var isApplyingFrameEdit: Bool = false
@@ -667,7 +702,12 @@ final class DarkroomViewModel {
     private var suppressEditCapture: Bool = false
     /// True when the active frame's stored edit references add-ons that are not installed (live values were coerced).
     private var activeEditHasMissingAddons: Bool = false
-    private let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
+    let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
+    let gridSources = GridSourceStore(directory: DarkroomViewModel.gridSourceDirectory())
+    /// Encodes and writes the catalog off the main thread, one save at a time.
+    private let catalogSaveQueue = DispatchQueue(label: "app.latent.catalog-save", qos: .utility)
+    /// The catalog on disk belongs to a newer Latent: never write it.
+    private var catalogIsReadOnly = false
     private var catalogSaveTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
     /// Coalesces a burst of edits (a slider drag) into one history step: fires 0.5 s after the last change.
@@ -677,7 +717,7 @@ final class DarkroomViewModel {
     /// Label for the next capture, set by explicit actions (recipe, as-shot WB) so they record their own step.
     private var pendingExplicitHistoryLabel: String?
     /// Active frame ID from the loaded catalog, kept until the first frame selection so an early quit doesn't lose it.
-    private var restoredActiveFrameID: UUID?
+    var restoredActiveFrameID: UUID?
     /// Catalog load warning, shown once the first frame is selected (selectFrame clears errorMessage).
     private var catalogLoadWarning: String?
     private var isLoadingLoopActive: Bool = false
@@ -704,6 +744,8 @@ final class DarkroomViewModel {
     }
 
     init() {
+        thumbnails = ThumbnailStore(store: catalogStore)
+        library.model = self
         reloadAddons(triggerRender: false)
         if let initial = stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first {
             self.stockID = initial.id
@@ -721,6 +763,7 @@ final class DarkroomViewModel {
 
     private func restoreCatalog() {
         let result = catalogStore.load()
+        catalogIsReadOnly = result.isReadOnly
         var refreshedAny = false
         for entry in result.catalog.frames {
             var frame = RollFrame(
@@ -733,7 +776,12 @@ final class DarkroomViewModel {
                 addedAt: entry.addedAt,
                 fileRef: entry.file,
                 bracketRefs: entry.brackets,
-                edit: entry.edit
+                edit: entry.edit,
+                flag: entry.flag,
+                rating: entry.rating ?? 0,
+                importID: entry.importID,
+                capture: entry.capture,
+                previewKey: entry.previewKey
             )
             if var history = entry.history {
                 if let edit = entry.edit {
@@ -744,15 +792,10 @@ final class DarkroomViewModel {
                 }
                 frame.history = history
             }
-            if frame.resolveFileRefs() { refreshedAny = true }
             frames.append(frame)
-            let previewURL = catalogStore.previewURL(for: entry.id)
-            if FileManager.default.fileExists(atPath: previewURL.path),
-               let image = NSImage(contentsOf: previewURL) {
-                thumbnails[entry.id] = image
-            }
         }
-        catalogStore.prunePreviews(keeping: Set(frames.map(\.id)))
+        thumbnails.scan(keeping: Set(frames.map(\.id)))
+        library.rolls = result.catalog.rolls
         restoredActiveFrameID = result.catalog.activeFrameID
         if let warning = result.warning {
             catalogLoadWarning = warning
@@ -760,21 +803,26 @@ final class DarkroomViewModel {
         if refreshedAny {
             scheduleCatalogSave()
         }
+        library.refresh()
+        if let id = restoredActiveFrameID ?? library.ids.first { library.select([id], focus: id) }
     }
 
+    /// Saves within a second. Later changes join the pending save instead of postponing it, so a long run of small changes
+    /// (previews building, culling) still reaches the disk.
     func scheduleCatalogSave() {
-        catalogSaveTask?.cancel()
+        library.scheduleRefresh()
+        guard catalogSaveTask == nil else { return }
         catalogSaveTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(1))
             } catch {
                 return
             }
-            self?.saveCatalogNow()
+            self?.saveCatalog(wait: false)
         }
     }
 
-    /// Regenerates the active frame's Light Table thumbnail 1 s after the last change that affects its look.
+    /// Rebuilds the active frame's Light Table thumbnail 1 s after the last change that affects its look.
     private func scheduleThumbnailUpdate() {
         thumbnailTask?.cancel()
         guard let frameID = activeFrameID else { return }
@@ -784,25 +832,16 @@ final class DarkroomViewModel {
             } catch {
                 return
             }
-            guard let self,
-                  self.activeFrameID == frameID, !self.isLoadingFrame,
-                  let worker = self.worker,
-                  let texture = self.displayedAfterTexture,
-                  self.frames.first(where: { $0.id == frameID })?.sourceURL != nil
-            else { return }
-            guard let data = try? await worker.makeThumbnail(
-                frameID: frameID,
-                texture: texture,
-                maxLongEdge: PreviewThumbnail.defaultMaxLongEdge
-            ), !Task.isCancelled, self.frames.contains(where: { $0.id == frameID }) else { return }
-            try? self.catalogStore.savePreview(data, for: frameID)
-            if let image = NSImage(data: data) {
-                self.thumbnails[frameID] = image
-            }
+            self?.requestPreviews([frameID])
         }
     }
 
+    /// Saves and waits for the file to be written (on quit).
     func saveCatalogNow() {
+        saveCatalog(wait: true)
+    }
+
+    private func saveCatalog(wait: Bool) {
         commitPendingHistory()
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
@@ -817,17 +856,29 @@ final class DarkroomViewModel {
                 fullWidth: frame.fullWidth,
                 fullHeight: frame.fullHeight,
                 edit: frame.edit,
-                history: frame.history
+                history: frame.history,
+                flag: frame.flag,
+                rating: frame.rating > 0 ? frame.rating : nil,
+                importID: frame.importID,
+                capture: frame.capture,
+                previewKey: frame.previewKey
             )
         }
         let activeID = (activeFrameID ?? restoredActiveFrameID).flatMap { id in
             persisted.contains(where: { $0.id == id }) ? id : nil
         }
-        do {
-            try catalogStore.save(LatentCatalog(activeFrameID: activeID, frames: persisted))
-        } catch {
-            errorMessage = "Could not save catalog: \(error.localizedDescription)"
+        guard !catalogIsReadOnly else { return }
+        let catalog = LatentCatalog(activeFrameID: activeID, frames: persisted, rolls: library.rolls)
+        let store = catalogStore
+        catalogSaveQueue.async { [weak self] in
+            do {
+                try store.save(catalog)
+            } catch {
+                let message = "Could not save catalog: \(error.localizedDescription)"
+                Task { @MainActor in self?.errorMessage = message }
+            }
         }
+        if wait { catalogSaveQueue.sync {} }
     }
 
     private func captureActiveFrameEdit(label: String? = nil) {
@@ -841,6 +892,7 @@ final class DarkroomViewModel {
         }
         ensureHistory(at: idx)
         let newEdit = currentFrameEdit()
+        if frames[idx].edit != newEdit { library.frameEditedInDarkroom(id) }
         frames[idx].edit = newEdit
         if let explicitLabel {
             if frames[idx].history?.record(newEdit, label: explicitLabel) == true {
@@ -863,7 +915,7 @@ final class DarkroomViewModel {
 
     /// First change on a frame: the state before it becomes the history baseline ("Import" = defaults when the
     /// frame was never edited, else "Previous Edits").
-    private func ensureHistory(at idx: Int) {
+    func ensureHistory(at idx: Int) {
         guard frames[idx].history == nil else { return }
         frames[idx].history = frames[idx].edit == nil
             ? EditHistory(baseline: defaultFrameEdit(), label: "Import")
@@ -914,6 +966,7 @@ final class DarkroomViewModel {
             frames[idx].edit = edit
             frames[idx].history?.record(edit, label: label)
             scheduleCatalogSave()
+            requestPreviews([frameID])
             statusNotice = notice
             return
         }
@@ -1076,7 +1129,7 @@ final class DarkroomViewModel {
         suppressParameterRender = wasSuppressed
     }
 
-    private func missingAddonDescriptions(for recipe: DarkroomRecipe) -> [String] {
+    func missingAddonDescriptions(for recipe: DarkroomRecipe) -> [String] {
         var missing: [String] = []
         if !stocks.contains(where: { $0.id == recipe.stockID }) {
             missing.append("stock '\(recipe.stockID)'")
@@ -1100,6 +1153,8 @@ final class DarkroomViewModel {
         self.loadedPapers = AddonLibrary.shared.loadedPrintPapers
         self.loadedLUTs = AddonLibrary.shared.loadedLUTs
         self.loadedRecipes = AddonLibrary.shared.loadedRecipes
+        // Photos whose film was missing show fallback thumbnails until it is installed.
+        startLibrarySweep()
         self.addonWarnings = AddonLibrary.shared.loadWarnings
 
         suppressParameterRender = true
@@ -1213,7 +1268,9 @@ final class DarkroomViewModel {
 
         reloadAddons(triggerRender: false)
 
-        if let recipe = recipeToApply, expanded.count == 1 {
+        if library.tab == .lightTable {
+            // Nothing is open for editing; the new films are in the strip.
+        } else if let recipe = recipeToApply, expanded.count == 1 {
             applyRecipe(recipe)
         } else {
             suppressParameterRender = true
@@ -1543,13 +1600,12 @@ final class DarkroomViewModel {
             if !pendingLaunchURLs.isEmpty {
                 let queued = pendingLaunchURLs
                 pendingLaunchURLs.removeAll()
-                importFiles(urls: queued)
-                if activeFrameID == nil {
-                    selectRestoredFrameOrChart()
-                }
-            } else if activeFrameID == nil {
-                selectRestoredFrameOrChart()
+                importFiles(urls: queued, fromFinder: true)
+            } else if library.tab == .darkroom, activeFrameID == nil, let id = library.focusID {
+                selectFrame(id)
             }
+            library.engineReady()
+            startLibrarySweep()
             if let warning = catalogLoadWarning {
                 errorMessage = warning
                 catalogLoadWarning = nil
@@ -1561,20 +1617,23 @@ final class DarkroomViewModel {
 
     // MARK: - Frame Import & Selection
 
-    /// Re-selects the frame that was active when the catalog was saved (falling back to the first frame
-    /// whose file is present), or loads the HDR test chart when the Light Table has no usable frame.
-    private func selectRestoredFrameOrChart() {
-        let onDisk = frames.filter { $0.sourceURL != nil && !$0.isOffline }
-        if let target = onDisk.first(where: { $0.id == restoredActiveFrameID }) ?? onDisk.first {
-            selectFrame(target.id)
-        } else {
-            loadSyntheticChart()
-        }
+    /// Closes the active frame without choosing another. The Darkroom shows its empty state.
+    func releaseActiveFrame() {
+        commitPendingHistory()
+        cancelDevelop()
+        restoredActiveFrameID = activeFrameID
+        activeFrameID = nil
+        loadGeneration &+= 1
+        pendingLoadFrameID = nil
+        isLoadingFrame = false
+        displayedAfterTexture = nil
+        displayedBeforeTexture = nil
+        showingFullRes = false
     }
 
     func loadSyntheticChart() {
         if let existing = frames.first(where: { $0.sourceURL == nil }) {
-            selectFrame(existing.id)
+            library.openInDarkroom(existing.id)
             return
         }
         let frame = RollFrame(
@@ -1585,78 +1644,7 @@ final class DarkroomViewModel {
             fullHeight: 960
         )
         frames.insert(frame, at: 0)
-        selectFrame(frame.id)
-    }
-
-    func importFiles(urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if worker == nil {
-            pendingLaunchURLs.append(contentsOf: urls)
-            return
-        }
-        let fm = FileManager.default
-        let addonOrFolderURLs = urls.filter { url in
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                return true
-            }
-            return AddonLibrary.supportedAddonExtensions.contains(url.pathExtension.lowercased())
-        }
-        let rawURLs = urls.filter { Self.supportedRawExtensions.contains($0.pathExtension.lowercased()) }
-
-        if !addonOrFolderURLs.isEmpty {
-            importAddons(urls: addonOrFolderURLs)
-        }
-
-        guard !rawURLs.isEmpty else {
-            if addonOrFolderURLs.isEmpty {
-                warningNotice = "Drop a camera RAW file, a pack folder, or a Latent add-on (.latentstock, .latentpaper, .cube, .latentrecipe)."
-            }
-            return
-        }
-
-        var firstAddedID: UUID?
-        var newFrameIDs: [UUID] = []
-        for url in rawURLs {
-            if let existing = frames.first(where: { $0.sourceURL == url }) {
-                if firstAddedID == nil { firstAddedID = existing.id }
-                continue
-            }
-            let frame = RollFrame(
-                id: UUID(),
-                name: url.lastPathComponent,
-                sourceURL: url,
-                fullWidth: 0,
-                fullHeight: 0,
-                addedAt: Date(),
-                fileRef: CatalogFileRef(url: url)
-            )
-            frames.append(frame)
-            newFrameIDs.append(frame.id)
-            if firstAddedID == nil { firstAddedID = frame.id }
-        }
-        if let targetID = firstAddedID {
-            selectFrame(targetID)
-        }
-        if newFrameIDs.count >= 2 {
-            // After the import returns, so the first frame's load has started behind the dialog.
-            Task { [weak self] in self?.promptGeneratePreviews(for: newFrameIDs) }
-        }
-    }
-
-    private func promptGeneratePreviews(for frameIDs: [UUID]) {
-        let alert = NSAlert()
-        alert.messageText = "Generate previews for \(frameIDs.count) photos?"
-        var info = "Latent decodes each RAW once to build its thumbnail and editing preview."
-        if clampedProxyCacheCapacity > 0 {
-            info += " The last \(clampedProxyCacheCapacity) stay in memory so they open instantly."
-        }
-        alert.informativeText = info
-        alert.addButton(withTitle: "Generate Previews")
-        alert.addButton(withTitle: "Later")
-        if alert.runModal() == .alertFirstButtonReturn {
-            generatePreviews(for: frameIDs)
-        }
+        library.openInDarkroom(frame.id)
     }
 
     func applyRawAmbientWB() {
@@ -1838,28 +1826,6 @@ final class DarkroomViewModel {
         return try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: source.keepsFullDecodeOnOpen)
     }
 
-    /// Removes a frame from the Light Table and the catalog. The photo file on disk is never touched.
-    func removeFrame(_ frameID: UUID) {
-        commitPendingHistory()
-        guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
-        let wasActive = frameID == activeFrameID
-        frames.remove(at: idx)
-        catalogStore.removePreview(for: frameID)
-        thumbnails[frameID] = nil
-        if let worker {
-            Task { await worker.removeCachedProxies(frameID: frameID) }
-        }
-        if wasActive {
-            cancelDevelop()
-            if frames.isEmpty {
-                loadSyntheticChart()
-            } else {
-                selectFrame(frames[min(idx, frames.count - 1)].id)
-            }
-        }
-        scheduleCatalogSave()
-    }
-
     /// Points an offline frame at a new file location. Only the stored reference changes; photo files are never touched.
     func locateFrame(_ frameID: UUID) {
         guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
@@ -1883,6 +1849,7 @@ final class DarkroomViewModel {
         guard let i = frames.firstIndex(where: { $0.id == frameID }) else { return }
 
         let chosenPath = chosen.standardizedFileURL.path
+        let folderBeforeLocating = frames[i].folderPath
         if frames.contains(where: { $0.id != frameID && $0.sourceURL?.standardizedFileURL.path == chosenPath }) {
             errorMessage = "\(chosen.lastPathComponent) is already on the Light Table."
             return
@@ -1906,14 +1873,20 @@ final class DarkroomViewModel {
             frames[i].name = chosen.lastPathComponent
         }
         _ = frames[i].resolveFileRefs()
+        frames[i].previewKey = nil
+        frames[i].capture = nil
+        previewFailures.remove(frameID)
+        gridSources.remove(frameID: frameID)
+        relinkSiblings(of: chosen, oldFolder: folderBeforeLocating)
         scheduleCatalogSave()
+        startLibrarySweep()
         // The new file may differ from the one the cached proxies were decoded from. The load loop waits for this
         // before consulting the cache, so the reload below can't pick up the old file's proxy.
         if let worker {
             locateInvalidationTask = Task { await worker.removeCachedProxies(frameID: frameID) }
         }
 
-        if !frames[i].isOffline, frameID == activeFrameID || !isLoadingFrame {
+        if library.tab == .darkroom, !frames[i].isOffline, frameID == activeFrameID || !isLoadingFrame {
             selectFrame(frameID)
         }
         if !stillMissing.isEmpty {
@@ -1956,15 +1929,16 @@ final class DarkroomViewModel {
             bracketRefs: urls.map { CatalogFileRef(url: $0) }
         )
         frames.append(frame)
+        startLibrarySweep()
+        library.openInDarkroom(frame.id)
         statusNotice = "Merging \(urls.count) exposure brackets into unbounded HDR…"
-        selectFrame(frame.id)
     }
 
     func presentOpenPanel() {
         let panel = NSOpenPanel()
-        panel.title = "Open Camera RAW or HDR (EXR / Float TIFF)"
+        panel.title = "Add Photos or a Folder"
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         let types = Self.supportedRawExtensions.compactMap { UTType(filenameExtension: $0) }
         if !types.isEmpty {
@@ -2206,77 +2180,11 @@ final class DarkroomViewModel {
         }
     }
 
-    // MARK: - Batch Preview Generation
-
-    /// Online photo frames (not the HDR chart) that have no Light Table thumbnail yet.
-    var framesMissingPreviews: [UUID] {
-        frames.filter { $0.sourceURL != nil && !$0.isOffline && thumbnails[$0.id] == nil }.map(\.id)
-    }
-
-    func generateMissingPreviews() {
-        generatePreviews(for: framesMissingPreviews)
-    }
-
-    /// Decodes each frame's proxy once and renders its thumbnail, without touching the active frame or live parameters.
-    /// A request while a batch is running appends its frames to that batch.
-    func generatePreviews(for frameIDs: [UUID]) {
-        guard let worker else { return }
-        let queued = Set(batchQueue)
-        let additions = frameIDs.filter { !queued.contains($0) }
-        guard !additions.isEmpty else { return }
-        batchQueue.append(contentsOf: additions)
-        batchProgress = (batchProgress?.done ?? 0, (batchProgress?.total ?? 0) + additions.count)
-        guard batchTask == nil else { return }
-
-        let token = UUID()
-        batchToken = token
-        batchFailures = 0
-        batchGenerated = 0
-        batchTask = Task { [weak self] in
-            await self?.runBatchLoop(worker: worker, token: token)
-        }
-    }
-
-    func cancelBatchPreviews() {
-        guard batchTask != nil else { return }
-        let done = batchGenerated
-        batchTask?.cancel()
-        batchTask = nil
-        batchToken = nil
-        batchQueue.removeAll()
-        batchProgress = nil
-        statusNotice = "Preview generation cancelled after \(done) photo\(done == 1 ? "" : "s")."
-    }
-
-    private enum BatchOutcome { case generated, skipped, failed }
-
-    private func runBatchLoop(worker: RenderWorker, token: UUID) async {
-        while batchToken == token, !Task.isCancelled, !batchQueue.isEmpty {
-            let frameID = batchQueue.removeFirst()
-            let outcome = await generatePreview(for: frameID, worker: worker)
-            // Cancelled (or superseded) mid-frame: cancelBatchPreviews already reset the state.
-            guard batchToken == token, !Task.isCancelled else { return }
-            switch outcome {
-            case .generated: batchGenerated += 1
-            case .failed: batchFailures += 1
-            case .skipped: break
-            }
-            if let progress = batchProgress {
-                batchProgress = (progress.done + 1, progress.total)
-            }
-        }
-        guard batchToken == token else { return }
-        batchTask = nil
-        batchToken = nil
-        batchProgress = nil
-        var notice = "Generated previews for \(batchGenerated) photo\(batchGenerated == 1 ? "" : "s")."
-        if batchFailures > 0 { notice += " \(batchFailures) failed." }
-        statusNotice = notice
-    }
+    // MARK: - Stored edits
 
     /// Options for a stored edit whose add-ons may be uninstalled: falls back like `coerceMissingAddons`
     /// (first stock, scanner readout) without touching the live parameters.
-    private func batchRenderOptions(for edit: CatalogFrameEdit) -> RenderOptions? {
+    func batchRenderOptions(for edit: CatalogFrameEdit) -> RenderOptions? {
         var settings = edit.settings
         if !stocks.contains(where: { $0.id == settings.stockID }) {
             guard let fallback = stocks.first else { return nil }
@@ -2290,53 +2198,7 @@ final class DarkroomViewModel {
         default:
             break
         }
-        return settings.renderOptions(grainMode: previewRenderGrainMode)
-    }
-
-    /// Staleness: the frame may be removed, edited or the batch cancelled while a decode / render is in flight,
-    /// so state is re-checked after every await.
-    private func generatePreview(for frameID: UUID, worker: RenderWorker) async -> BatchOutcome {
-        guard let idx = frames.firstIndex(where: { $0.id == frameID }),
-              let url = frames[idx].sourceURL, !frames[idx].isOffline else { return .skipped }
-        let edit = frames[idx].edit ?? defaultFrameEdit()
-        guard let options = batchRenderOptions(for: edit) else { return .failed }
-        let source = FrameSource(
-            url: url, bracketURLs: frames[idx].bracketURLs,
-            decodeMode: edit.decodeMode, highlightMode: edit.highlightMode
-        )
-        let key = ProxyCacheKey(frameID: frameID, decodeMode: edit.decodeMode, highlightMode: edit.highlightMode)
-
-        var decoded = await worker.cachedProxy(for: key)
-        guard !Task.isCancelled, frames.contains(where: { $0.id == frameID }) else { return .skipped }
-        if decoded != nil, thumbnails[frameID] != nil { return .skipped }
-
-        do {
-            if decoded == nil {
-                let fresh = try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: false)
-                guard !Task.isCancelled, frames.contains(where: { $0.id == frameID }) else { return .skipped }
-                await worker.cacheBatchProxy(fresh, key: key)
-                decoded = fresh
-            }
-            guard let decoded else { return .failed }
-            let data = try await worker.makeBatchThumbnail(
-                proxy: decoded.proxy, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge
-            )
-            guard !Task.isCancelled, let i = frames.firstIndex(where: { $0.id == frameID }) else { return .skipped }
-            if frames[i].fullWidth != decoded.fullWidth || frames[i].fullHeight != decoded.fullHeight {
-                frames[i].fullWidth = decoded.fullWidth
-                frames[i].fullHeight = decoded.fullHeight
-                scheduleCatalogSave()
-            }
-            // The edit changed while rendering (the active frame's own thumbnail update covers it): don't save a stale one.
-            guard (frames[i].edit ?? defaultFrameEdit()) == edit else { return .skipped }
-            try catalogStore.savePreview(data, for: frameID)
-            if let image = NSImage(data: data) {
-                thumbnails[frameID] = image
-            }
-            return .generated
-        } catch {
-            return .failed
-        }
+        return settings.renderOptions(grainMode: .none)
     }
 
     // MARK: - Full-Resolution Crystal Develop & Export
@@ -2627,7 +2489,7 @@ final class DarkroomViewModel {
         var opts: RenderOptions
         switch item.kind {
         case let .stock(id, _):
-            opts = currentPreviewOptions
+            opts = stripBaseOptions
             opts.stockID = id
         case let .recipe(recipe, _):
             opts = previewOptions(for: recipe)
@@ -2689,16 +2551,40 @@ final class DarkroomViewModel {
         }
     }
 
+    /// The photo the strip previews: the open frame, or the Light Table's focused photo.
+    var stripFrameID: UUID? {
+        library.tab == .darkroom ? activeFrameID : library.focusID
+    }
+
+    private var stripBaseOptions: RenderOptions {
+        guard library.tab == .lightTable, let frame = stripFrameID.flatMap(library.frame) else { return currentPreviewOptions }
+        return batchRenderOptions(for: frame.edit ?? defaultFrameEdit()) ?? currentPreviewOptions
+    }
+
     private func runStripRender() async {
-        guard let worker, let frameID = activeFrameID, !isLoadingFrame else { return }
+        guard let worker, let frameID = stripFrameID else { return }
+        let onTable = library.tab == .lightTable
+        if !onTable, isLoadingFrame { return }
+        var tableSource: (key: ProxyCacheKey, image: LinearImage)?
+        if onTable {
+            tableSource = await smallCopy(of: frameID)
+            guard tableSource != nil else { return }
+        }
         for item in filmStripItems where visibleStripItems.contains(item.id) {
-            guard !Task.isCancelled, activeFrameID == frameID else { return }
+            guard !Task.isCancelled, stripFrameID == frameID, (library.tab == .lightTable) == onTable else { return }
             let opts = stripOptions(for: item)
             if let done = stripRenderedFor[item.id], done.frameID == frameID, done.options == opts { continue }
             do {
-                guard let data = try await worker.renderStripThumbnail(frameID: frameID, options: opts, maxLongEdge: 240)
-                else { return }
-                guard !Task.isCancelled, activeFrameID == frameID else { return }
+                let data: Data?
+                if let tableSource {
+                    data = try await worker.renderTableStripThumbnail(
+                        source: tableSource.key, image: tableSource.image, options: opts, maxLongEdge: 240
+                    )
+                } else {
+                    data = try await worker.renderStripThumbnail(frameID: frameID, options: opts, maxLongEdge: 240)
+                }
+                guard let data else { return }
+                guard !Task.isCancelled, stripFrameID == frameID else { return }
                 stripThumbnails[item.id] = NSImage(data: data)
                 stripRenderedFor[item.id] = (frameID, opts)
             } catch {
@@ -2709,6 +2595,10 @@ final class DarkroomViewModel {
 
     /// Strip click: a stock becomes the frame's stock; a recipe is applied as usual.
     func selectStripItem(_ item: FilmStripItem) {
+        if library.tab == .lightTable {
+            library.applyFilm(item)
+            return
+        }
         switch item.kind {
         case let .stock(id, _):
             stockID = id

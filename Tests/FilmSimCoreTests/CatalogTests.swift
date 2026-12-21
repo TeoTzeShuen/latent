@@ -81,7 +81,7 @@ private func files(in dir: URL) -> [String] {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     try CatalogStore(directory: dir).save(sampleCatalog())
-    #expect(files(in: dir) == ["catalog.json"])
+    #expect(files(in: dir) == ["catalog-v2.json"])
 }
 
 @Test func catalogSuccessfulLoadWritesIdenticalBackup() throws {

@@ -95,7 +95,7 @@ public enum RawHighlightMode: String, Codable, Sendable, CaseIterable {
 }
 
 /// Camera optical, exposure, and white-balance metadata extracted during RAW / HDR decode.
-public struct RawImageMetadata: Sendable, Equatable {
+public struct RawImageMetadata: Codable, Sendable, Equatable {
     public var decodeMode: RawDecodeMode
     public var highlightMode: RawHighlightMode
     /// True when decoded from a floating-point HDR source (OpenEXR, 32-bit float TIFF, or FP-DNG) without [0,1] clamping.

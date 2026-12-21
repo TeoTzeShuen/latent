@@ -1,0 +1,624 @@
+import AppKit
+import FilmSimCore
+import Foundation
+import Observation
+import SwiftUI
+
+enum LatentTab: String {
+    case lightTable, darkroom
+}
+
+/// State of the Light Table: which photos are listed, which are selected, rolls, and undoable actions on many photos.
+/// `DarkroomViewModel` keeps the photos themselves and the open one.
+@MainActor
+@Observable
+final class LibraryModel {
+    @ObservationIgnored unowned var model: DarkroomViewModel!
+
+    // MARK: - View state
+
+    private(set) var tab: LatentTab = LatentTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .lightTable
+    var source: LibrarySource = .all { didSet { if source != oldValue { refresh() } } }
+    var filter = LibraryFilter() { didSet { if filter != oldValue { refresh() } } }
+    var sort = LibrarySort(rawValue: UserDefaults.standard.string(forKey: "librarySort") ?? "") ?? .captureTime {
+        didSet {
+            UserDefaults.standard.set(sort.rawValue, forKey: "librarySort")
+            refresh()
+        }
+    }
+    var groupByDay = (UserDefaults.standard.object(forKey: "groupByDay") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(groupByDay, forKey: "groupByDay")
+            refresh()
+        }
+    }
+    static let cellSizeRange: ClosedRange<Double> = 120...360
+    var cellSize: Double = (UserDefaults.standard.object(forKey: "cellSize") as? Double) ?? 172 {
+        didSet { UserDefaults.standard.set(cellSize, forKey: "cellSize") }
+    }
+
+    // MARK: - Settings
+
+    var advanceAfterRating = (UserDefaults.standard.object(forKey: "advanceAfterRating") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(advanceAfterRating, forKey: "advanceAfterRating") }
+    }
+    var buildPreviewsOnImport = (UserDefaults.standard.object(forKey: "buildPreviewsOnImport") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(buildPreviewsOnImport, forKey: "buildPreviewsOnImport") }
+    }
+    var lightroomImport = LightroomImportChoice(rawValue: UserDefaults.standard.string(forKey: "lightroomImport") ?? "") ?? .ask {
+        didSet { UserDefaults.standard.set(lightroomImport.rawValue, forKey: "lightroomImport") }
+    }
+
+    // MARK: - The list
+
+    private(set) var sections: [LibrarySection] = []
+    /// `sections`, flattened: also the order of the Darkroom's frame list.
+    private(set) var ids: [UUID] = []
+    private(set) var counts: [LibrarySource: Int] = [:]
+    private(set) var folders: [String] = []
+    private(set) var cameras: [String] = []
+    /// Films in use, for the filter menu.
+    private(set) var usedStockIDs: [String] = []
+    /// Bumped when anything a cell shows may have changed.
+    private(set) var revision = 0
+    @ObservationIgnored private var indexByID: [UUID: Int] = [:]
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+
+    private(set) var selection: Set<UUID> = []
+    private(set) var focusID: UUID?
+
+    var rolls: [CatalogRoll] = []
+
+    func index(of id: UUID) -> Int? {
+        if let i = indexByID[id], i < model.frames.count, model.frames[i].id == id { return i }
+        return model.frames.firstIndex { $0.id == id }
+    }
+
+    func frame(_ id: UUID) -> RollFrame? { index(of: id).map { model.frames[$0] } }
+
+    func refresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        indexByID = Dictionary(uniqueKeysWithValues: model.frames.enumerated().map { ($1.id, $0) })
+        let items = model.frames.compactMap(Self.item)
+
+        var counts: [LibrarySource: Int] = [.all: items.count, .missing: items.count(where: \.isMissing)]
+        let lastImport = LibraryQuery.lastImportID(items)
+        counts[.lastImport] = lastImport.map { last in items.count { $0.importID == last } } ?? 0
+        for item in items { counts[.folder(item.folder), default: 0] += 1 }
+        for roll in rolls { counts[.roll(roll.id)] = roll.frameIDs.count }
+        if counts != self.counts { self.counts = counts }
+        let folders = Set(items.map(\.folder)).sorted {
+            ($0 as NSString).lastPathComponent.localizedStandardCompare(($1 as NSString).lastPathComponent) == .orderedAscending
+        }
+        if folders != self.folders { self.folders = folders }
+        let cameras = Set(items.compactMap(\.camera)).sorted()
+        if cameras != self.cameras { self.cameras = cameras }
+        let stocks = Set(items.compactMap(\.stockID)).sorted()
+        if stocks != usedStockIDs { usedStockIDs = stocks }
+        if source == .missing, counts[.missing] == 0 { source = .all; return }
+
+        let sections = LibraryQuery.sections(
+            items: items, source: source, rolls: rolls, filter: filter, sort: sort, groupByDay: groupByDay
+        )
+        if sections != self.sections {
+            let oldPosition = focusID.flatMap(ids.firstIndex) ?? 0
+            self.sections = sections
+            ids = sections.flatMap(\.ids)
+            let shown = Set(ids)
+            selection.formIntersection(shown)
+            // The focused photo left the list (rejected under a filter, removed): the one that took its place is next.
+            // With nothing listed it is kept, for when the search or filter is cleared.
+            if !ids.isEmpty, focusID.map({ !shown.contains($0) }) ?? true {
+                focus(ids[min(oldPosition, ids.count - 1)])
+            } else if focusID.map({ indexByID[$0] == nil }) ?? false {
+                focus(nil)
+            }
+        }
+        revision &+= 1
+    }
+
+    /// For changes made elsewhere, which can come in quick runs (slider drags, previews building).
+    func scheduleRefresh() {
+        guard refreshTask == nil else { return }
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            self?.refresh()
+        }
+    }
+
+    private static func item(_ frame: RollFrame) -> LibraryPhoto? {
+        // The HDR test chart isn't a photo.
+        guard frame.fileRef != nil else { return nil }
+        return LibraryPhoto(
+            id: frame.id, name: frame.name, folder: frame.folderPath, date: frame.capture?.date ?? frame.addedAt,
+            addedAt: frame.addedAt, flag: frame.flag, rating: frame.rating, stockID: frame.edit?.settings.stockID,
+            camera: frame.capture?.camera, importID: frame.importID, isMissing: frame.isOffline
+        )
+    }
+
+    /// The grid tells which cells are on screen and redraws single cells.
+    @ObservationIgnored var onScreenIDs: () -> [UUID] = { [] }
+    @ObservationIgnored var redraw: ([UUID]?) -> Void = { _ in }
+    /// Gives the grid the keyboard.
+    @ObservationIgnored var focusGrid: () -> Void = {}
+    func redrawCells(_ ids: [UUID]? = nil) { redraw(ids) }
+
+    var sourceTitle: String {
+        switch source {
+        case .all: return "All Photos"
+        case .lastImport: return "Last Import"
+        case .missing: return "Missing Files"
+        case let .roll(id): return rolls.first { $0.id == id }?.name ?? "Roll"
+        case let .folder(path): return (path as NSString).lastPathComponent
+        }
+    }
+
+    /// The film all selected photos have, if it is the same one and they were edited.
+    var commonStockID: String? {
+        let stocks = Set(targets.map { frame($0)?.edit?.settings.stockID })
+        return stocks.count == 1 ? stocks.first! : nil
+    }
+
+    // MARK: - Selection
+
+    /// Photos an action applies to: the open one in the Darkroom and the focused one in the loupe, else the whole selection.
+    var targets: [UUID] {
+        if tab == .darkroom { return model.activeFrameID.map { [$0] } ?? [] }
+        if isLoupeOpen { return focusID.map { [$0] } ?? [] }
+        return selectedIDs
+    }
+
+    /// The selection in list order.
+    var selectedIDs: [UUID] { ids.filter(selection.contains) }
+
+    func focus(_ id: UUID?) {
+        guard id != focusID else { return }
+        focusID = id
+        if tab == .lightTable {
+            isZoomed = false
+            model.scheduleStripRender(delay: 0.15)
+        }
+    }
+
+    func select(_ ids: Set<UUID>, focus id: UUID?) {
+        if selection != ids { selection = ids }
+        focus(id)
+    }
+
+    func selectAll() { select(Set(ids), focus: focusID ?? ids.first) }
+
+    /// Shows `ids` in `source` without filters, selected.
+    func reveal(_ ids: [UUID], in source: LibrarySource) {
+        filter = LibraryFilter()
+        self.source = source
+        refresh()
+        isLoupeOpen = false
+        // A whole import stays unselected except its first photo, so a stray key can't flag all of it.
+        let first = self.ids.first(where: Set(ids).contains)
+        select(first.map { [$0] } ?? [], focus: first)
+    }
+
+    // MARK: - Tabs
+
+    func setTab(_ new: LatentTab) {
+        guard new != tab else { return }
+        if new == .darkroom {
+            isLoupeOpen = false
+            tab = new
+            if let id = focusID, id != model.activeFrameID {
+                model.selectFrame(id)
+            }
+        } else {
+            model.commitPendingHistory()
+            tab = new
+            if let id = model.activeFrameID, ids.contains(id) { select([id], focus: id) }
+        }
+        UserDefaults.standard.set(new.rawValue, forKey: "tab")
+        model.scheduleStripRender(delay: 0.05)
+        refresh()
+    }
+
+    func openInDarkroom(_ id: UUID) {
+        if ids.contains(id) { focus(id) }
+        if tab != .darkroom {
+            isLoupeOpen = false
+            tab = .darkroom
+            UserDefaults.standard.set(tab.rawValue, forKey: "tab")
+        }
+        if id != model.activeFrameID { model.selectFrame(id) }
+        model.scheduleStripRender(delay: 0.05)
+    }
+
+    func engineReady() {
+        model.startPreviewQueue()
+        model.scheduleStripRender(delay: 0.1)
+    }
+
+    // MARK: - Loupe
+
+    private(set) var isLoupeOpen = false
+    var showsBefore = false
+    var isZoomed = false
+
+    /// Two to four selected photos are shown side by side; otherwise one at a time.
+    var loupeIDs: [UUID] {
+        let chosen = selectedIDs
+        if (2...4).contains(chosen.count) { return chosen }
+        return focusID.map { [$0] } ?? []
+    }
+
+    /// What the arrow keys step through in the loupe.
+    var loupeRange: [UUID] {
+        let chosen = selectedIDs
+        return chosen.count > 1 ? chosen : ids
+    }
+
+    func toggleLoupe() {
+        guard focusID != nil else { return }
+        isLoupeOpen.toggle()
+        isZoomed = false
+        showsBefore = false
+        if let id = focusID, selection.count <= 1 { select([id], focus: id) }
+    }
+
+    func step(_ offset: Int) {
+        let range = loupeRange
+        guard let id = focusID, let i = range.firstIndex(of: id) else { return }
+        let next = range[min(max(i + offset, 0), range.count - 1)]
+        select(selection.count > 1 ? selection : [next], focus: next)
+    }
+
+    // MARK: - Messages
+
+    struct Message: Equatable {
+        var text: String
+        var canUndo: Bool
+        let id = UUID()
+    }
+
+    private(set) var message: Message?
+
+    func show(_ text: String, canUndo: Bool = false) {
+        let new = Message(text: text, canUndo: canUndo)
+        message = new
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            if self?.message == new { self?.message = nil }
+        }
+    }
+
+    func dismissMessage() { message = nil }
+
+    // MARK: - Undo
+
+    private struct Marks { var flag: PhotoFlag?; var rating: Int }
+    private struct Look { var edit: CatalogFrameEdit?; var history: EditHistory? }
+    private enum Change {
+        case marks(before: [UUID: Marks], after: [UUID: Marks])
+        case look(before: [UUID: Look], after: [UUID: Look])
+        case rolls(before: [CatalogRoll], after: [CatalogRoll])
+        /// Frames with their index in the catalog, in ascending order.
+        case removal(frames: [(Int, RollFrame)], rollsBefore: [CatalogRoll])
+    }
+    private struct Step { var label: String; var change: Change }
+
+    private var undoSteps: [Step] = []
+    private var redoSteps: [Step] = []
+    var undoLabel: String? { undoSteps.last?.label }
+    var redoLabel: String? { redoSteps.last?.label }
+
+    private func record(_ label: String, _ change: Change) {
+        undoSteps.append(Step(label: label, change: change))
+        if undoSteps.count > 100 { undoSteps.removeFirst() }
+        redoSteps.removeAll()
+    }
+
+    func undo() {
+        guard let step = undoSteps.popLast() else { return }
+        apply(step.change, forward: false)
+        redoSteps.append(step)
+        show("Undid: \(step.label)")
+    }
+
+    func redo() {
+        guard let step = redoSteps.popLast() else { return }
+        apply(step.change, forward: true)
+        undoSteps.append(step)
+        show(step.label, canUndo: true)
+    }
+
+    /// Restoring an older look would overwrite the Darkroom's newer edit, so those steps go.
+    func frameEditedInDarkroom(_ id: UUID) {
+        func touches(_ step: Step) -> Bool {
+            if case let .look(before, _) = step.change { return before[id] != nil }
+            return false
+        }
+        if undoSteps.contains(where: touches) { undoSteps.removeAll(where: touches) }
+        if redoSteps.contains(where: touches) { redoSteps.removeAll(where: touches) }
+    }
+
+    private func apply(_ change: Change, forward: Bool) {
+        switch change {
+        case let .marks(before, after):
+            for (id, marks) in forward ? after : before {
+                guard let i = index(of: id) else { continue }
+                model.frames[i].flag = marks.flag
+                model.frames[i].rating = marks.rating
+            }
+        case let .look(before, after):
+            let looks = forward ? after : before
+            if let active = model.activeFrameID, looks[active] != nil { model.releaseActiveFrame() }
+            for (id, look) in looks {
+                guard let i = index(of: id) else { continue }
+                model.frames[i].edit = look.edit
+                model.frames[i].history = look.history
+            }
+            model.requestPreviews(Array(looks.keys))
+        case let .rolls(before, after):
+            rolls = forward ? after : before
+        case let .removal(frames, rollsBefore):
+            if forward {
+                delete(Set(frames.map(\.1.id)))
+            } else {
+                for (i, frame) in frames { model.frames.insert(frame, at: min(i, model.frames.count)) }
+                rolls = rollsBefore
+            }
+        }
+        refresh()
+        model.scheduleCatalogSave()
+    }
+
+    // MARK: - Flags and stars
+
+    func setFlag(_ flag: PhotoFlag?) {
+        mark(flag == .pick ? "Picked" : flag == .reject ? "Rejected" : "Unflagged") { $0.flag = flag }
+    }
+
+    func setRating(_ rating: Int) {
+        mark(rating == 0 ? "Stars cleared" : "Rated " + String(repeating: "★", count: rating)) { $0.rating = rating }
+    }
+
+    private func mark(_ label: String, _ change: (inout RollFrame) -> Void) {
+        let ids = targets
+        guard !ids.isEmpty else { return }
+        // Side by side, the photos stay put.
+        let next: UUID? = {
+            guard isLoupeOpen, advanceAfterRating, loupeIDs.count == 1, let id = focusID,
+                  let i = loupeRange.firstIndex(of: id), i + 1 < loupeRange.count else { return nil }
+            return loupeRange[i + 1]
+        }()
+        setMarks(ids, label: label, change)
+        if let next, self.ids.contains(next) { select(selection.count > 1 ? selection : [next], focus: next) }
+    }
+
+    private func setMarks(_ ids: [UUID], label: String, _ change: (inout RollFrame) -> Void) {
+        var before: [UUID: Marks] = [:]
+        var after: [UUID: Marks] = [:]
+        for id in ids {
+            guard let i = index(of: id) else { continue }
+            var frame = model.frames[i]
+            change(&frame)
+            guard frame.flag != model.frames[i].flag || frame.rating != model.frames[i].rating else { continue }
+            before[id] = Marks(flag: model.frames[i].flag, rating: model.frames[i].rating)
+            after[id] = Marks(flag: frame.flag, rating: frame.rating)
+            model.frames[i] = frame
+        }
+        guard !before.isEmpty else { return }
+        let text = label + subject(Array(before.keys))
+        record(text, .marks(before: before, after: after))
+        // One photo at a time the change is visible on the photo; no message needed.
+        if before.count > 1 { show(text, canUndo: true) }
+        refresh()
+        model.scheduleCatalogSave()
+    }
+
+    /// " · 6 photos", or the photo's name.
+    private func subject(_ ids: [UUID]) -> String {
+        " · " + (ids.count == 1 ? frame(ids[0])?.name ?? "1 photo" : "\(ids.count) photos")
+    }
+
+    /// Fills in flags and stars where the photo has none in Latent.
+    func applyImportedMarks(_ marks: [UUID: PhotoMarks]) {
+        let before = undoSteps.count
+        setMarks(Array(marks.keys), label: "Lightroom flags and ratings") { frame in
+            guard let mark = marks[frame.id] else { return }
+            if frame.flag == nil { frame.flag = mark.flag }
+            if frame.rating == 0 { frame.rating = mark.rating }
+        }
+        if undoSteps.count == before { show("These photos already have flags or ratings in Latent.") }
+    }
+
+    // MARK: - Looks
+
+    /// Applies `change` to each photo as one step of its history, and as one undo step here.
+    private func setLooks(_ label: String, _ change: (CatalogFrameEdit) -> CatalogFrameEdit) {
+        let ids = tab == .lightTable && isLoupeOpen && loupeIDs.count > 1 ? selectedIDs : targets
+        var before: [UUID: Look] = [:]
+        var after: [UUID: Look] = [:]
+        if let active = model.activeFrameID, ids.contains(active) { model.releaseActiveFrame() }
+        for id in ids {
+            guard let i = index(of: id) else { continue }
+            let old = model.frames[i].edit ?? model.defaultFrameEdit()
+            let new = change(old)
+            // Choosing the default film for an unedited photo is still a choice.
+            guard new != old || model.frames[i].edit == nil else { continue }
+            before[id] = Look(edit: model.frames[i].edit, history: model.frames[i].history)
+            model.ensureHistory(at: i)
+            model.frames[i].edit = new
+            model.frames[i].history?.record(new, label: label)
+            after[id] = Look(edit: new, history: model.frames[i].history)
+        }
+        guard !before.isEmpty else { return }
+        let text = label + subject(Array(before.keys))
+        record(text, .look(before: before, after: after))
+        show(text, canUndo: true)
+        refresh()
+        model.requestPreviews(ids)
+        model.scheduleCatalogSave()
+        model.scheduleStripRender(delay: 0.15)
+    }
+
+    func applyFilm(_ item: FilmStripItem) {
+        switch item.kind {
+        case let .stock(id, _):
+            setLooks(item.title) { $0.applyingStock(id) }
+        case let .recipe(recipe, _):
+            if let missing = model.missingAddonDescriptions(for: recipe).first {
+                model.errorMessage = "Recipe '\(recipe.name)' needs \(missing), which is not installed."
+            } else {
+                setLooks("Recipe: \(recipe.name)") { $0.applyingRecipe(recipe) }
+            }
+        }
+    }
+
+    func adjustExposure(by ev: Float) {
+        setLooks(ev > 0 ? "Exposure +⅓ EV" : "Exposure −⅓ EV") { $0.adjustingExposure(by: ev) }
+    }
+
+    func copyLook() {
+        if tab == .darkroom { model.copySettings() } else if let id = targets.count == 1 ? targets.first : focusID {
+            model.copySettings(from: id)
+            show("Copied settings from \(frame(id)?.name ?? "photo")")
+        }
+    }
+
+    func pasteLook(withoutExposure: Bool = false) {
+        guard let copied = model.copiedEdit else { return }
+        if tab == .darkroom, !withoutExposure { return model.pasteSettings() }
+        let reopen = tab == .darkroom ? model.activeFrameID : nil
+        setLooks(withoutExposure ? "Paste Settings Without Exposure" : "Paste Settings") {
+            withoutExposure ? copied.pastedWithoutExposureAndWB(onto: $0) : copied.pasted(onto: $0)
+        }
+        if let reopen { model.selectFrame(reopen) }
+    }
+
+    func resetLook() {
+        if tab == .darkroom { return model.resetSettings() }
+        let defaults = model.defaultFrameEdit()
+        setLooks("Reset Settings") { _ in defaults }
+    }
+
+    // MARK: - Rolls
+
+    private func changeRolls(_ label: String, _ change: (inout [CatalogRoll]) -> Void) {
+        let before = rolls
+        change(&rolls)
+        guard rolls != before else { return }
+        record(label, .rolls(before: before, after: rolls))
+        refresh()
+        model.scheduleCatalogSave()
+    }
+
+    func newRoll(with ids: [UUID]) {
+        if let name = askName(title: "New Roll", action: "Create", value: "") { addRoll(named: name, with: ids) }
+    }
+
+    func addRoll(named name: String, with ids: [UUID]) {
+        let roll = CatalogRoll(name: name, frameIDs: ids)
+        changeRolls("New Roll “\(name)”") { $0.append(roll) }
+        if ids.isEmpty { source = .roll(roll.id) } else { show("New roll “\(name)”\(subject(ids))", canUndo: true) }
+    }
+
+    func renameRoll(_ roll: CatalogRoll) {
+        guard let name = askName(title: "Rename Roll", action: "Rename", value: roll.name) else { return }
+        changeRolls("Rename Roll") { rolls in
+            if let i = rolls.firstIndex(where: { $0.id == roll.id }) { rolls[i].name = name }
+        }
+    }
+
+    func deleteRoll(_ roll: CatalogRoll) {
+        changeRolls("Delete Roll “\(roll.name)”") { $0.removeAll { $0.id == roll.id } }
+        if source == .roll(roll.id) { source = .all }
+        show("Deleted roll “\(roll.name)”. Its photos are still in the catalog.", canUndo: true)
+    }
+
+    func moveRolls(from offsets: IndexSet, to destination: Int) {
+        changeRolls("Reorder Rolls") { $0.move(fromOffsets: offsets, toOffset: destination) }
+    }
+
+    func add(_ ids: [UUID], to rollID: UUID) {
+        guard let roll = rolls.first(where: { $0.id == rollID }) else { return }
+        let new = ids.filter { !roll.frameIDs.contains($0) }
+        guard !new.isEmpty else { return show("Already in “\(roll.name)”.") }
+        let label = "Added to “\(roll.name)”\(subject(new))"
+        changeRolls(label) { rolls in
+            if let i = rolls.firstIndex(where: { $0.id == rollID }) { rolls[i].frameIDs += new }
+        }
+        show(label, canUndo: true)
+    }
+
+    private func askName(title: String, action: String, value: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        let field = NSTextField(string: value)
+        field.placeholderString = "Name"
+        field.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    // MARK: - Removing
+
+    /// ⌫: from the roll being shown, else from the catalog.
+    func removeTargets() {
+        let ids = targets
+        guard !ids.isEmpty else { return }
+        if tab == .lightTable, case let .roll(rollID) = source, let roll = rolls.first(where: { $0.id == rollID }) {
+            let gone = Set(ids)
+            let label = "Removed from “\(roll.name)”\(subject(ids))"
+            changeRolls(label) { rolls in
+                if let i = rolls.firstIndex(where: { $0.id == rollID }) { rolls[i].frameIDs.removeAll(where: gone.contains) }
+            }
+            show(label, canUndo: true)
+        } else {
+            removeFromCatalog(ids)
+        }
+    }
+
+    var rejectsInView: [UUID] { ids.filter { frame($0)?.flag == .reject } }
+
+    /// Forgets the photos after asking. The files are never touched.
+    func removeFromCatalog(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return show("There are no rejected photos here.") }
+        let alert = NSAlert()
+        let what = ids.count == 1 ? "“\(frame(ids[0])?.name ?? "this photo")”" : "\(ids.count) photos"
+        alert.messageText = "Remove \(what) from Latent?"
+        alert.informativeText = "The file\(ids.count == 1 ? " stays" : "s stay") on disk. Latent forgets \(ids.count == 1 ? "its" : "their") edits, flags and stars."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { forget(ids) }
+    }
+
+    func forget(_ ids: [UUID]) {
+        let rollsBefore = rolls
+        let gone = Set(ids)
+        model.commitPendingHistory()
+        let removed = model.frames.enumerated().filter { gone.contains($1.id) }.map { ($0, $1) }
+        let label = "Removed\(subject(ids))"
+        delete(gone)
+        record(label, .removal(frames: removed, rollsBefore: rollsBefore))
+        show(label, canUndo: true)
+        refresh()
+        model.scheduleCatalogSave()
+    }
+
+    /// Thumbnails stay on disk until the next launch, so undo gets them back.
+    private func delete(_ gone: Set<UUID>) {
+        let wasActive = model.activeFrameID.map(gone.contains) ?? false
+        if wasActive { model.releaseActiveFrame() }
+        model.frames.removeAll { gone.contains($0.id) }
+        for i in rolls.indices { rolls[i].frameIDs.removeAll(where: gone.contains) }
+        if let worker = model.worker {
+            Task { for id in gone { await worker.removeCachedProxies(frameID: id) } }
+        }
+        refresh()
+        if wasActive, tab == .darkroom, let next = focusID { model.selectFrame(next) }
+    }
+}

@@ -89,6 +89,50 @@ extension CatalogFileRef {
     }
 }
 
+public enum PhotoFlag: String, Codable, Sendable {
+    case pick
+    case reject
+}
+
+/// Capture details read from the photo file once, for sorting, filtering and the Info panel.
+public struct CaptureInfo: Codable, Sendable, Equatable {
+    /// Camera clock time stored as if it were GMT, so day groups don't move with the Mac's time zone.
+    /// Falls back to the file's modification date.
+    public var date: Date?
+    public var camera: String?
+    public var lens: String?
+    public var iso: Int?
+    public var shutterSeconds: Double?
+    public var aperture: Double?
+    public var focalLengthMm: Double?
+
+    public init(
+        date: Date? = nil, camera: String? = nil, lens: String? = nil, iso: Int? = nil,
+        shutterSeconds: Double? = nil, aperture: Double? = nil, focalLengthMm: Double? = nil
+    ) {
+        self.date = date
+        self.camera = camera
+        self.lens = lens
+        self.iso = iso
+        self.shutterSeconds = shutterSeconds
+        self.aperture = aperture
+        self.focalLengthMm = focalLengthMm
+    }
+}
+
+/// A user-made album. A photo can be in several rolls.
+public struct CatalogRoll: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var name: String
+    public var frameIDs: [UUID]
+
+    public init(id: UUID = UUID(), name: String, frameIDs: [UUID] = []) {
+        self.id = id
+        self.name = name
+        self.frameIDs = frameIDs
+    }
+}
+
 public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID
     public var name: String
@@ -103,6 +147,15 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var edit: CatalogFrameEdit?
     /// nil = no history recorded yet (Phase 1 catalogs).
     public var history: EditHistory?
+    public var flag: PhotoFlag?
+    /// 1–5; nil = unrated.
+    public var rating: Int?
+    /// Shared by the photos added together ("Last Import").
+    public var importID: UUID?
+    /// nil = not read from the file yet.
+    public var capture: CaptureInfo?
+    /// `PreviewKey` of the edit the saved thumbnail shows; nil or different = the thumbnail is out of date.
+    public var previewKey: String?
 
     public init(
         id: UUID = UUID(),
@@ -113,7 +166,12 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         fullWidth: Int = 0,
         fullHeight: Int = 0,
         edit: CatalogFrameEdit? = nil,
-        history: EditHistory? = nil
+        history: EditHistory? = nil,
+        flag: PhotoFlag? = nil,
+        rating: Int? = nil,
+        importID: UUID? = nil,
+        capture: CaptureInfo? = nil,
+        previewKey: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -124,25 +182,42 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         self.fullHeight = fullHeight
         self.edit = edit
         self.history = history
+        self.flag = flag
+        self.rating = rating
+        self.importID = importID
+        self.capture = capture
+        self.previewKey = previewKey
     }
 }
 
 public struct LatentCatalog: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
     public static let empty = LatentCatalog()
 
     public var schemaVersion: Int
     public var activeFrameID: UUID?
     public var frames: [CatalogFrame]
+    public var rolls: [CatalogRoll]
 
     public init(
         schemaVersion: Int = LatentCatalog.currentSchemaVersion,
         activeFrameID: UUID? = nil,
-        frames: [CatalogFrame] = []
+        frames: [CatalogFrame] = [],
+        rolls: [CatalogRoll] = []
     ) {
         self.schemaVersion = schemaVersion
         self.activeFrameID = activeFrameID
         self.frames = frames
+        self.rolls = rolls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        activeFrameID = try c.decodeIfPresent(UUID.self, forKey: .activeFrameID)
+        frames = try c.decode([CatalogFrame].self, forKey: .frames)
+        // Absent in schema 1.
+        rolls = try c.decodeIfPresent([CatalogRoll].self, forKey: .rolls) ?? []
     }
 }
 
@@ -150,10 +225,13 @@ public struct CatalogLoadResult: Sendable {
     public var catalog: LatentCatalog
     /// Human-readable; shown in the UI.
     public var warning: String?
+    /// The file was written by a newer Latent: saving it from here would drop what this version doesn't know about.
+    public var isReadOnly: Bool
 
-    public init(catalog: LatentCatalog, warning: String? = nil) {
+    public init(catalog: LatentCatalog, warning: String? = nil, isReadOnly: Bool = false) {
         self.catalog = catalog
         self.warning = warning
+        self.isReadOnly = isReadOnly
     }
 }
 
@@ -175,8 +253,12 @@ public struct CatalogStore: Sendable {
             .appendingPathComponent("Catalog", isDirectory: true)
     }
 
-    public var catalogURL: URL { directory.appendingPathComponent("catalog.json") }
-    public var backupURL: URL { directory.appendingPathComponent("catalog.bak.json") }
+    public var catalogURL: URL { directory.appendingPathComponent("catalog-v2.json") }
+    public var backupURL: URL { directory.appendingPathComponent("catalog-v2.bak.json") }
+    /// Schema 1 files. Older builds ignore the schema number and drop fields they don't know, so schema 2 has its own file
+    /// and these are only ever read.
+    public var legacyCatalogURL: URL { directory.appendingPathComponent("catalog.json") }
+    public var legacyBackupURL: URL { directory.appendingPathComponent("catalog.bak.json") }
 
     private static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
@@ -194,14 +276,25 @@ public struct CatalogStore: Sendable {
     public func load() -> CatalogLoadResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: catalogURL.path) else {
-            return CatalogLoadResult(catalog: .empty, warning: nil)
+            return loadLegacy()
         }
         let decoder = Self.makeDecoder()
 
-        if let data = try? Data(contentsOf: catalogURL),
-           let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
-            try? data.write(to: backupURL, options: .atomic)
-            return Self.validated(catalog, warnings: [])
+        if let data = try? Data(contentsOf: catalogURL) {
+            if let version = (try? decoder.decode(SchemaProbe.self, from: data))?.schemaVersion,
+               version > LatentCatalog.currentSchemaVersion {
+                let warning = "This catalog was saved by a newer version of Latent. Changes made here won't be saved."
+                var result = CatalogLoadResult(catalog: .empty, warning: warning, isReadOnly: true)
+                if let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
+                    result = Self.validated(catalog, warnings: [warning])
+                    result.isReadOnly = true
+                }
+                return result
+            }
+            if let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
+                try? data.write(to: backupURL, options: .atomic)
+                return Self.validated(catalog, warnings: [])
+            }
         }
 
         // catalog.json is unreadable or corrupt: move it aside so a later save can't overwrite it.
@@ -219,9 +312,40 @@ public struct CatalogStore: Sendable {
                 warnings: ["The catalog was damaged and has been restored from backup. \(asideNote)"]
             )
         }
+        let legacy = loadLegacy()
+        if !legacy.catalog.frames.isEmpty {
+            return CatalogLoadResult(
+                catalog: legacy.catalog,
+                warning: "The catalog was damaged and an older one was used instead. \(asideNote)"
+            )
+        }
         return CatalogLoadResult(
             catalog: .empty,
             warning: "The catalog was damaged and no usable backup exists, so the Light Table is empty. \(asideNote)"
+        )
+    }
+
+    private struct SchemaProbe: Decodable { let schemaVersion: Int }
+
+    /// Reads a schema 1 catalog without touching its files.
+    private func loadLegacy() -> CatalogLoadResult {
+        guard FileManager.default.fileExists(atPath: legacyCatalogURL.path) else {
+            return CatalogLoadResult(catalog: .empty)
+        }
+        let decoder = Self.makeDecoder()
+        for (url, warnings) in [
+            (legacyCatalogURL, []),
+            (legacyBackupURL, ["The previous catalog was damaged; its backup was used."]),
+        ] {
+            if let data = try? Data(contentsOf: url),
+               var catalog = try? decoder.decode(LatentCatalog.self, from: data) {
+                catalog.schemaVersion = LatentCatalog.currentSchemaVersion
+                return Self.validated(catalog, warnings: warnings)
+            }
+        }
+        return CatalogLoadResult(
+            catalog: .empty,
+            warning: "The previous catalog (\(legacyCatalogURL.lastPathComponent)) could not be read. It was left in place."
         )
     }
 

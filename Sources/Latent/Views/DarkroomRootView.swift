@@ -8,22 +8,36 @@ struct DarkroomRootView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: sidebarVisibility) {
-            LightTableSidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 340)
-        } detail: {
-            detail
-                .toolbar {
-                    DarkroomToolbar(model: model)
+            Group {
+                if model.library.tab == .lightTable {
+                    LibrarySidebar(model: model)
+                } else {
+                    FrameListSidebar(model: model)
                 }
+            }
+            .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 340)
+        } detail: {
+            Group {
+                if model.library.tab == .lightTable {
+                    LightTableView(model: model)
+                        .toolbar { LightTableToolbar(model: model) }
+                } else {
+                    darkroom
+                        .toolbar { DarkroomToolbar(model: model) }
+                }
+            }
+                .overlay { dropHighlight }
+                .overlay(alignment: .top) { errorBanner }
                 .navigationTitle(model.windowTitle)
                 .navigationSubtitle(model.windowSubtitle)
         }
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 1330 }, action: { model.isWindowNarrow = $0 })
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }
     }
 
-    /// The Light Table column follows `showRollSidebar` (toolbar toggle, View menu ⌃⌘S).
+    /// The sidebar follows `showRollSidebar` (toolbar toggle, View menu ⌃⌘S).
     private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { model.showRollSidebar ? .all : .detailOnly },
@@ -31,9 +45,60 @@ struct DarkroomRootView: View {
         )
     }
 
-    private var detail: some View {
+    @ViewBuilder
+    private var dropHighlight: some View {
+        if model.isDropTargeted {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(DarkroomTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                .background(DarkroomTheme.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                .padding(14)
+                .overlay {
+                    Label("Drop RAW files, folders or add-ons", systemImage: "film.stack")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DarkroomTheme.amber)
+                        .floatingCapsule()
+                }
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var errorBanner: some View {
+        if let err = model.errorMessage {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
+                Text(err)
+                    .lineLimit(3)
+                Button {
+                    model.errorMessage = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
+            }
+            .font(.system(size: 11.5))
+            .floatingCapsule()
+            .frame(maxWidth: 620)
+            .padding(.top, 12)
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private var darkroom: some View {
         ZStack {
             canvas
+
+            if model.activeFrameID == nil {
+                VStack(spacing: 10) {
+                    Text("No photo open")
+                        .font(.system(size: 15, weight: .semibold))
+                    Button("Choose One on the Light Table") { model.library.setTab(.lightTable) }
+                }
+            }
 
             if model.isDecodingRaw {
                 HStack(spacing: 10) {
@@ -42,44 +107,6 @@ struct DarkroomRootView: View {
                 }
                 .font(.system(size: 12))
                 .floatingCapsule()
-            }
-
-            if model.isDropTargeted {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(DarkroomTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
-                    .background(DarkroomTheme.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-                    .padding(14)
-                    .overlay {
-                        Label("Drop RAW files or add-ons", systemImage: "film.stack")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DarkroomTheme.amber)
-                            .floatingCapsule()
-                    }
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .top) {
-            if let err = model.errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.octagon.fill")
-                        .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
-                    Text(err)
-                        .lineLimit(3)
-                    Button {
-                        model.errorMessage = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Dismiss")
-                    .accessibilityLabel("Dismiss")
-                }
-                .font(.system(size: 11.5))
-                .floatingCapsule()
-                .frame(maxWidth: 620)
-                .padding(.top, 12)
-                .padding(.horizontal, 16)
             }
         }
         .overlay(alignment: .topLeading) {

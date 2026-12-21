@@ -63,10 +63,11 @@ struct LatentApp: App {
         Window("Latent", id: "main") {
             DarkroomRootView(model: model)
                 .preferredColorScheme(.dark)
-                .frame(minWidth: 1120, minHeight: 720)
+                .frame(minWidth: 1180, minHeight: 720)
                 .onAppear {
+                    LibraryKeys.install(model)
                     appDelegate.onOpenURLs = { urls in
-                        model.importFiles(urls: urls)
+                        model.importFiles(urls: urls, fromFinder: true)
                     }
                     appDelegate.onWillTerminate = {
                         model.saveCatalogNow()
@@ -77,7 +78,16 @@ struct LatentApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(before: .toolbar) {
-                Button(model.showRollSidebar ? "Hide Light Table" : "Show Light Table") {
+                Button("Light Table") { model.library.setTab(.lightTable) }
+                    .disabled(model.library.tab == .lightTable)
+                Button("Darkroom") { model.library.setTab(.darkroom) }
+                    .disabled(model.library.tab == .darkroom)
+                Toggle("Group by Day", isOn: Binding(
+                    get: { model.library.groupByDay }, set: { model.library.groupByDay = $0 }
+                ))
+                Divider()
+
+                Button(model.showRollSidebar ? "Hide Sidebar" : "Show Sidebar") {
                     model.showRollSidebar.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .control])
@@ -106,7 +116,7 @@ struct LatentApp: App {
             }
 
             CommandGroup(replacing: .newItem) {
-                Button("Open RAW…") {
+                Button("Add Photos or Folder…") {
                     model.presentOpenPanel()
                 }
                 .keyboardShortcut("o", modifiers: .command)
@@ -147,27 +157,51 @@ struct LatentApp: App {
                     model.developFullResolution()
                 }
                 .keyboardShortcut("d", modifiers: .command)
-                .disabled(model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
+                .disabled(model.library.tab != .darkroom || model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
 
                 Button("Export Image…") {
                     model.presentExportPanel()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
+                .disabled(model.library.tab != .darkroom || model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
             }
 
             CommandGroup(replacing: .undoRedo) {
-                Button(model.undoMenuTitle) {
-                    model.undo()
+                let library = model.library
+                let onTable = library.tab == .lightTable
+                Button(onTable ? library.undoLabel.map { "Undo \($0)" } ?? "Undo" : model.undoMenuTitle) {
+                    onTable ? library.undo() : model.undo()
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!model.canUndo)
+                .disabled(onTable ? library.undoLabel == nil : !model.canUndo)
 
-                Button(model.redoMenuTitle) {
-                    model.redo()
+                Button(onTable ? library.redoLabel.map { "Redo \($0)" } ?? "Redo" : model.redoMenuTitle) {
+                    onTable ? library.redo() : model.redo()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!model.canRedo)
+                .disabled(onTable ? library.redoLabel == nil : !model.canRedo)
+            }
+
+            CommandMenu("Photo") {
+                let library = model.library
+                let none = library.targets.isEmpty
+                Button("Select All Photos") { library.selectAll() }
+                    .disabled(library.tab != .lightTable || library.ids.isEmpty)
+                Divider()
+                Button("Pick") { library.setFlag(.pick) }.disabled(none)
+                Button("Reject") { library.setFlag(.reject) }.disabled(none)
+                Button("Unflag") { library.setFlag(nil) }.disabled(none)
+                Menu("Stars") {
+                    ForEach(0...5, id: \.self) { n in
+                        Button(n == 0 ? "None" : String(repeating: "★", count: n)) { library.setRating(n) }
+                    }
+                }
+                .disabled(none)
+                Divider()
+                Button("New Roll from Selection…") { library.newRoll(with: library.targets) }.disabled(none)
+                Button("Read Lightroom Flags and Ratings") { model.importLightroomMarks(for: library.targets) }.disabled(none)
+                Divider()
+                Button("Remove…") { library.removeTargets() }.disabled(none)
             }
 
             CommandMenu("Darkroom") {
@@ -189,27 +223,33 @@ struct LatentApp: App {
                 Divider()
 
                 Button("Copy Settings") {
-                    model.copySettings()
+                    model.library.copyLook()
                 }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
-                .disabled(model.activeFrameID == nil)
+                .disabled(model.library.targets.isEmpty)
 
                 Button(model.copiedFromName.map { "Paste Settings from \($0)" } ?? "Paste Settings") {
-                    model.pasteSettings()
+                    model.library.pasteLook()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
-                .disabled(!model.canPasteSettings)
+                .disabled(model.copiedEdit == nil || model.library.targets.isEmpty)
+
+                Button("Paste Without Exposure and White Balance") {
+                    model.library.pasteLook(withoutExposure: true)
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift, .option])
+                .disabled(model.copiedEdit == nil || model.library.targets.isEmpty)
 
                 Button("Reset Settings") {
-                    model.resetSettings()
+                    model.library.resetLook()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(model.activeFrameID == nil)
+                .disabled(model.library.targets.isEmpty)
 
-                Button("Generate Missing Previews") {
+                Button("Build Missing Previews") {
                     model.generateMissingPreviews()
                 }
-                .disabled(model.batchProgress != nil || model.framesMissingPreviews.isEmpty)
+                .disabled(model.batchProgress != nil)
 
                 Divider()
 

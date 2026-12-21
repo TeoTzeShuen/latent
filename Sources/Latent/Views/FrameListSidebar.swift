@@ -2,27 +2,30 @@ import AppKit
 import FilmSimCore
 import SwiftUI
 
-// MARK: - Left Sidebar (Light Table / Film Roll)
+// MARK: - Darkroom sidebar
 
-/// Native sidebar list of the catalog's frames. Arrow keys move the selection; the context menu carries the
-/// per-frame commands; the bottom bar adds photos.
-struct LightTableSidebar: View {
+/// The Darkroom's list of frames: what the Light Table shows, in the same order. Arrow keys move the selection; the
+/// context menu carries the per-frame commands; the bottom bar adds photos.
+struct FrameListSidebar: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
+        let frames = listedFrames
+        ScrollViewReader { scroll in
         List(selection: selection) {
             Section {
-                ForEach(model.frames) { frame in
-                    LightTableRow(model: model, frame: frame)
+                ForEach(frames) { frame in
+                    FrameRow(model: model, frame: frame)
                         .tag(frame.id)
                         .contextMenu { contextMenu(for: frame) }
                 }
             } header: {
                 HStack {
-                    Text("Light Table")
+                    Text(model.library.sourceTitle + (model.library.filter.isActive ? " · filtered" : ""))
+                        .lineLimit(1)
                     Spacer()
-                    if !model.frames.isEmpty {
-                        Text("\(model.frames.count) frame\(model.frames.count == 1 ? "" : "s")")
+                    if !frames.isEmpty {
+                        Text("\(frames.count) frame\(frames.count == 1 ? "" : "s")")
                             .fontWeight(.regular)
                             .monospacedDigit()
                     }
@@ -35,7 +38,7 @@ struct LightTableSidebar: View {
         // a hand-drawn highlight would lose the native list's keyboard and VoiceOver behaviour.
         .listStyle(.sidebar)
         .overlay {
-            if model.frames.isEmpty {
+            if frames.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "film.stack")
                         .font(.system(size: 26))
@@ -52,13 +55,25 @@ struct LightTableSidebar: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBar
         }
+        .onChange(of: model.activeFrameID, initial: true) { _, id in
+            if let id { DispatchQueue.main.async { scroll.scrollTo(id) } }
+        }
+        }
+    }
+
+    /// The open frame is listed even if the filter hides it (or it is the HDR chart).
+    private var listedFrames: [RollFrame] {
+        let ids = model.library.ids
+        var frames = ids.compactMap(model.library.frame)
+        if let active = model.activeFrame, !ids.contains(active.id) { frames.insert(active, at: 0) }
+        return frames
     }
 
     private var selection: Binding<UUID?> {
         Binding(
             get: { model.activeFrameID },
             set: { id in
-                if let id, id != model.activeFrameID { model.selectFrame(id) }
+                if let id, id != model.activeFrameID { model.library.openInDarkroom(id) }
             }
         )
     }
@@ -66,7 +81,7 @@ struct LightTableSidebar: View {
     private var bottomBar: some View {
         HStack(spacing: 4) {
             Menu {
-                Button("Open RAW…") { model.presentOpenPanel() }
+                Button("Add Photos or Folder…") { model.presentOpenPanel() }
                 Button("Merge HDR Brackets…") { model.presentMergeBracketsPanel() }
                 Divider()
                 Button("HDR Test Chart") { model.loadSyntheticChart() }
@@ -102,13 +117,15 @@ struct LightTableSidebar: View {
                 model.locateFrame(frame.id)
             }
         }
-        Button("Remove from Light Table") {
-            model.removeFrame(frame.id)
+        if frame.fileRef != nil {
+            Button("Remove from Latent…") {
+                model.library.removeFromCatalog([frame.id])
+            }
         }
     }
 }
 
-private struct LightTableRow: View {
+private struct FrameRow: View {
     @Bindable var model: DarkroomViewModel
     let frame: RollFrame
 
@@ -132,6 +149,12 @@ private struct LightTableRow: View {
                             .help("Developed at full resolution")
                             .accessibilityLabel("Developed")
                     }
+                    if let flag = frame.flag {
+                        Image(systemName: flag == .pick ? "flag.fill" : "xmark")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(flag == .pick ? AnyShapeStyle(DarkroomTheme.secondaryText) : AnyShapeStyle(.red))
+                            .accessibilityLabel(flag == .pick ? "Picked" : "Rejected")
+                    }
                 }
                 Text(subtitle)
                     .font(.system(size: 10.5))
@@ -148,8 +171,8 @@ private struct LightTableRow: View {
 
     @ViewBuilder
     private var thumbnail: some View {
-        if let image = model.thumbnails[frame.id] {
-            Image(nsImage: image)
+        if let image = model.thumbnails.image(frame.id) {
+            Image(decorative: image, scale: 1)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
         } else {
@@ -165,10 +188,9 @@ private struct LightTableRow: View {
     private var subtitle: String {
         if frame.isOffline { return "Offline · Locate…" }
         var parts: [String] = []
-        if frame.fullWidth > 0 {
-            parts.append("\(frame.fullWidth)×\(frame.fullHeight)")
-        }
         if let stock = stockName { parts.append(stock) }
+        if frame.rating > 0 { parts.append(String(repeating: "★", count: frame.rating)) }
+        if parts.isEmpty, frame.fullWidth > 0 { parts.append("\(frame.fullWidth)×\(frame.fullHeight)") }
         return parts.joined(separator: " · ")
     }
 

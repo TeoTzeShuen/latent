@@ -82,6 +82,12 @@ python3 scripts/generate_packs.py --list
   brew install libraw pkg-config
   ```
 
+## The App
+
+Latent has two tabs. The **Light Table** is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look
+closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. The **Darkroom** (`D`, `G` to go back) edits one
+photo. Photos are never moved or changed. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
+
 ## Quick Start
 
 ```bash

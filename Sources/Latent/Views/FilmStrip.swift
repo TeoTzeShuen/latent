@@ -91,6 +91,29 @@ struct FilmStripView: View {
     }
 
     var body: some View {
+        if model.library.tab == .lightTable {
+            VStack(spacing: 0) {
+                caption
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                    .floatingBackground(Capsule())
+                strip
+            }
+        } else {
+            strip
+        }
+    }
+
+    /// On the Light Table a click changes the whole selection, so say how many photos that is.
+    private var caption: some View {
+        let count = model.library.selection.count
+        let name = model.library.focusID.flatMap(model.library.frame)?.name ?? ""
+        return Text(count > 1 ? "Apply a film to **\(count) photos** · previewing \(name)" : "Apply a film to \(name)")
+            .font(.system(size: 11.5))
+            .lineLimit(1)
+    }
+
+    private var strip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
                 ForEach(elements) { element in
@@ -157,7 +180,7 @@ struct FilmStripView: View {
                 } else {
                     Rectangle()
                         .fill(Color(white: 0.17))
-                        .overlay(ProgressView().controlSize(.mini).opacity(model.activeFrameID == nil ? 0 : 1))
+                        .overlay(ProgressView().controlSize(.mini).opacity(model.stripFrameID == nil ? 0 : 1))
                 }
                 Text(item.title)
                     .font(.system(size: 9.5, weight: .medium))
@@ -185,8 +208,9 @@ struct FilmStripView: View {
     }
 
     private func isSelected(_ item: FilmStripItem) -> Bool {
-        if case let .stock(id, _) = item.kind { return id == model.stockID }
-        return false
+        guard case let .stock(id, _) = item.kind else { return false }
+        guard model.library.tab == .lightTable else { return id == model.stockID }
+        return model.library.commonStockID == id
     }
 
     @ViewBuilder

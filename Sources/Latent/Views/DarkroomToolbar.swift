@@ -8,7 +8,9 @@ struct DarkroomToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
-        // The Light Table toggle is NavigationSplitView's own sidebar button.
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }
+
+        // The sidebar toggle is NavigationSplitView's own button.
         ToolbarItemGroup(placement: .navigation) {
             Toggle(isOn: beforeBinding) {
                 Label("Before", systemImage: "rectangle.lefthalf.filled")
@@ -99,12 +101,15 @@ struct DarkroomToolbar: ToolbarContent {
             .help("Zoom out")
             .accessibilityLabel("Zoom out")
 
-            Slider(value: $model.zoomSliderPosition, in: 0...1)
-                .controlSize(.small)
-                .tint(DarkroomTheme.amber)
-                .frame(width: 90)
-                .help("Zoom")
-                .accessibilityLabel("Zoom")
+            // Narrow windows need the room for Develop, which would end up in the overflow menu.
+            if !model.isWindowNarrow {
+                Slider(value: $model.zoomSliderPosition, in: 0...1)
+                    .controlSize(.small)
+                    .tint(DarkroomTheme.amber)
+                    .frame(width: 90)
+                    .help("Zoom")
+                    .accessibilityLabel("Zoom")
+            }
 
             Button {
                 model.stepZoom(in: true)
@@ -146,8 +151,8 @@ struct DarkroomToolbar: ToolbarContent {
             Button("Open Add-ons Folder") { model.openAddonsFolder() }
             Button("Reload Add-ons") { model.reloadAddons() }
             Divider()
-            Button("Generate Missing Previews") { model.generateMissingPreviews() }
-                .disabled(model.batchProgress != nil || model.framesMissingPreviews.isEmpty)
+            Button("Build Missing Previews") { model.generateMissingPreviews() }
+                .disabled(model.batchProgress != nil)
         } label: {
             Label("More", systemImage: "ellipsis.circle")
         }
@@ -225,11 +230,16 @@ struct DarkroomToolbar: ToolbarContent {
 extension DarkroomViewModel {
     /// Window title: the active frame's name.
     var windowTitle: String {
-        activeFrame?.name ?? "Latent"
+        guard library.tab == .darkroom else { return library.sourceTitle }
+        return activeFrame?.name ?? "Latent"
     }
 
     /// Window subtitle: full size · stock · readout.
     var windowSubtitle: String {
+        guard library.tab == .darkroom else {
+            let count = library.ids.count, selected = library.selection.count
+            return "\(count) photo\(count == 1 ? "" : "s")" + (selected > 0 ? " · \(selected) selected" : "")
+        }
         guard let frame = activeFrame else { return "" }
         var parts: [String] = []
         if frame.fullWidth > 0 {

@@ -9,14 +9,15 @@ public enum PreviewThumbnailError: Error {
 }
 
 public enum PreviewThumbnail {
-    public static let defaultMaxLongEdge = 256
+    public static let defaultMaxLongEdge = 640
 
     /// Downscales a display texture (linear values in `linearColorSpace`, e.g. `.rgba16Float`, any storage mode) to fit
-    /// `maxLongEdge` (aspect preserved, never upscaled) and encodes a Display P3 JPEG (quality 0.8).
+    /// `maxLongEdge` (aspect preserved, never upscaled), after an optional exposure gain, and encodes a Display P3 JPEG (quality 0.8).
     public static func jpegData(
         from texture: MTLTexture,
         linearColorSpace: CGColorSpace,
         maxLongEdge: Int = defaultMaxLongEdge,
+        exposureEV: Float = 0,
         context: CIContext
     ) throws -> Data {
         guard var image = CIImage(mtlTexture: texture, options: [.colorSpace: linearColorSpace]) else {
@@ -26,6 +27,8 @@ public enum PreviewThumbnail {
         // Flip vertically within the image extent so row 0 is the top of the JPEG.
         let extent = image.extent
         image = image.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -extent.height))
+
+        if exposureEV != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: exposureEV]) }
 
         let longEdge = max(extent.width, extent.height)
         if maxLongEdge > 0, longEdge > CGFloat(maxLongEdge) {
