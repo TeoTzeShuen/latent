@@ -169,17 +169,19 @@ struct LatentApp: App {
             CommandGroup(replacing: .undoRedo) {
                 let library = model.library
                 let onTable = library.tab == .lightTable
-                Button(onTable ? library.undoLabel.map { "Undo \($0)" } ?? "Undo" : model.undoMenuTitle) {
-                    onTable ? library.undo() : model.undo()
+                // In crop mode ⌘Z steps back inside the session (one drag, ratio, angle or Level).
+                let cropping = model.isCropping
+                Button(cropping ? "Undo Crop Step" : onTable ? library.undoLabel.map { "Undo \($0)" } ?? "Undo" : model.undoMenuTitle) {
+                    cropping ? model.cropUndo() : onTable ? library.undo() : model.undo()
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(onTable ? library.undoLabel == nil : !model.canUndo)
+                .disabled(cropping ? model.cropSession?.editor.canUndo != true : onTable ? library.undoLabel == nil : !model.canUndo)
 
-                Button(onTable ? library.redoLabel.map { "Redo \($0)" } ?? "Redo" : model.redoMenuTitle) {
-                    onTable ? library.redo() : model.redo()
+                Button(cropping ? "Redo Crop Step" : onTable ? library.redoLabel.map { "Redo \($0)" } ?? "Redo" : model.redoMenuTitle) {
+                    cropping ? model.cropRedo() : onTable ? library.redo() : model.redo()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(onTable ? library.redoLabel == nil : !model.canRedo)
+                .disabled(cropping ? model.cropSession?.editor.canRedo != true : onTable ? library.redoLabel == nil : !model.canRedo)
             }
 
             CommandMenu("Photo") {
@@ -205,20 +207,31 @@ struct LatentApp: App {
             }
 
             CommandMenu("Darkroom") {
+                // The R key itself is handled by LibraryKeys, which also keeps it out of text fields and the Light Table.
+                Button(model.isCropping ? "Done Cropping" : "Crop & Tilt") {
+                    model.isCropping ? model.endCropSession(apply: true) : model.beginCrop()
+                }
+                .disabled(!model.isCropping && !model.canCrop)
+
+                Divider()
+
                 Button(model.microscopeEnabled ? "Hide Grain Microscope" : "Show Grain Microscope") {
                     model.toggleMicroscope()
                 }
                 .keyboardShortcut("m", modifiers: [])
+                .disabled(model.isCropping)
 
                 Button("Toggle Before / After") {
                     model.toggleBeforeAfter()
                 }
                 .keyboardShortcut("\\", modifiers: [])
+                .disabled(model.isCropping)
 
                 Button("Split Compare") {
                     model.compareMode = (model.compareMode == .split) ? .after : .split
                 }
                 .keyboardShortcut("\\", modifiers: .shift)
+                .disabled(model.isCropping)
 
                 Divider()
 
@@ -257,16 +270,19 @@ struct LatentApp: App {
                     model.resetZoom()
                 }
                 .keyboardShortcut("0", modifiers: .command)
+                .disabled(model.isCropping)
 
                 Button("Zoom 100%") {
                     model.setZoom(1.0, actualPixels: true)
                 }
                 .keyboardShortcut("1", modifiers: .command)
+                .disabled(model.isCropping)
 
                 Button("Zoom 200%") {
                     model.setZoom(2.0, actualPixels: true)
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(model.isCropping)
             }
         }
 

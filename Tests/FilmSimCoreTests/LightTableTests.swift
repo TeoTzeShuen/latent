@@ -56,7 +56,7 @@ private func names(_ sections: [LibrarySection], _ items: [LibraryPhoto]) -> [[S
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CatalogStore(directory: dir)
-    for json in [#"{"schemaVersion": 3, "frames": []}"#, #"{"schemaVersion": 3, "photos": "changed"}"#] {
+    for json in [#"{"schemaVersion": 4, "frames": []}"#, #"{"schemaVersion": 4, "photos": "changed"}"#] {
         try Data(json.utf8).write(to: store.catalogURL)
         let result = store.load()
         #expect(result.isReadOnly)

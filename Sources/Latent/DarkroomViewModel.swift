@@ -47,6 +47,13 @@ struct RollFrame: Identifiable, Sendable {
     /// `DarkroomViewModel.previewKey(for:)` of the look the saved thumbnail shows.
     var previewKey: String? = nil
 
+    /// Pixel size of the picture after its crop, measured on the full-size image; nil until the photo has been loaded once.
+    var croppedSize: (width: Int, height: Int)? {
+        guard fullWidth > 0, fullHeight > 0 else { return nil }
+        guard let crop = edit?.crop else { return (fullWidth, fullHeight) }
+        return crop.mapping(sourceWidth: Double(fullWidth), sourceHeight: Double(fullHeight)).outputSize
+    }
+
     /// Re-resolves the stored file references (bookmark first, then last known path) and updates `sourceURL`,
     /// `bracketURLs` and `isOffline`. Returns true when a stored reference was refreshed and should be saved.
     mutating func resolveFileRefs() -> Bool {
@@ -263,7 +270,7 @@ actor RenderWorker {
 
     /// Film-strip thumbnail for the Light Table from a small copy of the photo.
     func renderTableStripThumbnail(
-        source: ProxyCacheKey, image: LinearImage, options: RenderOptions, maxLongEdge: Int
+        source: ProxyCacheKey, image: LinearImage, options: RenderOptions, maxLongEdge: Int, crop: FrameCrop?
     ) throws -> Data {
         if tableStrip?.source != source {
             tableStrip = (source, try FilmRenderSession(pipeline: pipeline, image: image.downsampled(maxLongEdge: 320)))
@@ -271,7 +278,7 @@ actor RenderWorker {
         let session = tableStrip!.session
         let (tex, _) = try session.renderTexture(options: options)
         return try PreviewThumbnail.jpegData(
-            from: tex,
+            from: try pipeline.cropped(tex, crop: crop),
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             maxLongEdge: maxLongEdge,
             context: thumbnailCIContext()
@@ -279,11 +286,11 @@ actor RenderWorker {
     }
 
     /// Renders and encodes a thumbnail from a temporary session; never touches the active session or frame.
-    func makeBatchThumbnail(proxy: LinearImage, options: RenderOptions, maxLongEdge: Int) throws -> Data {
+    func makeBatchThumbnail(proxy: LinearImage, options: RenderOptions, maxLongEdge: Int, crop: FrameCrop?) throws -> Data {
         let session = try FilmRenderSession(pipeline: pipeline, image: proxy)
         let (afterTex, _) = try session.renderTexture(options: options)
         return try PreviewThumbnail.jpegData(
-            from: afterTex,
+            from: try pipeline.cropped(afterTex, crop: crop),
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             maxLongEdge: maxLongEdge,
             context: thumbnailCIContext()
@@ -291,12 +298,13 @@ actor RenderWorker {
     }
 
     /// The photo without the film look, brightened like the Darkroom's Before view.
-    func makeUnprocessedImage(_ image: LinearImage, exposureEV: Float) throws -> Data {
+    func makeUnprocessedImage(_ image: LinearImage, exposureEV: Float, crop: FrameCrop?) throws -> Data {
         let session = try FilmRenderSession(pipeline: pipeline, image: image)
+        let cropped = try pipeline.cropped(session.beforeDisplayTexture, crop: crop)
         return try PreviewThumbnail.jpegData(
-            from: session.beforeDisplayTexture,
+            from: cropped,
             linearColorSpace: session.colorSpace.linearCGColorSpace,
-            maxLongEdge: max(image.width, image.height),
+            maxLongEdge: max(cropped.width, cropped.height),
             exposureEV: exposureEV,
             context: thumbnailCIContext()
         )
@@ -324,7 +332,7 @@ actor RenderWorker {
 
     /// Film-strip thumbnail: the active frame rendered with `options` (another stock or a recipe) on a ~320 px
     /// copy of the proxy. JPEG data, or nil unless `frameID` is still the loaded frame.
-    func renderStripThumbnail(frameID: UUID, options: RenderOptions, maxLongEdge: Int) throws -> Data? {
+    func renderStripThumbnail(frameID: UUID, options: RenderOptions, maxLongEdge: Int, crop: FrameCrop?) throws -> Data? {
         guard activeFrameID == frameID, let proxy = activeProxy else { return nil }
         let start = CFAbsoluteTimeGetCurrent()
         if stripSession == nil {
@@ -333,7 +341,7 @@ actor RenderWorker {
         guard let session = stripSession else { return nil }
         let (tex, _) = try session.renderTexture(options: options)
         let data = try PreviewThumbnail.jpegData(
-            from: tex,
+            from: try pipeline.cropped(tex, crop: crop),
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             maxLongEdge: maxLongEdge,
             context: thumbnailCIContext()
@@ -343,10 +351,10 @@ actor RenderWorker {
     }
 
     /// Histogram of the displayed image; nil unless `frameID` is still the loaded frame.
-    func histogram(frameID: UUID, texture: SendableTexture) throws -> PreviewHistogram? {
+    func histogram(frameID: UUID, texture: SendableTexture, crop: FrameCrop?) throws -> PreviewHistogram? {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
         return try PreviewHistogram.compute(
-            from: texture.texture,
+            from: try pipeline.cropped(texture.texture, crop: crop),
             linearColorSpace: session.colorSpace.linearCGColorSpace,
             context: thumbnailCIContext()
         )
@@ -431,16 +439,19 @@ actor RenderWorker {
         to url: URL,
         format: ExportFormat,
         options: RenderOptions,
+        crop: FrameCrop?,
         cancelFlag: AtomicCancelFlag,
         onProgress: @escaping @Sendable (Float) -> Void
     ) throws -> RenderMetrics? {
+        // The cache keeps the whole developed frame; the crop is cut out of it here, so changing only the crop and exporting
+        // again needs no new develop.
         if let cached = developedCache.cachedImage(
             frameID: frameID,
             options: options,
             addonsRevision: pipeline.addons.revision
         ) {
             onProgress(1.0)
-            try ImageExporter.export(cached, to: url, format: format)
+            try ImageExporter.export(try pipeline.cropped(cached, crop: crop), to: url, format: format)
             return nil
         }
 
@@ -453,7 +464,7 @@ actor RenderWorker {
         guard let img = developedCache.image else {
             throw FilmPipelineError.cancelled
         }
-        try ImageExporter.export(img, to: url, format: format)
+        try ImageExporter.export(try pipeline.cropped(img, crop: crop), to: url, format: format)
         return payload.metrics
     }
 }
@@ -524,7 +535,9 @@ final class DarkroomViewModel {
     var showInfoOverlay: Bool = UserDefaults.standard.bool(forKey: DarkroomViewModel.showInfoOverlayKey) {
         didSet { UserDefaults.standard.set(showInfoOverlay, forKey: Self.showInfoOverlayKey) }
     }
-    var showHistoryPopover: Bool = false
+    var showHistoryPopover: Bool = false {
+        didSet { if showHistoryPopover { endCropSession(apply: true) } }
+    }
     var isDropTargeted: Bool = false
     var isWindowNarrow: Bool = false
     var transform: ViewportTransform = ViewportTransform()
@@ -681,6 +694,19 @@ final class DarkroomViewModel {
     var microDirStrength: Float = 0.0 { didSet { onParameterChanged() } }
     var seed: UInt32 = 42 { didSet { onParameterChanged() } }
 
+    /// The open crop session (crop mode), if any. See `DarkroomViewModel+Crop.swift`.
+    var cropSession: CropSession?
+
+    /// Crop, 90° turns and tilt of the active photo; nil = the whole frame. Part of the photo's edit, not of its look: the
+    /// film is developed on the whole frame, so changing the crop moves no film setting and needs no render.
+    var crop: FrameCrop? = nil {
+        didSet {
+            guard crop != oldValue, !suppressParameterRender else { return }
+            if !suppressEditCapture { captureActiveFrameEdit() }
+            refreshAfterCropChange()
+        }
+    }
+
     // Internal worker & single-flight coalescing
     var worker: RenderWorker?
     let decoder = RawDecodeQueue()
@@ -715,7 +741,7 @@ final class DarkroomViewModel {
     /// Frame whose live edit has changed since its last recorded history step.
     private var historyPendingFrameID: UUID?
     /// Label for the next capture, set by explicit actions (recipe, as-shot WB) so they record their own step.
-    private var pendingExplicitHistoryLabel: String?
+    var pendingExplicitHistoryLabel: String?
     /// Active frame ID from the loaded catalog, kept until the first frame selection so an early quit doesn't lose it.
     var restoredActiveFrameID: UUID?
     /// Catalog load warning, shown once the first frame is selected (selectFrame clears errorMessage).
@@ -838,6 +864,8 @@ final class DarkroomViewModel {
 
     /// Saves and waits for the file to be written (on quit).
     func saveCatalogNow() {
+        // Quitting applies an open crop; the periodic saves must not end a session.
+        endCropSession(apply: true)
         saveCatalog(wait: true)
     }
 
@@ -941,6 +969,7 @@ final class DarkroomViewModel {
     func pasteSettings(to frameID: UUID? = nil) {
         guard let copiedEdit, let id = frameID ?? activeFrameID,
               let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        if id == activeFrameID { endCropSession(apply: true) }
         commitPendingHistory()
         let target = frames[idx].edit ?? (id == activeFrameID ? currentFrameEdit() : nil)
         applyEditAsStep(
@@ -951,6 +980,7 @@ final class DarkroomViewModel {
 
     func resetSettings(for frameID: UUID? = nil) {
         guard let id = frameID ?? activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
+        if id == activeFrameID { endCropSession(apply: true) }
         applyEditAsStep(
             defaultFrameEdit(), to: id, label: "Reset Settings",
             notice: "Reset \(frames[idx].name) to default settings."
@@ -970,7 +1000,9 @@ final class DarkroomViewModel {
             statusNotice = notice
             return
         }
-        cancelDevelop()
+        let cropOnly = changesOnlyCrop(to: edit)
+        // A crop moves no film setting: whatever is on screen, including a full-resolution develop, stays.
+        if !cropOnly { cancelDevelop() }
         let oldDecode = decodeMode
         let oldHighlight = highlightMode
         statusNotice = nil
@@ -979,7 +1011,9 @@ final class DarkroomViewModel {
         // Records one step from the live (possibly add-on-coerced) values.
         captureActiveFrameEdit(label: label)
         let modesChanged = oldDecode != decodeMode || oldHighlight != highlightMode
-        if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
+        if cropOnly {
+            refreshAfterCropChange()
+        } else if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
             // applyFrameEdit suppresses the decode/highlight didSet reload, so do it here.
             reloadActiveFrameForDecodeChange(frameID)
         } else if !frames[idx].isOffline {
@@ -987,7 +1021,15 @@ final class DarkroomViewModel {
             onParameterChanged()
             suppressEditCapture = false
         }
+        keepMicroscopeInsideCrop()
         statusNotice = addonNotice ?? notice
+    }
+
+    /// True when `edit` differs from the live edit in the crop only.
+    private func changesOnlyCrop(to edit: CatalogFrameEdit) -> Bool {
+        var live = currentFrameEdit()
+        live.crop = edit.crop
+        return live == edit
     }
 
     /// Records the pending (debounced) edit of its frame as a history step. Safe to call when nothing is pending.
@@ -1065,6 +1107,7 @@ final class DarkroomViewModel {
     }
 
     private func historyFrameIndexAfterCommit() -> Int? {
+        endCropSession(apply: true)
         commitPendingHistory()
         guard let id = activeFrameID else { return nil }
         return frames.firstIndex(where: { $0.id == id })
@@ -1073,7 +1116,8 @@ final class DarkroomViewModel {
     /// Makes `edit` the active frame's live edit without recording a new history step.
     private func restoreHistoryEdit(_ edit: CatalogFrameEdit, notice: String) {
         guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
-        cancelDevelop()
+        let cropOnly = changesOnlyCrop(to: edit)
+        if !cropOnly { cancelDevelop() }
         let oldDecode = decodeMode
         let oldHighlight = highlightMode
         frames[idx].edit = edit
@@ -1081,7 +1125,10 @@ final class DarkroomViewModel {
         applyFrameEdit(edit)
         let addonNotice = statusNotice
         let modesChanged = oldDecode != edit.decodeMode || oldHighlight != edit.highlightMode
-        if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
+        if cropOnly {
+            // Only the uniforms move; the histogram, strip and thumbnail still follow.
+            if !frames[idx].isOffline { refreshAfterCropChange() }
+        } else if modesChanged, frames[idx].sourceURL != nil, !frames[idx].isOffline {
             // applyFrameEdit suppresses the decode/highlight didSet reload, so do it here.
             reloadActiveFrameForDecodeChange(id)
         } else if !frames[idx].isOffline {
@@ -1089,6 +1136,7 @@ final class DarkroomViewModel {
             onParameterChanged()
             suppressEditCapture = false
         }
+        keepMicroscopeInsideCrop()
         statusNotice = addonNotice ?? notice
         scheduleCatalogSave()
     }
@@ -1097,7 +1145,8 @@ final class DarkroomViewModel {
         CatalogFrameEdit(
             settings: captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil),
             decodeMode: decodeMode,
-            highlightMode: highlightMode
+            highlightMode: highlightMode,
+            crop: crop
         )
     }
 
@@ -1120,6 +1169,7 @@ final class DarkroomViewModel {
 
         let wasSuppressed = suppressParameterRender
         suppressParameterRender = true
+        crop = edit.crop
         assignParameters(from: edit.settings)
         let missing = missingAddonDescriptions(for: edit.settings)
         activeEditHasMissingAddons = !missing.isEmpty
@@ -1315,6 +1365,7 @@ final class DarkroomViewModel {
     }
 
     func applyRecipe(_ recipe: DarkroomRecipe) {
+        endCropSession(apply: true)
         guard stocks.contains(where: { $0.id == recipe.stockID }) else {
             errorMessage = "Recipe '\(recipe.name)' requires stock '\(recipe.stockID)', which is not installed."
             return
@@ -1619,6 +1670,7 @@ final class DarkroomViewModel {
 
     /// Closes the active frame without choosing another. The Darkroom shows its empty state.
     func releaseActiveFrame() {
+        endCropSession(apply: true)
         commitPendingHistory()
         cancelDevelop()
         restoredActiveFrameID = activeFrameID
@@ -1661,6 +1713,7 @@ final class DarkroomViewModel {
     }
 
     private func reloadActiveFrameForDecodeChange(_ frameID: UUID) {
+        endCropSession(apply: true)
         guard worker != nil, activeFrame?.isOffline != true else { return }
         cancelDevelop()
         showingFullRes = false
@@ -1678,6 +1731,7 @@ final class DarkroomViewModel {
 
     func selectFrame(_ frameID: UUID) {
         guard worker != nil, let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
+        endCropSession(apply: true)
         commitPendingHistory()
         cancelDevelop()
         errorMessage = nil
@@ -1788,6 +1842,7 @@ final class DarkroomViewModel {
                 self.displayedAfterTexture = payload.afterTex
                 self.lastMetrics = payload.metrics
                 self.isLoadingFrame = false
+                self.keepMicroscopeInsideCrop()
 
                 if self.currentPreviewOptions != opts {
                     self.scheduleProxyRender()
@@ -1950,6 +2005,30 @@ final class DarkroomViewModel {
     }
 
     // MARK: - Live Coalesced Proxy & Microscope Rendering
+
+    /// What shows the crop besides the canvas: the histogram, film strip and Light Table thumbnail. The film isn't
+    /// re-rendered, and a full-resolution develop stays on screen (`onParameterChanged` would drop it).
+    private func refreshAfterCropChange() {
+        resetZoom()
+        scheduleHistogramUpdate()
+        scheduleThumbnailUpdate()
+        scheduleStripRender()
+        keepMicroscopeInsideCrop()
+    }
+
+    /// The crop worked out for the active photo; nil without a crop or before the photo's size is known.
+    var cropMapping: CropMapping? {
+        guard let crop else { return nil }
+        let size = activeFullSize.width > 0 ? activeFullSize : activeProxySize
+        guard size.width > 0, size.height > 0 else { return nil }
+        return crop.mapping(sourceWidth: Double(size.width), sourceHeight: Double(size.height))
+    }
+
+    /// The microscope looks at the whole film; if a new crop leaves its reticle outside the picture, it moves to the picture's centre.
+    private func keepMicroscopeInsideCrop() {
+        guard let mapping = cropMapping, !mapping.contains(sourceUV: microscopeCenter) else { return }
+        setMicroscopePoint(normX: mapping.centerUV.x, normY: mapping.centerUV.y)
+    }
 
     private func onParameterChanged() {
         guard !suppressParameterRender else { return }
@@ -2205,6 +2284,7 @@ final class DarkroomViewModel {
 
     func developFullResolution() {
         guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        endCropSession(apply: true)
         let cancelFlag = AtomicCancelFlag()
         let jobToken = UUID()
         activeCancelFlag = cancelFlag
@@ -2320,6 +2400,7 @@ final class DarkroomViewModel {
 
     func presentExportPanel() {
         guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        endCropSession(apply: true)
         let panel = NSSavePanel()
         panel.title = "Export Developed Image"
         panel.canCreateDirectories = true
@@ -2377,6 +2458,7 @@ final class DarkroomViewModel {
         errorMessage = nil
 
         let opts = currentDevelopOptions
+        let crop = self.crop
 
         Task {
             do {
@@ -2389,6 +2471,7 @@ final class DarkroomViewModel {
                     to: outURL,
                     format: format,
                     options: opts,
+                    crop: crop,
                     cancelFlag: cancelFlag,
                     onProgress: { progress in
                         Task { @MainActor in
@@ -2439,10 +2522,11 @@ final class DarkroomViewModel {
             histogram = nil
             return
         }
+        let crop = self.crop
         histogramTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
-            let result = try? await worker.histogram(frameID: frameID, texture: texture)
+            let result = try? await worker.histogram(frameID: frameID, texture: texture, crop: crop)
             guard !Task.isCancelled, let self, self.activeFrameID == frameID else { return }
             if let result { self.histogram = result }
         }
@@ -2456,7 +2540,7 @@ final class DarkroomViewModel {
     }
     /// Rendered strip thumbnails by `FilmStripItem.id`; a stale image stays until its replacement arrives.
     var stripThumbnails: [String: NSImage] = [:]
-    private var stripRenderedFor: [String: (frameID: UUID, options: RenderOptions)] = [:]
+    private var stripRenderedFor: [String: (frameID: UUID, options: RenderOptions, crop: FrameCrop?)] = [:]
     private var visibleStripItems: Set<String> = []
     private var stripRenderTask: Task<Void, Never>?
 
@@ -2570,23 +2654,24 @@ final class DarkroomViewModel {
             tableSource = await smallCopy(of: frameID)
             guard tableSource != nil else { return }
         }
+        let stripCrop = onTable ? library.frame(frameID)?.edit?.crop : crop
         for item in filmStripItems where visibleStripItems.contains(item.id) {
             guard !Task.isCancelled, stripFrameID == frameID, (library.tab == .lightTable) == onTable else { return }
             let opts = stripOptions(for: item)
-            if let done = stripRenderedFor[item.id], done.frameID == frameID, done.options == opts { continue }
+            if let done = stripRenderedFor[item.id], done.frameID == frameID, done.options == opts, done.crop == stripCrop { continue }
             do {
                 let data: Data?
                 if let tableSource {
                     data = try await worker.renderTableStripThumbnail(
-                        source: tableSource.key, image: tableSource.image, options: opts, maxLongEdge: 240
+                        source: tableSource.key, image: tableSource.image, options: opts, maxLongEdge: 240, crop: stripCrop
                     )
                 } else {
-                    data = try await worker.renderStripThumbnail(frameID: frameID, options: opts, maxLongEdge: 240)
+                    data = try await worker.renderStripThumbnail(frameID: frameID, options: opts, maxLongEdge: 240, crop: stripCrop)
                 }
                 guard let data else { return }
                 guard !Task.isCancelled, stripFrameID == frameID else { return }
                 stripThumbnails[item.id] = NSImage(data: data)
-                stripRenderedFor[item.id] = (frameID, opts)
+                stripRenderedFor[item.id] = (frameID, opts, stripCrop)
             } catch {
                 continue
             }
@@ -2630,6 +2715,7 @@ final class DarkroomViewModel {
     /// Resets one inspector section to its default values as a single history step ("Reset Halation").
     func resetSection(_ section: InspectorSection) {
         guard let id = activeFrameID else { return }
+        endCropSession(apply: true)
         commitPendingHistory()
         var edit = currentFrameEdit()
         section.resetFields(of: &edit, to: defaultFrameEdit())
@@ -2690,8 +2776,11 @@ final class DarkroomViewModel {
         let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
         let vpW = Float(viewportSize.width) * scale
         let vpH = Float(viewportSize.height) * scale
-        let fitW = min(vpW, vpH * Float(tex.width) / Float(max(tex.height, 1)))
-        return Float(tex.width) / max(fitW, 1.0)
+        // The picture is the cropped one.
+        let size = crop?.mapping(sourceWidth: Double(tex.width), sourceHeight: Double(tex.height)).outputSize
+            ?? (width: tex.width, height: tex.height)
+        let fitW = min(vpW, vpH * Float(size.width) / Float(max(size.height, 1)))
+        return Float(size.width) / max(fitW, 1.0)
     }
 
     /// Toolbar zoom slider position: 0 = fit, 1 = max zoom, logarithmic in between.

@@ -127,7 +127,10 @@ struct RenderInfoOverlay: View {
             parts.append(gpu.name)
         }
         if let m = model.lastMetrics {
-            parts.append(model.showingFullRes ? "Full-res crystal" : "Proxy \(m.width)×\(m.height)")
+            // The size of the picture, which a crop makes smaller than the render.
+            let size = model.crop?.mapping(sourceWidth: Double(m.width), sourceHeight: Double(m.height)).outputSize
+                ?? (width: m.width, height: m.height)
+            parts.append(model.showingFullRes ? "Full-res crystal" : "Proxy \(size.width)×\(size.height)")
             parts.append(DarkroomViewModel.formatMs(m.gpuMilliseconds) + " GPU")
             if m.simulatedCrystals > 0 {
                 parts.append(DarkroomViewModel.formatCrystals(m.simulatedCrystals))

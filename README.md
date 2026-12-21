@@ -87,6 +87,7 @@ python3 scripts/generate_packs.py --list
 Latent has two tabs. The **Light Table** is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look
 closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. The **Darkroom** (`D`, `G` to go back) edits one
 photo. Photos are never moved or changed. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
+In the Darkroom, `R` crops and tilts the photo (ratios, 90° turns, or drag a line along the horizon to level it); the film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed.
 
 ## Quick Start
 

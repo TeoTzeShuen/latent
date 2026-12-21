@@ -111,7 +111,7 @@ extension DarkroomViewModel {
                 small = await saveGridSource(from: decoded, frame: frame)
             }
             let data = try await worker.makeBatchThumbnail(
-                proxy: small.image, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge
+                proxy: small.image, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: frame.edit?.crop
             )
             guard !Task.isCancelled, let i = library.index(of: id), previewKey(for: frames[i]) == key else { return true }
             try thumbnails.save(data, for: id)
@@ -207,8 +207,10 @@ extension DarkroomViewModel {
                 proxy = try await decodeProxy(id).proxy
             }
             let data = kind == .film
-                ? try await worker.makeBatchThumbnail(proxy: proxy, options: options, maxLongEdge: max(proxy.width, proxy.height))
-                : try await worker.makeUnprocessedImage(proxy, exposureEV: edit.settings.exposureEV)
+                ? try await worker.makeBatchThumbnail(
+                    proxy: proxy, options: options, maxLongEdge: max(proxy.width, proxy.height), crop: edit.crop
+                )
+                : try await worker.makeUnprocessedImage(proxy, exposureEV: edit.settings.exposureEV, crop: edit.crop)
             return await Task.detached(priority: .userInitiated) { ThumbnailStore.decode(data) }.value
         } catch {
             return nil

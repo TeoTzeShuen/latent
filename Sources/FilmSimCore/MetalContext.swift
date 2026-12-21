@@ -62,6 +62,7 @@ public final class MetalContext: @unchecked Sendable {
         "BayerHDR",
         "SilverHalide",
         "DisplayBlit",
+        "CropResample",
         "Microscope3D"
     ]
 

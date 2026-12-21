@@ -17,14 +17,17 @@ struct DarkroomToolbar: ToolbarContent {
             }
             .tint(DarkroomTheme.amberFill)
             .help("Show the unprocessed scan (\\)")
+            .disabled(model.isCropping)
 
             Toggle(isOn: splitBinding) {
                 Label("Split", systemImage: "rectangle.split.2x1")
             }
             .tint(DarkroomTheme.amberFill)
             .help("Split before / after (⇧\\)")
+            .disabled(model.isCropping)
 
             zoomControl
+                .disabled(model.isCropping)
         }
 
         ToolbarItem(placement: .primaryAction) {
@@ -42,6 +45,7 @@ struct DarkroomToolbar: ToolbarContent {
                 .help("3D Emulsion Cutaway")
                 .disabled(model.activeFrameID == nil)
             }
+            .disabled(model.isCropping)
         }
 
         // Separate items (not a ControlGroup) so the History popover anchors to its own button.
@@ -234,7 +238,7 @@ extension DarkroomViewModel {
         return activeFrame?.name ?? "Latent"
     }
 
-    /// Window subtitle: full size · stock · readout.
+    /// Window subtitle: size of the picture (after any crop) · stock · readout.
     var windowSubtitle: String {
         guard library.tab == .darkroom else {
             let count = library.ids.count, selected = library.selection.count
@@ -242,8 +246,8 @@ extension DarkroomViewModel {
         }
         guard let frame = activeFrame else { return "" }
         var parts: [String] = []
-        if frame.fullWidth > 0 {
-            parts.append("\(frame.fullWidth.formatted()) × \(frame.fullHeight.formatted())")
+        if let size = frame.croppedSize {
+            parts.append("\(size.width.formatted()) × \(size.height.formatted())")
         }
         parts.append(activeStockName)
         parts.append(readoutDisplayName)

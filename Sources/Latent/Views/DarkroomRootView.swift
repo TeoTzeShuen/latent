@@ -110,23 +110,32 @@ struct DarkroomRootView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if model.showHistogram, let histogram = model.histogram, model.activeFrameID != nil {
+            if model.effectiveShowHistogram, let histogram = model.histogram, model.activeFrameID != nil {
                 HistogramOverlay(histogram: histogram)
                     .padding(12)
                     .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .topTrailing) {
-            if model.microscopeEnabled {
+            if model.effectiveMicroscope {
                 GrainMicroscopePanel(model: model)
                     .frame(width: 300)
                     .padding(12)
             }
         }
         .overlay(alignment: .bottom) {
-            CanvasProgressCapsules(model: model)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+            VStack(spacing: 10) {
+                if let session = model.cropSession {
+                    if session.mode == .horizon {
+                        HorizonCapsule(model: model, session: session)
+                    } else if session.isRotating {
+                        RotationReadout(text: session.angleText)
+                    }
+                }
+                CanvasProgressCapsules(model: model)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
         }
         .overlay(alignment: .bottomLeading) {
             if model.showInfoOverlay {
@@ -136,33 +145,47 @@ struct DarkroomRootView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if model.showFilmStrip {
+            if model.effectiveShowFilmStrip {
                 FilmStripView(model: model)
             }
         }
-        .inspector(isPresented: $model.showInspector) {
+        .inspector(isPresented: inspectorPresented) {
             InspectorSidebar(model: model)
                 .inspectorColumnWidth(min: 280, ideal: 300, max: 380)
         }
     }
 
+    /// Crop mode opens the inspector for the crop controls and closes it again afterwards, without changing the setting
+    /// that is saved.
+    private var inspectorPresented: Binding<Bool> {
+        Binding(
+            get: { model.effectiveShowInspector },
+            set: { if !model.isCropping { model.showInspector = $0 } }
+        )
+    }
+
     /// The photo, drawn across the whole window behind the toolbar and panels. The safe area says which edges they cover.
     private var canvas: some View {
         GeometryReader { geo in
+            let session = model.cropSession
+            let insets = canvasInsets(geo.safeAreaInsets, cropping: session != nil)
             MetalViewportRepresentable(
                 context: model.metalContext,
                 afterTexture: model.displayedAfterTexture,
                 beforeTexture: model.displayedBeforeTexture,
-                transform: model.transform,
-                compareMode: model.compareMode,
+                // Crop mode shows the whole photo, turned, at fit; the zoom the user had is kept for afterwards.
+                transform: session == nil ? model.transform : ViewportTransform(),
+                compareMode: model.effectiveCompareMode,
                 splitX: model.splitX,
                 beforeGain: model.beforeGain,
-                nearestFilter: model.transform.zoom > 4.0,
-                interactionEnabled: true,
-                insets: canvasInsets(geo.safeAreaInsets),
-                microscopeActive: model.microscopeEnabled,
+                nearestFilter: session == nil && model.transform.zoom > 4.0,
+                interactionEnabled: session == nil,
+                insets: insets,
+                microscopeActive: model.effectiveMicroscope,
                 microscopeCenter: model.microscopeCenter,
                 microscopeFovFraction: model.microscopeFovFraction,
+                crop: session == nil ? model.crop : nil,
+                editDegrees: session?.displayedDegrees,
                 onTransformChange: { model.transform = $0 },
                 onSplitXChange: { model.splitX = $0 },
                 onMicroscopePoint: { x, y in
@@ -171,12 +194,27 @@ struct DarkroomRootView: View {
                 onViewportSizeChange: { model.viewportSize = $0 }
             )
             .ignoresSafeArea()
+            if let session {
+                CropOverlayRepresentable(
+                    session: session, editor: session.editor, mode: session.mode, horizon: session.horizon,
+                    degrees: session.displayedDegrees, isRotating: session.isRotating,
+                    animating: session.animatedDegrees != nil, insets: insets
+                )
+                .ignoresSafeArea()
+            }
         }
     }
 
-    /// Covered edges plus a small margin, so the fitted photo doesn't touch the panels.
-    private func canvasInsets(_ safeArea: EdgeInsets) -> ViewportLayout.Insets {
-        let margin: CGFloat = 8
+    /// Covered edges plus a small margin, so the fitted photo doesn't touch the panels. Crop mode keeps more room for the handles
+    /// and for the capsule at the bottom.
+    private func canvasInsets(_ safeArea: EdgeInsets, cropping: Bool = false) -> ViewportLayout.Insets {
+        let margin: CGFloat = cropping ? 36 : 8
+        if cropping {
+            return ViewportLayout.Insets(
+                top: safeArea.top + margin, left: safeArea.leading + margin,
+                bottom: safeArea.bottom + margin + 44, right: safeArea.trailing + margin
+            )
+        }
         return ViewportLayout.Insets(
             top: safeArea.top + margin,
             left: safeArea.leading + margin,

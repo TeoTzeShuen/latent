@@ -28,7 +28,12 @@ enum LibraryKeys {
             return true
         }
 
+        // Crop mode first: X there turns the box, it must never reject the photo.
+        if model.isCropping, !onTable { return handleCrop(event, model) }
+
         switch event.charactersIgnoringModifiers?.lowercased() {
+        // Crop: only in the Darkroom (this monitor already leaves text fields alone).
+        case "r" where !onTable: model.beginCrop()
         case "g": library.setTab(.lightTable)
         case "d": library.setTab(.darkroom)
         case "p": library.setFlag(.pick)
@@ -42,6 +47,28 @@ enum LibraryKeys {
         // The microscope's key: nothing to look at in the grid.
         case "m" where onTable: break
         default: return handleSpecial(event.keyCode, library, onTable)
+        }
+        return true
+    }
+
+    /// The keys of crop mode: Return and `R` finish (Return also does Level in Tilt to Horizon), Escape cancels, `H` starts Tilt to
+    /// Horizon, `X` swaps portrait and landscape, `G` still goes to the Light Table. Other letters, digits and the compare key do
+    /// nothing, so `P`, `U`, `0`–`5`, `M` and `\` can't flag, rate or change the view behind the crop.
+    private static func handleCrop(_ event: NSEvent, _ model: DarkroomViewModel) -> Bool {
+        guard let session = model.cropSession else { return false }
+        switch event.keyCode {
+        case 36, 76: model.cropDone(); return true // return, enter
+        case 53: model.cropCancel(); return true // escape
+        default: break
+        }
+        guard let key = event.charactersIgnoringModifiers?.lowercased(), key.count == 1 else { return false }
+        switch key {
+        case "r": if session.mode == .crop { model.cropDone() }
+        case "h": if session.mode == .crop { model.startHorizon() }
+        case "x": if session.mode == .crop { session.swapOrientation() }
+        case "g": model.library.setTab(.lightTable)
+        case let k where k.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) || k == "\\": break
+        default: return false
         }
         return true
     }

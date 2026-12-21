@@ -190,7 +190,7 @@ private struct FrameRow: View {
         var parts: [String] = []
         if let stock = stockName { parts.append(stock) }
         if frame.rating > 0 { parts.append(String(repeating: "★", count: frame.rating)) }
-        if parts.isEmpty, frame.fullWidth > 0 { parts.append("\(frame.fullWidth)×\(frame.fullHeight)") }
+        if parts.isEmpty, let size = frame.croppedSize { parts.append("\(size.width)×\(size.height)") }
         return parts.joined(separator: " · ")
     }
 

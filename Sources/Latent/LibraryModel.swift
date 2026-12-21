@@ -204,6 +204,7 @@ final class LibraryModel {
 
     func setTab(_ new: LatentTab) {
         guard new != tab else { return }
+        model.endCropSession(apply: true)
         if new == .darkroom {
             isLoupeOpen = false
             tab = new
@@ -221,6 +222,7 @@ final class LibraryModel {
     }
 
     func openInDarkroom(_ id: UUID) {
+        if id != model.activeFrameID { model.endCropSession(apply: true) }
         if ids.contains(id) { focus(id) }
         if tab != .darkroom {
             isLoupeOpen = false

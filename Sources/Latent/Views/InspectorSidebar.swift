@@ -9,8 +9,17 @@ struct InspectorSidebar: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
+        if let session = model.cropSession {
+            CropPanel(model: model, session: session)
+        } else {
+            sections
+        }
+    }
+
+    private var sections: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
+                cropTiltSection
                 printScanSection
                 exposureLightSection
                 halationSection

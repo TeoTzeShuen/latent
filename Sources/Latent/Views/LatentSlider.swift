@@ -22,6 +22,8 @@ struct LatentSlider: NSViewRepresentable {
     var accessibilityLabel: String = ""
     /// e.g. "+0.30 EV"; if nil VoiceOver reads the number.
     var accessibilityValueText: String? = nil
+    /// Called with true when a mouse drag on the slider starts and false when it ends (not for key presses).
+    var onDragChange: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(value: $value, range: range, step: step)
@@ -59,6 +61,7 @@ struct LatentSlider: NSViewRepresentable {
 
     private func configure(_ slider: LatentNSSlider, context: Context) {
         slider.step = Double(step)
+        slider.onDragChange = onDragChange
         slider.snapRange = range
         slider.altIncrementValue = Double(step)
         slider.isEnabled = context.environment.isEnabled
@@ -101,6 +104,7 @@ struct LatentSlider: NSViewRepresentable {
 final class LatentNSSlider: NSSlider {
     /// True while the user holds the mouse down on the slider.
     private(set) var isDragging = false
+    var onDragChange: ((Bool) -> Void)?
     var step: Double = 0.01
     var snapRange: ClosedRange<Float> = 0...1
 
@@ -124,9 +128,11 @@ final class LatentNSSlider: NSSlider {
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isDragging = true
+        onDragChange?(true)
         showGlassKnob()
         defer {
             isDragging = false
+            onDragChange?(false)
             glassKnob?.removeFromSuperview()
             glassKnob = nil
             needsDisplay = true

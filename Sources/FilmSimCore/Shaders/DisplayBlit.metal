@@ -16,6 +16,11 @@ struct DisplayUniforms {
     uint compareMode;    // 0 = after (film), 1 = before (linear input), 2 = split
     uint nearestFilter;  // 0 = bilinear, 1 = nearest (crisp pixels / microscope)
     uint hasBefore;      // 1 if beforeTex is bound and valid
+    // Picture position (0..1 over the displayed image) -> texture position: uvOrigin + x * uvDx + y * uvDy.
+    // Identity (0, (1,0), (0,1)) shows the whole texture; a crop or tilt puts its box here.
+    float2 uvOrigin;
+    float2 uvDx;
+    float2 uvDy;
 };
 
 vertex DisplayVertexOut display_blit_vertex(uint vid [[vertex_id]]) {
@@ -67,6 +72,14 @@ fragment float4 display_blit_fragment(
         return bg;
     }
 
+    // Picture position to texture position. Positions the mapping puts outside the texture (the crop box can overhang
+    // the photo while it is being edited) show the background.
+    float2 texUV = u.uvOrigin + imgUV.x * u.uvDx + imgUV.y * u.uvDy;
+    const float texEps = 1e-5f;
+    if (texUV.x < -texEps || texUV.x > 1.0f + texEps || texUV.y < -texEps || texUV.y > 1.0f + texEps) {
+        return bg;
+    }
+
     constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nearSamp(coord::normalized, address::clamp_to_edge, filter::nearest);
 
@@ -84,13 +97,13 @@ fragment float4 display_blit_fragment(
     float3 rgb;
     if (useBefore) {
         float4 s = (u.nearestFilter != 0)
-            ? beforeTex.sample(nearSamp, imgUV)
-            : beforeTex.sample(linSamp, imgUV);
+            ? beforeTex.sample(nearSamp, texUV)
+            : beforeTex.sample(linSamp, texUV);
         rgb = s.rgb * u.beforeGain;
     } else {
         float4 s = (u.nearestFilter != 0)
-            ? afterTex.sample(nearSamp, imgUV)
-            : afterTex.sample(linSamp, imgUV);
+            ? afterTex.sample(nearSamp, texUV)
+            : afterTex.sample(linSamp, texUV);
         rgb = s.rgb;
     }
 

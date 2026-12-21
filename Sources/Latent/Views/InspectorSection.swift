@@ -4,6 +4,7 @@ import SwiftUI
 
 /// The inspector's collapsible sections. `resetFields` defines what each section's ↺ button resets.
 enum InspectorSection: String, CaseIterable, Sendable {
+    case cropTilt
     case printScan
     case exposureLight
     case halation
@@ -17,6 +18,7 @@ enum InspectorSection: String, CaseIterable, Sendable {
 
     var title: String {
         switch self {
+        case .cropTilt: return "Crop & Tilt"
         case .printScan: return "Print & Scan"
         case .exposureLight: return "Exposure & Light"
         case .halation: return "Halation"
@@ -33,6 +35,8 @@ enum InspectorSection: String, CaseIterable, Sendable {
     func resetFields(of edit: inout CatalogFrameEdit, to defaults: CatalogFrameEdit) {
         let d = defaults.settings
         switch self {
+        case .cropTilt:
+            edit.crop = defaults.crop
         case .printScan:
             edit.settings.readout = d.readout
             edit.settings.gauge = d.gauge

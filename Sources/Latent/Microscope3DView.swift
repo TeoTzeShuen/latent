@@ -1350,6 +1350,11 @@ private struct CutawayInspector: View {
 private struct CutawayFrameLocator: View {
     @Bindable var model: DarkroomViewModel
 
+    /// Where the patch is on the thumbnail, which shows the cropped picture.
+    private var marker: SIMD2<Float> {
+        model.cropMapping?.pictureUV(ofSourceUV: model.microscopeCenter) ?? model.microscopeCenter
+    }
+
     var body: some View {
         if let id = model.activeFrameID, let thumb = model.thumbnails.image(id) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1363,18 +1368,21 @@ private struct CutawayFrameLocator: View {
                             .overlay(Rectangle().stroke(DarkroomTheme.amber, lineWidth: 1.5))
                             .frame(width: 10, height: 10)
                             .position(
-                                x: CGFloat(model.microscopeCenter.x) * geo.size.width,
-                                y: CGFloat(model.microscopeCenter.y) * geo.size.height
+                                x: CGFloat(marker.x) * geo.size.width,
+                                y: CGFloat(marker.y) * geo.size.height
                             )
                     }
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { v in
-                                model.setMicroscopePoint(
-                                    normX: Float(v.location.x / max(geo.size.width, 1)),
-                                    normY: Float(v.location.y / max(geo.size.height, 1))
+                                // The thumbnail shows the cropped picture; the microscope looks at the whole film.
+                                let picture = SIMD2<Float>(
+                                    Float(v.location.x / max(geo.size.width, 1)),
+                                    Float(v.location.y / max(geo.size.height, 1))
                                 )
+                                let frame = model.cropMapping?.sourceUV(ofPictureUV: picture) ?? picture
+                                model.setMicroscopePoint(normX: frame.x, normY: frame.y)
                             }
                     )
                 }
@@ -1384,7 +1392,7 @@ private struct CutawayFrameLocator: View {
                 HStack {
                     Text("Click to move patch")
                     Spacer()
-                    Text(String(format: "%.0f%%, %.0f%%", model.microscopeCenter.x * 100, model.microscopeCenter.y * 100))
+                    Text(String(format: "%.0f%%, %.0f%%", marker.x * 100, marker.y * 100))
                         .monospacedDigit()
                 }
                 .font(.system(size: 10))

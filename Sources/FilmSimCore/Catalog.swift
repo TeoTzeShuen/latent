@@ -6,24 +6,30 @@ public struct CatalogFrameEdit: Codable, Sendable, Equatable {
     public var settings: DarkroomRecipe
     public var decodeMode: RawDecodeMode
     public var highlightMode: RawHighlightMode
+    /// Crop, 90° turns and tilt of this photo; nil = the whole frame. Belongs to the photo, not to recipes.
+    public var crop: FrameCrop?
 
     public init(
         settings: DarkroomRecipe,
         decodeMode: RawDecodeMode = .cameraWB,
-        highlightMode: RawHighlightMode = .clip
+        highlightMode: RawHighlightMode = .clip,
+        crop: FrameCrop? = nil
     ) {
         self.settings = settings
         self.decodeMode = decodeMode
         self.highlightMode = highlightMode
+        self.crop = crop
     }
 }
 
 extension CatalogFrameEdit {
     /// Settings to paste onto a frame: everything from `self` except the grain seed, which stays the target's
-    /// (`target?.settings.seed ?? defaultSeed`) so a pasted roll doesn't share one fixed grain pattern.
+    /// (`target?.settings.seed ?? defaultSeed`) so a pasted roll doesn't share one fixed grain pattern, and the crop,
+    /// which stays the target's too.
     public func pasted(onto target: CatalogFrameEdit?, defaultSeed: UInt32 = 42) -> CatalogFrameEdit {
         var result = self
         result.settings.seed = target?.settings.seed ?? defaultSeed
+        result.crop = target?.crop
         return result
     }
 }
@@ -191,7 +197,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct LatentCatalog: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
     public static let empty = LatentCatalog()
 
     public var schemaVersion: Int
@@ -405,28 +411,42 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    /// Frames whose edit fails validation keep their place but lose the edit (falls back to defaults).
+    /// Frames whose edit fails validation keep their place but lose the edit (falls back to defaults). An invalid crop is
+    /// dropped on its own: the rest of the edit (and of each history step) is kept.
     private static func validated(_ catalog: LatentCatalog, warnings: [String]) -> CatalogLoadResult {
         var catalog = catalog
         var warnings = warnings
         var reset: [String] = []
         var historyReset: [String] = []
+        var cropDropped: [String] = []
         for i in catalog.frames.indices {
+            var droppedCrop = false
+            if catalog.frames[i].history?.dropInvalidCrops() == true { droppedCrop = true }
             if let history = catalog.frames[i].history, !history.isValid {
                 catalog.frames[i].history = nil
                 historyReset.append(catalog.frames[i].name)
             }
-            guard let edit = catalog.frames[i].edit else { continue }
+            guard let edit = catalog.frames[i].edit else {
+                if droppedCrop { cropDropped.append(catalog.frames[i].name) }
+                continue
+            }
             if (try? edit.settings.validate()) == nil {
                 catalog.frames[i].edit = nil
                 reset.append(catalog.frames[i].name)
+            } else if let crop = edit.crop, !crop.isValid {
+                catalog.frames[i].edit?.crop = nil
+                droppedCrop = true
             }
+            if droppedCrop { cropDropped.append(catalog.frames[i].name) }
         }
         if !reset.isEmpty {
             warnings.append("Invalid saved settings were reset to defaults for: \(reset.joined(separator: ", ")).")
         }
         if !historyReset.isEmpty {
             warnings.append("History was reset for: \(historyReset.joined(separator: ", ")).")
+        }
+        if !cropDropped.isEmpty {
+            warnings.append("An invalid crop was removed from: \(cropDropped.joined(separator: ", ")).")
         }
         return CatalogLoadResult(catalog: catalog, warning: warnings.isEmpty ? nil : warnings.joined(separator: " "))
     }

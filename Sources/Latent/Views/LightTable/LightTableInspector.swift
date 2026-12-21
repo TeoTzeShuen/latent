@@ -138,7 +138,7 @@ struct LightTableInspector: View {
             row("Camera", common(photos) { $0.capture?.camera })
             row("Lens", common(photos) { $0.capture?.lens })
             row("Exposure", common(photos) { Self.exposure($0.capture) })
-            row("Size", common(photos) { $0.fullWidth > 0 ? "\($0.fullWidth) × \($0.fullHeight)" : nil })
+            row("Size", common(photos) { $0.croppedSize.map { "\($0.width) × \($0.height)" } })
             row("Folder", common(photos) { ($0.folderPath as NSString).lastPathComponent })
             row("Rolls", common(photos) { photo in
                 let names = library.rolls.filter { $0.frameIDs.contains(photo.id) }.map(\.name)

@@ -342,6 +342,23 @@ struct PreparedStock {
     let lut3DTex: MTLTexture?
 }
 
+/// Mirrors `CropCopyParams` in `CropResample.metal`.
+private struct CropCopyParams {
+    var originX: UInt32
+    var originY: UInt32
+    var regionW: UInt32
+    var regionH: UInt32
+    var quarterTurns: UInt32
+}
+
+/// Mirrors `CropResampleParams` in `CropResample.metal`.
+private struct CropResampleParams {
+    var center: SIMD2<Float>
+    var box: SIMD2<Float>
+    var sinT: Float
+    var cosT: Float
+}
+
 /// GPU-accelerated physically-based film & silver-halide crystal simulation pipeline on Apple Silicon Metal.
 public final class FilmPipeline: @unchecked Sendable {
     public let context: MetalContext
@@ -370,6 +387,8 @@ public final class FilmPipeline: @unchecked Sendable {
     private let crystalMicroscopePSO: MTLComputePipelineState
     let microscope3DExtractPSO: MTLComputePipelineState
     let microscope3DRayGridPSO: MTLComputePipelineState
+    private let cropCopyPSO: MTLComputePipelineState
+    private let cropResamplePSO: MTLComputePipelineState
 
     private let rgb2specTex: MTLTexture
     private let dummyLUT3DTex: MTLTexture
@@ -405,6 +424,8 @@ public final class FilmPipeline: @unchecked Sendable {
         self.crystalMicroscopePSO = try context.makeComputePipeline(functionName: "crystal_microscope", serialize: false)
         self.microscope3DExtractPSO = try context.makeComputePipeline(functionName: "m3d_extract_crystals", serialize: false)
         self.microscope3DRayGridPSO = try context.makeComputePipeline(functionName: "m3d_sample_ray_grid", serialize: false)
+        self.cropCopyPSO = try context.makeComputePipeline(functionName: "crop_copy", serialize: false)
+        self.cropResamplePSO = try context.makeComputePipeline(functionName: "crop_resample_lanczos", serialize: false)
         context.flushBinaryArchive()
 
         self.rgb2specTex = try FilmPipeline.uploadRGB2SpecTexture(device: context.device)
@@ -698,6 +719,67 @@ public final class FilmPipeline: @unchecked Sendable {
             throw FilmPipelineError.commandBufferFailed(err.localizedDescription)
         }
         return dstTex
+    }
+
+    /// The picture a crop cuts out of a developed full-frame texture (same pixel format). Without tilt an exact pixel copy
+    /// (turned by whole quarter turns); otherwise Lanczos-3 in linear light. The film was developed on the whole photo, so
+    /// grain, halation and sharpness are those of the uncropped render. A crop that changes nothing returns `texture`.
+    public func cropped(_ texture: MTLTexture, crop: FrameCrop?) throws -> MTLTexture {
+        guard let crop, !crop.isNoOp else { return texture }
+        let mapping = crop.mapping(sourceWidth: Double(texture.width), sourceHeight: Double(texture.height))
+        let out = mapping.outputSize
+        if mapping.isAxisAligned, mapping.quarterTurns == 0, out.width == texture.width, out.height == texture.height {
+            return texture
+        }
+        let outTex = try makeTexture(
+            width: out.width, height: out.height, format: texture.pixelFormat,
+            usage: [.shaderRead, .shaderWrite], storage: texture.storageMode == .shared ? .shared : .private
+        )
+        guard let cmdBuf = context.commandQueue.makeCommandBuffer(),
+              let encoder = cmdBuf.makeComputeCommandEncoder() else {
+            throw FilmPipelineError.commandBufferFailed("Could not create crop command buffer")
+        }
+        encoder.setTexture(texture, index: 0)
+        encoder.setTexture(outTex, index: 1)
+        if mapping.isAxisAligned {
+            let region = mapping.copyRegion
+            var params = CropCopyParams(
+                originX: UInt32(region.x), originY: UInt32(region.y),
+                regionW: UInt32(region.width), regionH: UInt32(region.height),
+                quarterTurns: UInt32(mapping.quarterTurns)
+            )
+            encoder.setComputePipelineState(cropCopyPSO)
+            encoder.setBytes(&params, length: MemoryLayout<CropCopyParams>.stride, index: 0)
+            dispatch2D(encoder: encoder, pso: cropCopyPSO, width: out.width, height: out.height)
+        } else {
+            var params = CropResampleParams(
+                center: SIMD2(Float(mapping.centerX), Float(mapping.centerY)),
+                box: SIMD2(Float(mapping.boxWidth), Float(mapping.boxHeight)),
+                sinT: Float(mapping.sin), cosT: Float(mapping.cos)
+            )
+            encoder.setComputePipelineState(cropResamplePSO)
+            encoder.setBytes(&params, length: MemoryLayout<CropResampleParams>.stride, index: 0)
+            dispatch2D(encoder: encoder, pso: cropResamplePSO, width: out.width, height: out.height)
+        }
+        encoder.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+        if let err = cmdBuf.error {
+            throw FilmPipelineError.commandBufferFailed(err.localizedDescription)
+        }
+        return outTex
+    }
+
+    /// `cropped` for a developed image on the CPU (export): uploads it, crops on the GPU and reads it back.
+    public func cropped(_ image: LinearImage, crop: FrameCrop?) throws -> LinearImage {
+        guard let crop, !crop.isNoOp else { return image }
+        let source = try uploadInputTexture(from: image)
+        let tex = try cropped(source, crop: crop)
+        if tex === source { return image }
+        return LinearImage(
+            width: tex.width, height: tex.height, colorSpace: image.colorSpace,
+            pixels: readback(tex, width: tex.width, height: tex.height), metadata: image.metadata
+        )
     }
 
     static func shouldRunGrain(prepared: PreparedStock, options: RenderOptions) -> Bool {

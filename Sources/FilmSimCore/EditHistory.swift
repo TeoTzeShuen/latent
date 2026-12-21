@@ -66,6 +66,19 @@ public struct EditHistory: Codable, Sendable, Equatable {
         return current
     }
 
+    /// Removes invalid crops from every step, keeping the steps. Returns true if any was removed.
+    @discardableResult
+    public mutating func dropInvalidCrops() -> Bool {
+        var dropped = false
+        for i in steps.indices {
+            if let crop = steps[i].edit.crop, !crop.isValid {
+                steps[i].edit.crop = nil
+                dropped = true
+            }
+        }
+        return dropped
+    }
+
     public var isValid: Bool {
         !steps.isEmpty
             && steps.indices.contains(cursor)
@@ -76,6 +89,7 @@ public struct EditHistory: Codable, Sendable, Equatable {
 public enum HistoryLabel {
     /// (JSON key, display name), in display order.
     private static let names: [(key: String, name: String)] = [
+        ("crop", "Crop"),
         ("stockID", "Film Stock"),
         ("readout", "Readout"),
         ("gauge", "Gauge"),
@@ -126,6 +140,7 @@ public enum HistoryLabel {
         let ordered: [(key: String, name: String)] = known + unknown.map { ($0, $0) }
         let first = ordered[0]
         if ordered.count == 1 {
+            if first.key == "crop" { return new.crop?.historyLabel ?? "Crop Off" }
             return "\(first.name) \(format(newValues[first.key]))"
         }
         return "\(first.name) + \(ordered.count - 1) more"
@@ -136,6 +151,12 @@ public enum HistoryLabel {
         if let data = try? JSONEncoder().encode(edit.settings),
            let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             out = dict
+        }
+        if let crop = edit.crop {
+            // Any change counts, including a box that only moved; the words come from `FrameCrop.historyLabel`.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            out["crop"] = (try? encoder.encode(crop)).flatMap { String(data: $0, encoding: .utf8) }
         }
         out["decodeMode"] = edit.decodeMode.rawValue
         out["highlightMode"] = edit.highlightMode.rawValue

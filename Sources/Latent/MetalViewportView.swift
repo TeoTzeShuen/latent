@@ -40,6 +40,10 @@ private struct DisplayBlitUniforms {
     var compareMode: UInt32
     var nearestFilter: UInt32
     var hasBefore: UInt32
+    // Same order as DisplayUniforms in DisplayBlit.metal: picture position -> texture position.
+    var uvOrigin: SIMD2<Float> = .zero
+    var uvDx: SIMD2<Float> = SIMD2(1, 0)
+    var uvDy: SIMD2<Float> = SIMD2(0, 1)
 }
 
 /// Hardware-accelerated Display P3 / EDR `CAMetalLayer` viewport with zero-copy texture presentation,
@@ -51,6 +55,10 @@ final class MetalCanvasNSView: NSView {
     private var afterTexture: MTLTexture?
     private var beforeTexture: MTLTexture?
     private var transform: ViewportTransform = ViewportTransform()
+    /// What is shown of the (full-frame) textures; nil = all of them.
+    private var crop: FrameCrop?
+    /// Crop mode: the whole photo turned by this many degrees (clockwise) inside its bounding box; wins over `crop`.
+    private var editDegrees: Double?
     private var compareMode: CompareMode = .after
     private var splitX: Float = 0.5
     private var beforeGain: Float = 1.0
@@ -191,9 +199,13 @@ final class MetalCanvasNSView: NSView {
         insets: ViewportLayout.Insets,
         microscopeActive: Bool,
         microscopeCenter: SIMD2<Float>,
-        microscopeFovFraction: SIMD2<Float>
+        microscopeFovFraction: SIMD2<Float>,
+        crop: FrameCrop?,
+        editDegrees: Double?
     ) {
         let renderChanged =
+            (self.crop != crop) ||
+            (self.editDegrees != editDegrees) ||
             (self.afterTexture !== afterTexture) ||
             (self.beforeTexture !== beforeTexture) ||
             (self.transform != transform) ||
@@ -206,6 +218,7 @@ final class MetalCanvasNSView: NSView {
         let splitTurnedOn = compareMode == .split && self.compareMode != .split
 
         let reticleChanged =
+            (self.crop != crop) ||
             (self.afterTexture !== afterTexture) ||
             (self.transform != transform) ||
             (self.interactionEnabled != interactionEnabled) ||
@@ -213,6 +226,8 @@ final class MetalCanvasNSView: NSView {
             (self.microscopeCenter != microscopeCenter) ||
             (self.microscopeFovFraction != microscopeFovFraction)
 
+        self.crop = crop
+        self.editDegrees = editDegrees
         self.afterTexture = afterTexture
         self.beforeTexture = beforeTexture
         self.transform = transform
@@ -272,11 +287,12 @@ final class MetalCanvasNSView: NSView {
             return
         }
 
-        let layout = layout(imageSize: CGSize(width: tex.width, height: tex.height))
+        let picture = pictureSize(of: tex)
+        let layout = layout(imageSize: picture)
         let shader = layout.shaderTransform
         var uniforms = DisplayBlitUniforms(
             viewportSize: SIMD2<Float>(Float(drawable.texture.width), Float(drawable.texture.height)),
-            imageSize: SIMD2<Float>(Float(tex.width), Float(tex.height)),
+            imageSize: SIMD2<Float>(Float(picture.width), Float(picture.height)),
             pan: shader.pan,
             zoom: shader.zoom,
             splitX: Float(layout.canvasX(ofSplit: splitX) / bounds.width),
@@ -285,6 +301,11 @@ final class MetalCanvasNSView: NSView {
             nearestFilter: nearestFilter ? 1 : 0,
             hasBefore: (beforeTexture != nil) ? 1 : 0
         )
+        if let map = cropMapping?.textureMap {
+            uniforms.uvOrigin = map.origin
+            uniforms.uvDx = map.dx
+            uniforms.uvDy = map.dy
+        }
 
         enc.setRenderPipelineState(pso)
         enc.setFragmentTexture(tex, index: 0)
@@ -303,10 +324,25 @@ final class MetalCanvasNSView: NSView {
         ViewportLayout(canvasSize: bounds.size, insets: insets, imageSize: imageSize, zoom: transform.zoom, pan: transform.pan)
     }
 
+    /// The crop worked out for the textures on show; nil when the whole frame is shown.
+    private var cropMapping: CropMapping? {
+        if let editDegrees, let tex = afterTexture {
+            return .rotatedFrame(sourceWidth: Double(tex.width), sourceHeight: Double(tex.height), degrees: editDegrees)
+        }
+        guard let crop, !crop.isNoOp, let tex = afterTexture else { return nil }
+        return crop.mapping(sourceWidth: Double(tex.width), sourceHeight: Double(tex.height))
+    }
+
+    /// Size of the picture: the crop's box, or the whole texture.
+    private func pictureSize(of tex: MTLTexture) -> CGSize {
+        if let mapping = cropMapping { return CGSize(width: mapping.boxWidth, height: mapping.boxHeight) }
+        return CGSize(width: tex.width, height: tex.height)
+    }
+
     /// Layout of the photo on screen; nil when there is nothing to show.
     private var currentLayout: ViewportLayout? {
         guard let tex = afterTexture, bounds.width > 0, bounds.height > 0 else { return nil }
-        return layout(imageSize: CGSize(width: tex.width, height: tex.height))
+        return layout(imageSize: pictureSize(of: tex))
     }
 
     /// `ViewportLayout` uses a top-left origin, AppKit a bottom-left one.
@@ -314,12 +350,24 @@ final class MetalCanvasNSView: NSView {
         CGPoint(x: pt.x, y: bounds.height - pt.y)
     }
 
+    /// Position of a view point in the picture (0...1 over what is shown); nil outside it.
     private func viewPointToImageUV(_ pt: CGPoint) -> SIMD2<Float>? {
         currentLayout?.imagePosition(at: flipped(pt))
     }
 
+    /// Position in the whole frame (where the microscope looks) under a view point.
+    private func viewPointToFrameUV(_ pt: CGPoint) -> SIMD2<Float>? {
+        guard let uv = viewPointToImageUV(pt) else { return nil }
+        return cropMapping?.sourceUV(ofPictureUV: uv) ?? uv
+    }
+
     private func imageUVToViewPoint(_ imgUV: SIMD2<Float>) -> CGPoint {
         currentLayout.map { flipped($0.canvasPoint(for: imgUV)) } ?? .zero
+    }
+
+    /// View point of a position in the whole frame.
+    private func frameUVToViewPoint(_ frameUV: SIMD2<Float>) -> CGPoint {
+        imageUVToViewPoint(cropMapping?.pictureUV(ofSourceUV: frameUV) ?? frameUV)
     }
 
     /// Moves the photo by `delta` points (x right, y down).
@@ -338,6 +386,11 @@ final class MetalCanvasNSView: NSView {
         guard interactionEnabled, microscopeActive, afterTexture != nil, bounds.width > 1, bounds.height > 1 else {
             reticleLayer.isHidden = true
             crosshairLayer.isHidden = true
+            return
+        }
+
+        if cropMapping != nil {
+            updateRotatedReticle()
             return
         }
 
@@ -370,6 +423,43 @@ final class MetalCanvasNSView: NSView {
         crosshairLayer.isHidden = false
     }
 
+    /// The reticle under a crop: the microscope's square on the film, drawn turned like the picture.
+    private func updateRotatedReticle() {
+        let half = microscopeFovFraction * 0.5
+        let centerPt = frameUVToViewPoint(microscopeCenter)
+        func arm(_ dx: Float, _ dy: Float) -> CGVector {
+            let p = frameUVToViewPoint(SIMD2<Float>(microscopeCenter.x + dx, microscopeCenter.y + dy))
+            var v = CGVector(dx: p.x - centerPt.x, dy: p.y - centerPt.y)
+            // Same minimum size as the uncropped reticle (18 pt across).
+            let length = hypot(v.dx, v.dy)
+            if length > 1e-6, length < 9 { v = CGVector(dx: v.dx * 9 / length, dy: v.dy * 9 / length) }
+            return v
+        }
+        let ex = arm(half.x, 0), ey = arm(0, half.y)
+        func corner(_ sx: CGFloat, _ sy: CGFloat) -> CGPoint {
+            CGPoint(x: centerPt.x + sx * ex.dx + sy * ey.dx, y: centerPt.y + sx * ex.dy + sy * ey.dy)
+        }
+        let box = CGMutablePath()
+        box.move(to: corner(-1, -1))
+        box.addLine(to: corner(1, -1))
+        box.addLine(to: corner(1, 1))
+        box.addLine(to: corner(-1, 1))
+        box.closeSubpath()
+        reticleLayer.path = box
+        reticleLayer.isHidden = false
+
+        let cross = CGMutablePath()
+        let reach: CGFloat = 7.0
+        for v in [ex, CGVector(dx: -ex.dx, dy: -ex.dy), ey, CGVector(dx: -ey.dx, dy: -ey.dy)] {
+            let length = max(hypot(v.dx, v.dy), 1e-6)
+            let start = CGPoint(x: centerPt.x + v.dx, y: centerPt.y + v.dy)
+            cross.move(to: start)
+            cross.addLine(to: CGPoint(x: start.x + v.dx / length * reach, y: start.y + v.dy / length * reach))
+        }
+        crosshairLayer.path = cross
+        crosshairLayer.isHidden = false
+    }
+
     // MARK: - Pointer & Trackpad Interaction
 
     override var acceptsFirstResponder: Bool { interactionEnabled }
@@ -395,7 +485,7 @@ final class MetalCanvasNSView: NSView {
         }
 
         if microscopeActive && !event.modifierFlags.contains(.option) {
-            if let uv = viewPointToImageUV(pt) {
+            if let uv = viewPointToFrameUV(pt) {
                 activeDrag = .microscope
                 onMicroscopePoint?(uv.x, uv.y)
                 return
@@ -419,7 +509,7 @@ final class MetalCanvasNSView: NSView {
             onSplitXChange?(nx)
 
         case .microscope:
-            if let uv = viewPointToImageUV(pt) {
+            if let uv = viewPointToFrameUV(pt) {
                 onMicroscopePoint?(uv.x, uv.y)
             }
 
@@ -490,6 +580,10 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     var microscopeActive: Bool = false
     var microscopeCenter: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
     var microscopeFovFraction: SIMD2<Float> = SIMD2<Float>(0.01, 0.01)
+    /// Shows this part of the textures; nil = all of them. Microscope positions stay in the whole frame.
+    var crop: FrameCrop? = nil
+    /// Crop mode: shows the whole photo turned by this many degrees instead of `crop`.
+    var editDegrees: Double? = nil
 
     var onTransformChange: ((ViewportTransform) -> Void)? = nil
     var onSplitXChange: ((Float) -> Void)? = nil
@@ -525,7 +619,9 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             insets: insets,
             microscopeActive: microscopeActive,
             microscopeCenter: microscopeCenter,
-            microscopeFovFraction: microscopeFovFraction
+            microscopeFovFraction: microscopeFovFraction,
+            crop: crop,
+            editDegrees: editDegrees
         )
     }
 }
