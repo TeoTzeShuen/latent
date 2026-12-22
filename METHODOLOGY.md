@@ -98,7 +98,15 @@ $$K_{\text{raw}}(r) = \sum_{k=1}^{3} \delta^{k-1} R_F(\theta_k)^k \frac{\cos^4\t
 
 Here $R_F(\theta)$ is the unpolarized Fresnel reflectance at the acetate–air boundary ($R_F = 1$ for $\theta \ge \theta_c$) and $\delta$ is the bounce decay. The raw profile is smoothed along the radius with a narrow Gaussian ($\sigma_{\text{Mie}} \approx 0.12 r_{\text{char}}$) that stands for scatter in the emulsion, Hann-tapered to compact support, and normalized so that its discrete 2D sum is 1.
 
-The size of the halo is a free number per stock, $r_{\text{char}}$ (`halationRadiusMm`): $r_c = 0.54 r_{\text{char}}$, $d = \frac{1}{2} r_c \sqrt{n_{\text{base}}^2 - 1}$ and $\mu_{\text{abs}} = 0.14 / r_{\text{char}}$. So $d$ is an effective fit parameter, not the thickness of the real base.
+The size of the halo follows from the thickness $d$ of the film base. Stock files hold it as $r_{\text{char}} = 2 d \thinspace \tan\theta_c / 0.54 \approx 3.353 d$ (`halationRadiusMm`), so that $r_c = 0.54 r_{\text{char}}$; $\mu_{\text{abs}} = 0.14 / r_{\text{char}}$. The smoothing puts the brightest part of the ring at about $1.19 r_c$. The bundled stocks use the base of their 35 mm film:
+
+| Stock | Base $d$ | $r_{\text{char}}$ | $r_c$ | Source of $d$ |
+| :--- | :--- | :--- | :--- | :--- |
+| **Portra 400** | 0.100 mm | 0.335 mm | 0.181 mm | Kodak E-4050 (2025) |
+| **Ektachrome E100** | 0.125 mm (4.92 mil) | 0.419 mm | 0.226 mm | Kodak E100 FAQ (2024) |
+| **Tri-X 400** | 0.127 mm (5 mil) | 0.426 mm | 0.230 mm | Kodak F-4017 (2002) |
+| **Vision3 500T** | 0.125 mm | 0.42 mm | 0.227 mm | Assumed: Kodak only says acetate |
+| **Liminal 640T** | 0.125 mm | 0.42 mm | 0.227 mm | Invented film |
 
 Reflected light exposes each layer through that layer's own sensitivity. For layer $c$, `spectral_expose` computes
 
@@ -112,9 +120,13 @@ $$E_{\text{direct}, c} = \frac{E_c^2}{E_c + B_c}, \qquad E_{\text{halo}, c} = \f
 
 Only the halo part is spread by the PSF. In an even area the two add up to $E_c$ again, whatever the colour, the scene light or the halation strength, so halation changes edges and lights but not flat areas. For a neutral at the film's balance, the halo carries the share $h_c / (1 + h_c)$ of the light.
 
-[`HalationFFT.metal`](Sources/FilmSimCore/Shaders/HalationFFT.metal) convolves the halo part of the three layers with this 2D PSF at quarter resolution (an eighth or less when the padded picture would exceed 2048 points, from about 40 megapixels for Portra 400 on 35mm) using three fused radix-2 FFT passes inside Apple Silicon's 32 KB threadgroup SRAM (up to $2048 \times 2048$, padded with clamp-to-edge guard bands so frame borders neither wrap nor darken). The PSF is symmetric, so one complex transform carries red and green together; blue takes a second transform, run only for stocks whose blue layer halates. A classic 3-bounce Gaussian pyramid (`--halation-model gaussian`) is also available for comparison.
+[`HalationFFT.metal`](Sources/FilmSimCore/Shaders/HalationFFT.metal) convolves the halo part of the three layers with this 2D PSF at quarter resolution (an eighth or less when the padded picture would exceed 2048 points, from about 38 megapixels for Portra 400 on 35mm) using three fused radix-2 FFT passes inside Apple Silicon's 32 KB threadgroup SRAM (up to $2048 \times 2048$, padded with clamp-to-edge guard bands so frame borders neither wrap nor darken). The PSF is symmetric, so one complex transform carries red and green together; blue takes a second transform, run only for stocks whose blue layer halates. A classic 3-bounce Gaussian pyramid (`--halation-model gaussian`) is also available for comparison. It uses $r_{\text{char}}$ as the sigma of the first bounce, which gives the whole halo about the same spread as the Fresnel model (RMS radius 1.8 against 1.6 $r_{\text{char}}$ for Liminal 640T) but no ring.
 
-`--chief-ray-tilt` (off by default) shifts the whole halo outward by $2 d \thinspace \tan\phi$, where $\phi$ is the angle in the base of the ray from the lens, worked out from the EXIF focal length (35 mm if there is none) and the size of the virtual film frame.
+`--chief-ray-tilt` (off by default) adds the one part of the halo that depends on the lens. Light that the emulsion did not scatter crosses the base as a beam, at the angle $\phi$ in the base (Snell's law), and a weak mirror reflection of it lands $2 d \thinspace \tan\phi$ further from the centre of the picture. The ring is made by scattered light and stays centred. With $f_c$ the share of light the stock's MTF scatters in layer $c$, the mirror reflection's share of the halo is
+
+$$q_c = \frac{(1 - f_c) R_0}{(1 - f_c) R_0 + f_c \bar{R}}, \qquad R_0 = \left(\frac{n_{\text{base}} - 1}{n_{\text{base}} + 1}\right)^2 \approx 0.039, \qquad \bar{R} \approx 0.59$$
+
+where $\bar{R}$ is the Fresnel reflectance averaged over all directions of scattered light, total reflection included. For Liminal 640T $q_R$ is 0.14. That share moves from the ring to a sharp copy of the light, so the total stays the same. $\phi$ comes from the 35 mm equivalent focal length in the EXIF data, or else from the real one (35 mm if there is none).
 
 <p align="center">
   <picture>
@@ -137,7 +149,7 @@ During chemical development, latent exposure $\log_{10} E$ is mapped to optical 
 
 Three chemical effects bend this baseline curve in practice:
 
-- **Reciprocity failure.** At long shutter speeds (by Kodak's data sheets, beyond about 1 s for Portra 400 and Vision3 500T and 10 s for Ektachrome E100), isolated photoelectrons recombine before enough silver atoms accumulate to stabilize a latent speck, reducing effective exposure. Shadows lose more exposure than highlights, and the loss differs across the R, G, and B layers, causing colour shifts. A smaller high-intensity failure occurs at microsecond flash durations ($< 1/10{,}000\text{ s}$).
+- **Reciprocity failure.** At long shutter speeds (by Kodak's data sheets, beyond 1/10 s for Tri-X 400, about 1 s for Portra 400 and Vision3 500T and 10 s for Ektachrome E100), isolated photoelectrons recombine before enough silver atoms accumulate to stabilize a latent speck, reducing effective exposure. Shadows lose more exposure than highlights, and the loss differs across the R, G, and B layers, causing colour shifts. A smaller high-intensity failure occurs at very short exposures (below 1/10,000 s for colour film, 1/1000 s for Tri-X).
 - **Push and pull processing.** Extending development time (pushing +1 to +3 stops) increases speed and midtone contrast ($\gamma$), raises the chemical fog, and lets dye clouds and silver clumps grow coarser. Shortening time (pulling) softens contrast.
 - **DIR couplers and edge effects.** Modern films incorporate Development Inhibitor Releasing (DIR) couplers that release mobile inhibitor molecules in proportion to local development. Short-range diffusion across layers ($\sim 8\text{–}15\text{ μm}$) suppresses unwanted neighbouring dye formation, boosting colour purity. Wider lateral diffusion within the same layer ($\sim 25\text{–}50\text{ μm}$) lets bright-side edges develop with less inhibition from the adjacent dark region, raising density right along the bright side of an edge and depressing it on the dark side (Mackie lines; a small area becomes denser as a whole, the Eberhard effect), which pushes film's mid-frequency MTF above 100%. At larger scales ($\sim 1\text{ mm}$), exhausted developer around dense areas acts as a natural highlight compressor (stand development).
 
@@ -155,14 +167,23 @@ $$\Delta_c = \frac{p_c}{2}\left(\xi_c + \sqrt{\xi_c^2 + 0.04}\right) \min\left(1
 
 Here $E_c$ is relative to middle grey and its logarithm is limited to $\pm 2.5$. Without the $\alpha$ term and the smoothing, this is an effective exposure proportional to $t^{1 - p}$.
 
-No bundled stock has its own values, so the defaults apply: $t_0 = 0.5\text{ s}$, $p_{RGB} = (0.18, 0.14, 0.21)$, $\alpha = 0.35$ for colour negative; $0.5\text{ s}$, $0.34$, $0.35$ for black-and-white; $4\text{ s}$, $(0.22, 0.18, 0.25)$, $0.30$ for slides. They are estimates and do not match Kodak's correction tables.
+The onsets and slopes are set so that a grey card needs the extra exposure Kodak's data sheets list:
 
-Exposures shorter than $10^{-4}\text{ s}$ get a loss of the same form, with slopes of 0.04 to 0.07 and highlights losing more.
+| Film | $t_0$ | $p_{RGB}$ | $\alpha$ | Data sheet | Model, at the same times |
+|---|---|---|---|---|---|
+| Tri-X 400 | 0.1 s | 0.335 | 0.35 | +1, +2, +3 stops at 1, 10, 100 s | +1.01, +2.00, +2.99 |
+| Vision3 500T | 1 s | 0.332, 0.214, 0.214 | 0.35 | +1 stop with a CC10R filter at 10 s | red +1.00, green and blue +0.67 |
+| Ektachrome E100 | 10 s | 0.0945, 0, 0 | 0.30 | CC10R filter at 120 s | red +0.33, green and blue 0 |
+| Portra 400 | 1 s | as 500T | 0.35 | nothing up to 1 s, "make tests" beyond | 0 up to 1 s |
+
+A CC10R filter holds green and blue light back by 0.10 D (1/3 stop), so the red layer is the one that loses most. Liminal 640T uses the values of 500T, and any other stock without its own values uses those of the Kodak film of its kind. Beyond the last listed time the same line is extended, and $\alpha$ is an estimate.
+
+Very short exposures get a loss of the same form, with highlights losing more: from 1/1000 s for Tri-X (+1/2 stop at 1/10,000 s and +1 stop at 1/100,000 s, as listed), and from 1/10,000 s for colour film, where the slopes of 0.04 to 0.07 are estimates.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/methodology/reciprocity_failure_dark.webp">
-    <img src="docs/images/methodology/reciprocity_failure_light.webp" alt="Animated power-law reciprocity failure from 1/125 s to 60 s: a grey wedge turning darker and greener, and the exposure each layer loses" width="840">
+    <img src="docs/images/methodology/reciprocity_failure_light.webp" alt="Animated power-law reciprocity failure from 1/125 s to 60 s: a grey wedge turning darker and more cyan, and the exposure each layer loses" width="840">
   </picture>
 </p>
 
@@ -174,7 +195,7 @@ $$g = 1 + k s, \qquad D_0 = D_{\text{normal}}(\log_{10} E + v s), \qquad D = \fr
 
 with $k = 0.14$ and $v = 0.22$ for colour negative ($k = 0.18$ for black-and-white), where $D_{\text{span}} = D_{\mathrm{max}} - D_{\mathrm{min}}$. A pull is plain $D = g D_0$. Slides use $k = 0.12$, $v = 0.28$ and $D = D_{\text{span}} (D_0 / D_{\text{span}})^g$, times $1 - 0.035 s$ when pushed.
 
-The development time ratio $\tau = 1.35^s$ drives the rest: `resolveGrainParams` scales crystal cloud radii by $\tau^{0.28}$ and RMS grain by $\tau^{0.22}$, and pushed negatives gain a fog of about $0.018 (\tau - 1)$ ($0.025$ for black-and-white), which currently only shows with DIR couplers switched off. Scanner and enlarger timing remain anchored to normal ($N = 0$) development so the change in contrast is not cancelled out downstream.
+The development time ratio $\tau = 1.35^s$ drives the rest: `resolveGrainParams` scales crystal cloud radii by $\tau^{0.28}$ and RMS grain by $\tau^{0.22}$, and pushed negatives gain a fog $F$ of about $0.018 (\tau - 1)$ ($0.025$ for black-and-white). It is added as $F (1 - D / D_{\text{grey}})^2$ up to the density $D_{\text{grey}}$ of a grey card on normally developed film, and not above it: unexposed film gets all of it, and a grey card none. That shape is a choice. Scanner and enlarger timing remain anchored to the clear base and grey card of normal ($N = 0$) development, so the change in contrast and the lifted blacks are not cancelled out downstream.
 
 #### 2-step damped fixed-point DIR and Eberhard solver
 
@@ -287,11 +308,11 @@ Every readout mode in [`FilmMacro.metal`](Sources/FilmSimCore/Shaders/FilmMacro.
 
 $$D_{\text{neg}}(\lambda_i) = D_{\text{base}}(\lambda_i) + c_C D_C(\lambda_i) + c_M D_M(\lambda_i) + c_Y D_Y(\lambda_i), \qquad T_{\text{neg}}(\lambda_i) = 10^{-\max(D_{\text{neg}}(\lambda_i), 0)}$$
 
-For black-and-white negatives illuminated by a directional condenser enlarger or scanner (`--callier`), metallic silver scatters light out of the optical beam and raises effective density (the Callier effect). Latent uses a simple factor that grows with density:
+For black-and-white negatives illuminated by a directional condenser enlarger or scanner (`--callier`), metallic silver scatters light out of the optical beam and raises effective density (the Callier effect). The effect is strongest at low densities, which are made of the largest, most sensitive grains. Latent uses
 
-$$D_{\text{eff}} = D\left(1 + 0.55 s \frac{D}{D + 0.45}\right)$$
+$$D_{\text{eff}} = D\left(1 + s \frac{1.1}{1 + 0.75 D}\right)$$
 
-where $s \in [0, 1]$ smoothly interpolates between diffuser ($s = 0$) and condenser ($s = 1$, at most 1.55 times the density) illumination while keeping mid-grey exposure anchored.
+where $s \in [0, 1]$ smoothly interpolates between diffuser ($s = 0$) and condenser ($s = 1$) illumination while keeping mid-grey exposure anchored. The numbers are fitted to Streiffert's (1947) curve for a fast camera negative, Super-XX developed to a gamma of 0.65 (his fig. 3), after subtracting the film base as he does in figs. 8 and 9: at net densities of 0.2, 0.6 and 1.3 the factor is 1.96, 1.76 and 1.56, against 1.96, 1.77 and 1.59 measured. He measured no higher densities.
 
 From $T_{\text{neg}}(\lambda)$, [`FilmPipeline.swift`](Sources/FilmSimCore/FilmPipeline.swift) and `readout_spectral` branch into four physical readout paths:
 
@@ -311,7 +332,9 @@ From $T_{\text{neg}}(\lambda)$, [`FilmPipeline.swift`](Sources/FilmSimCore/FilmP
 
    Viewing XYZ tristimulus values are normalized to paper white ($Y = 1.0$) and chromatically adapted from the viewing illuminant to D65 using the linearised 3×3 Bradford transform (ICC.1 Annex E) before converting to the working colour space (`srgb`, `p3`, or `rec2020`).
 
-3. **E-6 reversal projection:** Integrates $10^{-D_{\text{slide}}(\lambda)}$ directly against a D50 (5000 K) viewing light table (overridable via `--view-wb`), normalizes to clear transparency base white, and adapts via Bradford CAT to D65.
+3. **E-6 reversal projection:** Integrates $10^{-D_{\text{slide}}(\lambda)}$ directly against a D50 (5000 K) viewing light table (overridable via `--view-wb`), normalizes to clear transparency base white, and adapts via Bradford CAT to D65. The Contrast setting then raises $x / 0.18$ to that power, which moves clear film from 1.0 to $w = 0.18 \cdot (1 / 0.18)^{\text{contrast}}$. When $w > 1$, the brightest channel $m$ of a pixel rolls off above 0.5 as $0.5 + \frac{t}{1 + t (2 - 1 / (w - 0.5))}$ with $t = m - 0.5$, which brings clear film back to exactly 1.0, and the other channels are scaled along with it to keep the hue.
+
+   Bright saturated colours of slides and prints can lie outside the working colour space, with one channel up to about 1.1. They are darkened slightly, all channels alike: that channel may use 80% of the room between the pixel's luminance and 1.0, and above that a hyperbola approaches 1.0. Greys are not changed, and no readout exceeds 1.0.
 
 4. **Physical uninverted negative (`--readout negative`):** Integrates $T_{\text{neg}}(\lambda)$ directly against a D65 light table, showing the raw orange-masked negative as it appears on a lightbox.
 
@@ -333,16 +356,15 @@ Running one daylight RAW through three different chemistries (C-41 colour negati
 ## Approximations and limits
 
 - **Estimated numbers.** Halation strengths, scatter radii, and DIR strengths and radii are estimates per stock, not measurements.
-- **Halo size.** It is set per stock and does not follow the base thickness of the film or the chosen format.
-- **Chief-ray tilt.** In real film the ring stays centred on its light at any field angle; `--chief-ray-tilt` moves all of it.
-- **Reciprocity.** The constants differ from Kodak's tables, including which layer loses most in colour film.
-- **Push processing.** Pushed slides lose too much of their black: at +3 stops, E100 keeps only about 70% of its highest dye density.
-- **Callier effect.** The factor grows with density, while measured ones are highest at low densities (Streiffert 1947).
+- **Halo size.** It follows the base of the 35 mm film whatever format is chosen, although sheet film has a thicker base. The refractive index is that of acetate for every stock, but Portra 400 now has a polyester base.
+- **Chief-ray tilt.** The strength of the mirror reflection depends on the stock's scatter weights, which are estimates.
+- **Reciprocity.** The constants meet Kodak's advice at the listed times. Beyond them, and for Portra 400 beyond 1 s, the loss is extrapolated.
+- **Push processing.** One fit per kind of film; contrast, speed, fog and the 3.5% of highest density a slide loses per stop are estimates.
+- **Callier effect.** One film's curve, read off a printed graph, stands for all black-and-white stocks. In reality the factor depends on grain size and development.
 - **RA-4 paper.** The constant-path formula makes print colours slightly too clean.
 - **Neutral scan.** Dividing each channel by the stock's own slope removes most of its contrast and colour crossover.
 - **ADX16.** Only the channel scales and the matrix are applied, so this is not a full ACES ADX decode.
 - **Slides.** They bypass the scanner response, and `.cube` LUTs get sRGB input even when Cineon or ADX10 is chosen.
-- **Clipping.** Slides and prints can exceed 1.0, which 16-bit files cut off.
 - **Grain.** It is fitted at one density and rises with density in every stock. All photos share one crystal pattern unless the seed is changed.
 - **Highlights.** `gpu-bayer` works on 2×2 Bayer sensors only; other files fall back to `reconstruct` without a message.
 - **Colours and exposure.** Colours outside Rec.2020 are clipped to it, and the DNG BaselineExposure tag is ignored.
@@ -356,7 +378,7 @@ Running one daylight RAW through three different chemistries (C-41 colour negati
 | **Emulsion optics** | Depth-dependent MTF turbidity & base TIR halation | Per-channel Gaussian core + flare blur; 3-pass in-SRAM 2D Metal FFT with Fresnel-TIR PSF | [`FilmPipeline.swift`](Sources/FilmSimCore/FilmPipeline.swift), [`HalationFFT.metal`](Sources/FilmSimCore/Shaders/HalationFFT.metal) |
 | **Development** | H&D curve, reciprocity, push/pull, DIR & Eberhard edges | Active-set analytical PCHIP H&D, pixel-wise power-law reciprocity failure, empirical push/pull fit, 2-step damped DIR + intra-layer edge effect + optional developer exhaustion | [`FilmStock.swift`](Sources/FilmSimCore/FilmStock.swift), [`FilmMacro.metal`](Sources/FilmSimCore/Shaders/FilmMacro.metal) |
 | **Grain structure** | Sublayer silver-halide crystals, dye clouds & silver clumps | Stateless PCG32 cells in 12–17 KB SRAM/tile, 4-photon Poisson sublayer LUT, log-normal polymorphism, exponential dye clouds + Jensen-compensated coupler pool, soft B&W disks, micro-DIR | [`CrystalCommon.metal`](Sources/FilmSimCore/Shaders/CrystalCommon.metal), [`SilverHalide.metal`](Sources/FilmSimCore/Shaders/SilverHalide.metal), [`Microscope3D.metal`](Sources/FilmSimCore/Shaders/Microscope3D.metal) |
-| **Optical readout** | Orange mask removal, scanning, optical printing, slide viewing | 81-band Beer–Lambert transmission, Status M / APD / ADX16, Callier factor, enlarger MTF/flare, Clapper–Yule-type RA-4 reflection, linearised Bradford CAT | [`FilmPipeline.swift`](Sources/FilmSimCore/FilmPipeline.swift), [`FilmMacro.metal`](Sources/FilmSimCore/Shaders/FilmMacro.metal) |
+| **Optical readout** | Orange mask removal, scanning, optical printing, slide viewing | 81-band Beer–Lambert transmission, Status M / APD / ADX16, Callier factor, highlight roll-off, enlarger MTF/flare, Clapper–Yule-type RA-4 reflection, linearised Bradford CAT | [`FilmPipeline.swift`](Sources/FilmSimCore/FilmPipeline.swift), [`FilmMacro.metal`](Sources/FilmSimCore/Shaders/FilmMacro.metal) |
 
 ## References
 

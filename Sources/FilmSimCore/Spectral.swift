@@ -444,13 +444,16 @@ public enum Spectral {
         [SpectralTables.smpteAPDRed, SpectralTables.smpteAPDGreen, SpectralTables.smpteAPDBlue]
     }
 
-    /// Effective specular density of metallic silver B&W emulsions (Callier effect), with a simple factor that grows with density:
-    /// `D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)]` with `Q_max = 1.55`, `D_0 = 0.45`.
+    /// Density of B&W silver above the base in a condenser's directed light (Callier effect):
+    /// `D_eff = D * [1 + s * 1.1 / (1 + 0.75 * D)]`. The factor is highest at low density, where the large, sensitive grains are.
+    /// The numbers fit Streiffert's curve for a fast camera negative (J. SMPE 49(6), 1947, fig. 3: Eastman Super-XX Type 1232,
+    /// gamma 0.65, S4 cell with Aklo filter), read off the graph, with the base (diffuse 0.31, Q 1.17) subtracted as in his
+    /// figs. 8 and 9: Q 1.97 at density 0.19, 1.77 at 0.59 and 1.59 at 1.28. He measured no higher densities.
     /// At `specularity = 0` (diffused), returns `d` unchanged.
     @inline(__always)
     public static func callierEffectiveDensity(_ d: Float, specularity s: Float) -> Float {
         guard s > 1e-4 && d > 0 else { return d }
-        return d * (1.0 + s * 0.55 * (d / (d + 0.45)))
+        return d * (1.0 + s * 1.1 / (1.0 + 0.75 * d))
     }
 
     /// Channel-Dependent Density (CDD) to Channel-Independent Density (CID) matrix of the Academy's ADX-to-ACES transform.

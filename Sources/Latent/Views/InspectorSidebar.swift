@@ -402,6 +402,7 @@ struct InspectorSidebar: View {
             .help("Halation point-spread model")
 
             InspectorToggleRow(label: "EXIF chief-ray corner tilt", isOn: $model.chiefRayTilt)
+                .help("Moves the weak mirror reflection of lights outwards near the corners. The halo's ring stays centred.")
         }
     }
 

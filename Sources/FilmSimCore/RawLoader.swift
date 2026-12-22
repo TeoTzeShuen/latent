@@ -964,6 +964,7 @@ public enum RawLoader {
         let iso = rawISO > 0 && rawISO.isFinite ? rawISO : nil
         let aperture = rawAperture > 0 && rawAperture.isFinite ? rawAperture : nil
         let focal = rawFocal > 0 && rawFocal.isFinite ? rawFocal : nil
+        let focal35 = lr.pointee.lens.FocalLengthIn35mmFormat
         let make = cStringField(idataPtr.pointee.make)
         let model = cStringField(idataPtr.pointee.model)
 
@@ -979,6 +980,7 @@ public enum RawLoader {
             iso: iso,
             aperture: aperture,
             focalLengthMm: focal,
+            focalLengthIn35mm: focal35 > 0 ? Float(focal35) : nil,
             cameraMake: make,
             cameraModel: model
         )

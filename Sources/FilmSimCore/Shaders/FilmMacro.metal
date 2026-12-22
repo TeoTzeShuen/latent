@@ -30,6 +30,7 @@ struct CombineOpticsUniforms {
     float4 mtfCoreWeights;   // rgb = per-channel core scatter weights, w = useFlare (0/1)
     float4 mtfFlareWeights;  // rgb = per-channel wide turbidity flare weights
     float4 chiefRayParams;   // x = 2 * d_base_mm (0 = disabled), y = focalLengthMm, z = filmWidthMm, w = filmHeightMm
+    float4 mirrorShare;      // rgb = share of the returned light that is the direct beam's mirror reflection (0 = disabled)
 };
 
 struct HDUniforms {
@@ -383,6 +384,7 @@ kernel void combine_optics(
     texture2d<float, access::sample> halo3 [[texture(4)]],
     texture2d<float, access::write> outTex [[texture(5)]],
     texture2d<float, access::sample> mtfFlareTex [[texture(6)]],
+    texture2d<float, access::sample> baseLightTex [[texture(7)]], // unspread base light, read only with the chief-ray tilt
     constant CombineOpticsUniforms &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -406,30 +408,26 @@ kernel void combine_optics(
 
     if (u.bounceWeights.w > 0.5f) {
         float2 uv = (float2(gid) + 0.5f) * u.invHaloGridSize.xy;
-        if (u.chiefRayParams.x > 1e-5f) {
-            // EXIF field-angle chief-ray tilt: off-axis rays enter the acetate base tilted outward from
-            // the optical axis (Snell n_base = 1.49), shifting corner halation rings radially outward.
-            float2 filmDim = u.chiefRayParams.zw;
-            float2 pMm = ((float2(gid) + 0.5f) / float2(float(w), float(h)) - 0.5f) * filmDim;
-            float rMm = length(pMm);
-            if (rMm > 1e-4f) {
-                float fMm = max(u.chiefRayParams.y, 10.0f);
-                float sinPhiBase = (rMm * rsqrt(rMm * rMm + fMm * fMm)) * (1.0f / 1.49f);
-                float tanPhiBase = sinPhiBase * rsqrt(max(1.0f - sinPhiBase * sinPhiBase, 1e-4f));
-                float2 deltaMm = (u.chiefRayParams.x * tanPhiBase / rMm) * pMm;
-                float2 deltaPx = deltaMm * (float2(float(w), float(h)) / max(filmDim, float2(1e-3f)));
-                uv -= deltaPx * u.invHaloGridSize.xy;
-            }
-        }
         // Light each layer gets back from the base (halation strength included, see spectral_expose), spread by the
         // halation PSF (Fresnel-TIR FFT or Gaussian bounces, whose weights add up to 1).
-        exposed += halo1.sample(linSampler, uv).rgb * u.bounceWeights.x;
+        float3 halo = halo1.sample(linSampler, uv).rgb * u.bounceWeights.x;
         if (u.bounceWeights.y > 1e-5f) {
-            exposed += halo2.sample(linSampler, uv).rgb * u.bounceWeights.y;
+            halo += halo2.sample(linSampler, uv).rgb * u.bounceWeights.y;
         }
         if (u.bounceWeights.z > 1e-5f) {
-            exposed += halo3.sample(linSampler, uv).rgb * u.bounceWeights.z;
+            halo += halo3.sample(linSampler, uv).rgb * u.bounceWeights.z;
         }
+        if (u.chiefRayParams.x > 1e-5f) {
+            // Chief-ray tilt: the direct beam crosses the base at the lens's field angle phi (Snell, n = 1.49), and its weak
+            // mirror reflection lands 2 * d * tan(phi) further out. The scattered light's ring stays centred.
+            float2 filmDim = u.chiefRayParams.zw;
+            float2 pMm = ((float2(gid) + 0.5f) / float2(float(w), float(h)) - 0.5f) * filmDim;
+            float2 sinPhi = pMm * rsqrt(dot(pMm, pMm) + u.chiefRayParams.y * u.chiefRayParams.y) * (1.0f / 1.49f);
+            float2 deltaMm = u.chiefRayParams.x * sinPhi * rsqrt(1.0f - dot(sinPhi, sinPhi));
+            float2 deltaPx = deltaMm * (float2(float(w), float(h)) / filmDim);
+            halo = mix(halo, baseLightTex.sample(linSampler, uv - deltaPx * u.invHaloGridSize.xy).rgb, u.mirrorShare.rgb);
+        }
+        exposed += halo;
     }
 
     exposed = select(float3(0.0f), exposed, isfinite(exposed));
@@ -560,6 +558,37 @@ inline float3 readoutDensity(
     return max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
 }
 
+/// Callier effect of B&W silver in a condenser's directed light, as `Spectral.callierEffectiveDensity`:
+/// D_eff = D * [1 + s * 1.1 / (1 + 0.75 * D)].
+inline float callierDensity(float d, float s) {
+    return (s > 1e-4f) ? d * (1.0f + s * 1.1f / (1.0f + 0.75f * d)) : d;
+}
+
+/// Brings a slide or print into 0...1, so files hold what the screen shows. `y` is its luminance, at most 1 (clear film or
+/// paper white). Greys keep their value at contrast 1.
+inline float3 rollOffToWhite(float3 rgb, float y, float contrast) {
+    // A bright saturated colour can lie outside the working space, with one channel above 1. Darken it a little, all channels
+    // alike to keep the hue: the brightest may use 80% of the room between the luminance and 1.0, then a hyperbola approaches 1.0.
+    float room = max(1.0f - y, 0.0f);
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float over = peak - y - 0.8f * room;
+    if (over > 0.0f) {
+        rgb *= (y + 0.8f * room + 0.2f * room * over / (over + 0.2f * room)) / peak;
+    }
+    if (abs(contrast - 1.0f) > 1e-4f) {
+        rgb = 0.18f * pow(max(rgb / 0.18f, float3(1e-7f)), float3(contrast));
+        // More contrast moves white from 1.0 to `white`. A hyperbola that leaves 0.5 with slope 1 brings exactly that back
+        // to 1.0. It works on the brightest channel and scales the others with it, which keeps the hue.
+        float white = 0.18f * pow(1.0f / 0.18f, contrast);
+        peak = max(rgb.r, max(rgb.g, rgb.b));
+        if (white > 1.0f && peak > 0.5f) {
+            float t = peak - 0.5f;
+            rgb *= (0.5f + t / (1.0f + t * (2.0f - 1.0f / (white - 0.5f)))) / peak;
+        }
+    }
+    return min(rgb, 1.0f);
+}
+
 // ---------------------------------------------------------------------------
 // 4. 81-Band Beer-Lambert Spectral Readout (Scanner / Optical Print / Negative)
 // ---------------------------------------------------------------------------
@@ -584,11 +613,8 @@ kernel void readout_spectral(
     }
 
     float3 d = readoutDensity(densityTex, macroTex, toneShift, shiftInvSpan, gid);
-    // B&W metallic silver Callier effect, a simple factor that grows with density (condenser vs diffuser illumination):
-    // D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)], Q_max = 1.55, D_0 = 0.45.
-    if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
-        float d0 = d.x;
-        d.x = d0 * (1.0f + u.scanBaseT.w * 0.55f * (d0 / (d0 + 0.45f)));
+    if (u.isBW != 0) {
+        d.x = callierDensity(d.x, u.scanBaseT.w);
     }
     float3 outRGB = float3(0.0f);
 
@@ -661,7 +687,7 @@ kernel void readout_spectral(
             constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
             float3 lutOut = lut3d.sample(lutSampler, uvw).rgb;
             if (lutSpace == 3) {
-                outRGB = max(lutOut, float3(0.0f));
+                outRGB = clamp(lutOut, float3(0.0f), float3(1.0f));
             } else {
                 outRGB = srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
             }
@@ -706,10 +732,10 @@ kernel void readout_spectral(
             dot(u.xyzToWorkRow1.xyz, xyz),
             dot(u.xyzToWorkRow2.xyz, xyz)
         );
-        outRGB = max(outRGB, float3(0.0f));
+        outRGB = rollOffToWhite(max(outRGB, float3(0.0f)), xyz.y, 1.0f);
         if (u.isBW != 0) {
             // Exact luminance: CIE Y maps to equal RGB in any D65-white working space (P3, Rec.2020, sRGB).
-            outRGB = float3(max(xyz.y, 0.0f));
+            outRGB = float3(clamp(xyz.y, 0.0f, 1.0f));
         }
     } else if (u.mode == 4 || u.mode == 5) {
         // E-6 Color Reversal (Positive Slide Film) Direct Light-Table Projection with Bradford CAT.
@@ -726,10 +752,7 @@ kernel void readout_spectral(
             dot(u.xyzToWorkRow1.xyz, xyz),
             dot(u.xyzToWorkRow2.xyz, xyz)
         );
-        outRGB = max(outRGB, float3(0.0f));
-        if (abs(u.scanGamma.w - 1.0f) > 1e-4f) {
-            outRGB = 0.18f * pow(max(outRGB / 0.18f, float3(1e-7f)), float3(u.scanGamma.w));
-        }
+        outRGB = rollOffToWhite(max(outRGB, float3(0.0f)), xyz.y, u.scanGamma.w);
         if (u.mode == 5) {
             uint lutSpace = uint(u.printDMin.w + 0.5f);
             float3 enc = (lutSpace == 3)
@@ -741,7 +764,7 @@ kernel void readout_spectral(
             float3 uvw = (normCoord * (lutN - 1.0f) + 0.5f) / lutN;
             constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
             float3 lutOut = lut3d.sample(lutSampler, uvw).rgb;
-            outRGB = (lutSpace == 3) ? max(lutOut, float3(0.0f)) : srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
+            outRGB = (lutSpace == 3) ? clamp(lutOut, float3(0.0f), float3(1.0f)) : srgbTransferToLinear(clamp(lutOut, float3(0.0f), float3(1.0f)));
         }
     } else {
         // Physical Uninverted Negative on D65 Light Table (shows real orange mask!).
@@ -782,9 +805,8 @@ kernel void enlarger_expose_paper(
         return;
     }
     float3 d = readoutDensity(densityTex, macroTex, toneShift, shiftInvSpan, gid);
-    if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
-        float d0 = d.x;
-        d.x = d0 * (1.0f + u.scanBaseT.w * 0.55f * (d0 / (d0 + 0.45f)));
+    if (u.isBW != 0) {
+        d.x = callierDensity(d.x, u.scanBaseT.w);
     }
     float3 Epaper = float3(0.0f);
     for (int i = 0; i < SPECTRAL_BANDS; ++i) {
@@ -848,9 +870,9 @@ kernel void readout_print_from_irradiance(
         dot(u.xyzToWorkRow1.xyz, xyz),
         dot(u.xyzToWorkRow2.xyz, xyz)
     );
-    outRGB = max(outRGB, float3(0.0f));
+    outRGB = rollOffToWhite(max(outRGB, float3(0.0f)), xyz.y, 1.0f);
     if (u.isBW != 0) {
-        outRGB = float3(max(xyz.y, 0.0f));
+        outRGB = float3(clamp(xyz.y, 0.0f, 1.0f));
     }
     outTex.write(float4(outRGB, 1.0f), gid);
 }

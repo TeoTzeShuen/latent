@@ -26,7 +26,8 @@ public struct RenderOptions: Sendable, Equatable {
     public var halationScale: Float
     /// Halation optical model (`.fresnelFFT` Fresnel-TIR 2D Metal FFT or `.gaussianMultiBounce`).
     public var halationModel: HalationModel
-    /// Optional EXIF field-angle chief-ray tilt shifting corner halation rings radially outward (default false).
+    /// Optional chief-ray tilt: the direct beam's weak mirror reflection from the base lands further out towards the corners
+    /// (EXIF focal length). The halation ring itself stays centred (default false).
     public var chiefRayTilt: Bool
     public var gauge: FilmGauge
     public var enableDIR: Bool
@@ -173,6 +174,7 @@ private struct CombineOpticsUniforms {
     var mtfCoreWeights: SIMD4<Float>
     var mtfFlareWeights: SIMD4<Float>
     var chiefRayParams: SIMD4<Float>
+    var mirrorShare: SIMD4<Float>
 }
 
 private struct FFTUniforms {
@@ -577,7 +579,7 @@ public final class FilmPipeline: @unchecked Sendable {
             options: options,
             ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient,
             sourceShutterSeconds: input.metadata.shutterSeconds,
-            sourceFocalLengthMm: input.metadata.focalLengthMm
+            sourceFocalLengthMm: input.metadata.focalLengthIn35mm ?? input.metadata.focalLengthMm
         )
         if isCancelled?() == true { throw FilmPipelineError.cancelled }
 
@@ -661,7 +663,7 @@ public final class FilmPipeline: @unchecked Sendable {
             options: options,
             ambientReferenceD65: input.metadata.decodeMode == .physicalAmbient,
             sourceShutterSeconds: input.metadata.shutterSeconds,
-            sourceFocalLengthMm: input.metadata.focalLengthMm
+            sourceFocalLengthMm: input.metadata.focalLengthIn35mm ?? input.metadata.focalLengthMm
         )
         let (microDensityTex, microMs, crystalsInPatch, microCmdCount) = try runMicroscopePass(
             macroDensityTex: macroDensityTex,
@@ -1634,11 +1636,13 @@ public final class FilmPipeline: @unchecked Sendable {
         let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
         var bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
         var newPSF: (key: CachedPSFKey, buffer: MTLBuffer)? = nil
+        // The base light before it spreads, on the halo's grid.
+        var unspreadTex = dummyHaloTex
         if useHalation {
             let b0: Float = 1.0, b1: Float = decay, b2: Float = decay * decay
             let bSum = b0 + b1 + b2
             if options.halationModel == .fresnelFFT {
-                let (fftOut, invGrid, encodedPSF) = try encodeFresnelFFTHalation(
+                let (fftOut, unspread, invGrid, encodedPSF) = try encodeFresnelFFTHalation(
                     encoder: enc,
                     baseLightTex: baseLightTex,
                     // One transform carries red and green (or the single B&W layer), a second one blue.
@@ -1650,6 +1654,7 @@ public final class FilmPipeline: @unchecked Sendable {
                     pxPerMm: pxPerMm
                 )
                 haloTex1 = fftOut
+                unspreadTex = unspread
                 newPSF = encodedPSF
                 invHaloGridSize = SIMD4<Float>(invGrid.x, invGrid.y, 0.0, 0.0)
                 bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
@@ -1658,6 +1663,8 @@ public final class FilmPipeline: @unchecked Sendable {
                 var curW = w
                 var curH = h
                 var haloScale: Float = 1.0
+                // Here the radius is the first bounce's sigma. That is not the ring's radius, but it gives the whole halo about
+                // the spread of the Fresnel model (RMS radius 1.8 against 1.6 radii), so both grow alike with the base.
                 var haloSigma = stock.optics.halationRadiusMm * pxPerMm
 
                 // Always downsample at least 4x (matching standard quarter-res halation); add extra 4x pyramid
@@ -1679,6 +1686,7 @@ public final class FilmPipeline: @unchecked Sendable {
                 } while haloSigma > 32.0 && curW > 4 && curH > 4
 
                 let qBase = curTex
+                unspreadTex = qBase
                 let qTemp = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
                 let qHalo1 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
                 let qHalo2 = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
@@ -1704,25 +1712,32 @@ public final class FilmPipeline: @unchecked Sendable {
         }
 
         let coreW = SIMD3<Float>(repeating: stock.optics.mtfScatterWeight)
-        let chiefRayVec: SIMD4<Float>
+        var chiefRayVec = SIMD4<Float>.zero
+        var mirrorShare = SIMD4<Float>.zero
         if useHalation && options.chiefRayTilt {
             let nBase: Float = 1.49
             let rCriticalMm = 0.54 * stock.optics.halationRadiusMm
             let twoBaseDepthMm = rCriticalMm * sqrtf(nBase * nBase - 1.0)
-            let focalMm = FilmPipeline.clampFloat(sourceFocalLengthMm ?? 35.0, 10.0, 400.0, fallback: 35.0)
             let longPx = Float(max(w, h))
             let filmW = (Float(w) / longPx) * options.gauge.longEdgeMm
             let filmH = (Float(h) / longPx) * options.gauge.longEdgeMm
-            chiefRayVec = SIMD4<Float>(twoBaseDepthMm, focalMm, filmW, filmH)
-        } else {
-            chiefRayVec = .zero
+            // The focal length that gives the virtual frame the photo's angle of view (35 mm equivalent, by the diagonal).
+            let focal35 = FilmPipeline.clampFloat(sourceFocalLengthMm ?? 35.0, 10.0, 400.0, fallback: 35.0)
+            chiefRayVec = SIMD4<Float>(twoBaseDepthMm, focal35 * hypotf(filmW, filmH) / hypotf(36.0, 24.0), filmW, filmH)
+            // Light the emulsion didn't scatter reaches the back of the base as a beam, and 3.9% of it is reflected. Of the
+            // scattered light 59% is: the Fresnel reflectance over all angles, total reflection included.
+            let mirror = powf((nBase - 1.0) / (nBase + 1.0), 2.0)
+            let scattered = simd_clamp(coreW + (useFlare ? mtfFlareW : .zero), .zero, .one)
+            let direct = mirror * (.one - scattered)
+            mirrorShare = SIMD4<Float>(direct / (direct + 0.59 * scattered), 0.0)
         }
         var combU = CombineOpticsUniforms(
             bounceWeights: bounceWeightsVec,
             invHaloGridSize: SIMD4<Float>(invHaloGridSize.x, invHaloGridSize.y, invFlareGrid.x, invFlareGrid.y),
             mtfCoreWeights: SIMD4<Float>(coreW.x, coreW.y, coreW.z, useFlare ? 1.0 : 0.0),
             mtfFlareWeights: SIMD4<Float>(mtfFlareW.x, mtfFlareW.y, mtfFlareW.z, 0.0),
-            chiefRayParams: chiefRayVec
+            chiefRayParams: chiefRayVec,
+            mirrorShare: mirrorShare
         )
         enc.setComputePipelineState(combineOpticsPSO)
         enc.setTexture(expRawTex, index: 0)
@@ -1732,6 +1747,7 @@ public final class FilmPipeline: @unchecked Sendable {
         enc.setTexture(haloTex3, index: 4)
         enc.setTexture(expOpticsTex, index: 5)
         enc.setTexture(mtfFlareTex, index: 6)
+        enc.setTexture(unspreadTex, index: 7)
         enc.setBytes(&combU, length: MemoryLayout<CombineOpticsUniforms>.stride, index: 0)
         dispatch2D(encoder: enc, pso: combineOpticsPSO, width: w, height: h)
 
@@ -2083,8 +2099,8 @@ public final class FilmPipeline: @unchecked Sendable {
         let rChar = max(Double(radiusPx), 0.25)
         let rMax = max(Double(maxRadiusPx), rChar * 2.0)
         let nBase = 1.49
-        // Critical TIR onset radius r_c = 2*d*tan(theta_c) ≈ 0.54 * halationRadiusMm (0.227 mm for 0.42 mm stock).
-        // The radius is a free number per stock, so `baseDepth` is an effective fit parameter and not the real base thickness.
+        // Critical TIR onset radius r_c = 2*d*tan(theta_c) = 0.54 * halationRadiusMm, so that `baseDepth` is the thickness of the
+        // film base: 0.125 mm for a radius of 0.42 mm.
         let rCrit = 0.54 * rChar
         let baseDepth = 0.5 * rCrit * sqrt(nBase * nBase - 1.0)
         let muAbs = 0.14 / rChar
@@ -2181,6 +2197,7 @@ public final class FilmPipeline: @unchecked Sendable {
 
     /// Convolves the per-layer base light (`spectral_expose`) with the 2D Fresnel-TIR halation PSF
     /// at quarter-res (or 8x if needed to stay within 2048-pt threadgroup SRAM) via 3-pass pure Metal FFT.
+    /// `unspread` is the base light on the same grid.
     /// A PSF that wasn't cached is returned as `newPSF`: it may only be cached once the GPU has finished it.
     private func encodeFresnelFFTHalation(
         encoder: MTLComputeCommandEncoder,
@@ -2191,7 +2208,7 @@ public final class FilmPipeline: @unchecked Sendable {
         radiusMm: Float,
         decay: Float,
         pxPerMm: Float
-    ) throws -> (texture: MTLTexture, invGridSize: SIMD2<Float>, newPSF: (key: CachedPSFKey, buffer: MTLBuffer)?) {
+    ) throws -> (texture: MTLTexture, unspread: MTLTexture, invGridSize: SIMD2<Float>, newPSF: (key: CachedPSFKey, buffer: MTLBuffer)?) {
         // Always start at quarter-res (4x box downsample).
         var curW = max(1, (width + 3) / 4)
         var curH = max(1, (height + 3) / 4)
@@ -2317,6 +2334,7 @@ public final class FilmPipeline: @unchecked Sendable {
 
         return (
             haloOut,
+            curTex,
             SIMD2<Float>(1.0 / (Float(curW) * haloScale), 1.0 / (Float(curH) * haloScale)),
             newPSF
         )

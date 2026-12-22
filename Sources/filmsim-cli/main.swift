@@ -33,7 +33,7 @@ func printUsage() {
       --view-wb <auto|kelvin>          Optical print viewing illuminant Kelvin, e.g. 5000, 6500, auto (default: auto)
       --halation <float>               Halation strength multiplier (default: 1.0)
       --halation-model <fresnel_fft|gaussian> Physical halation PSF model (default: fresnel_fft)
-      --chief-ray-tilt                 Apply EXIF field-angle chief-ray corner halation tilt
+      --chief-ray-tilt                 Move the weak mirror reflection of lights outward by the EXIF field angle
       --gauge <half|35mm|120|4x5>      Physical film format for optics/grain scaling (default: 35mm)
       --contrast <float>               Scanner contrast multiplier (default: 1.0)
       --no-dir                         Disable DIR interlayer couplers

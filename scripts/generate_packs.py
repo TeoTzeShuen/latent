@@ -156,6 +156,10 @@ TUNGSTEN_KELVIN = {
     "kodak_exr_200t_5293": 3200.0,
 }
 
+# Halo size for a film base of thickness d: 2 * d * tan(asin(1 / 1.49)) / 0.54 = 3.353 * d. Upstream has no base thickness,
+# so every film gets 0.125 mm (Kodak's 35 mm acetate is 4.92 to 5 mil).
+HALATION_RADIUS_MM = 0.42
+
 
 def planckian_spectrum(kelvin: float) -> np.ndarray:
     lam_m = WAVELENGTHS * 1e-9
@@ -691,7 +695,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             "mtfFlareSigmaMmRGB": mtf_flare_rgb,
             "mtfFlareWeightRGB": mtf_flare_w,
             "halationStrength": [0.06, 0.06, 0.06],
-            "halationRadiusMm": 0.20,
+            "halationRadiusMm": HALATION_RADIUS_MM,
             "halationBounceDecay": 0.35,
         }
         dir_couplers = {
@@ -701,14 +705,11 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         }
     else:
         if has_remjet:
-            halo = [0.02, 0.005, 0.0]
-            halo_r, halo_dec = 0.25, 0.40
+            halo, halo_dec = [0.02, 0.005, 0.0], 0.40
         elif is_clear_base:
-            halo = [0.14, 0.035, 0.005]
-            halo_r, halo_dec = 0.32, 0.45
+            halo, halo_dec = [0.14, 0.035, 0.005], 0.45
         else:
-            halo = [0.05, 0.01, 0.0]
-            halo_r, halo_dec = 0.22, 0.35
+            halo, halo_dec = [0.05, 0.01, 0.0], 0.35
         optics = {
             "mtfCoreSigmaMm": mtf_sigma,
             "mtfScatterWeight": 0.17,
@@ -716,7 +717,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             "mtfFlareSigmaMmRGB": mtf_flare_rgb,
             "mtfFlareWeightRGB": mtf_flare_w,
             "halationStrength": halo,
-            "halationRadiusMm": halo_r,
+            "halationRadiusMm": HALATION_RADIUS_MM,
             "halationBounceDecay": halo_dec,
         }
         dir_couplers = {

@@ -308,6 +308,8 @@ public struct EmulsionOptics: Codable, Sendable {
     public var mtfFlareWeightRGB: [Float]?
     /// Multi-bounce halation intensity per [R, G, B] layer.
     public var halationStrength: [Float]
+    /// Size of the halo, set by the thickness `d` of the film base: `2 * d * tan(theta_c) / 0.54`, or 3.353 * d, with the critical
+    /// angle `sin(theta_c) = 1 / 1.49` of acetate. The halo's ring starts at 0.54 times this radius (`2 * d * tan(theta_c)`).
     public var halationRadiusMm: Float
     public var halationBounceDecay: Float
 
@@ -500,28 +502,28 @@ public struct FilmStockProfile: Codable, Sendable {
         if let r = reciprocity { return r }
         switch kind {
         case .bwNegative:
-            // Classic cubic silver B&W (Tri-X / HP5+ class: ~0.34 logE / decade past 0.5 s).
+            // Kodak F-4017 (Tri-X): +1, +2, +3 stops at 1, 10, 100 s; none from 1/10 to 1/1000 s; +1/2, +1 at 1/10,000, 1/100,000 s.
             return ReciprocityProfile(
-                onsetSeconds: 0.5,
-                lowIntensityExponents: [0.34, 0.34, 0.34],
-                highOnsetSeconds: 1e-4,
-                highIntensityExponents: [0.07, 0.07, 0.07],
+                onsetSeconds: 0.1,
+                lowIntensityExponents: [0.335, 0.335, 0.335],
+                highOnsetSeconds: 1e-3,
+                highIntensityExponents: [0.144, 0.144, 0.144],
                 intensityCoupling: 0.35
             )
         case .colorNegative:
-            // Modern T-grain color negative (Portra / Vision3 class: gentle RLF with slight green/cyan shadow crossover).
+            // Kodak H-1-5219t (500T): none to 1 s; +1 stop and CC10R at 10 s, so red loses 1 stop, green and blue 2/3.
             return ReciprocityProfile(
-                onsetSeconds: 0.5,
-                lowIntensityExponents: [0.18, 0.14, 0.21],
+                onsetSeconds: 1.0,
+                lowIntensityExponents: [0.332, 0.214, 0.214],
                 highOnsetSeconds: 1e-4,
                 highIntensityExponents: [0.06, 0.05, 0.07],
                 intensityCoupling: 0.35
             )
         case .colorReversal:
-            // Modern E-6 slide film (Ektachrome E100 / Provia 100F class: tight stability out to ~4 s, slight cool shadow crossover).
+            // Kodak E-4000 (E100): none from 1/10,000 to 10 s; CC10R at 120 s, so red loses 1/3 stop.
             return ReciprocityProfile(
-                onsetSeconds: 4.0,
-                lowIntensityExponents: [0.22, 0.18, 0.25],
+                onsetSeconds: 10.0,
+                lowIntensityExponents: [0.0945, 0.0, 0.0],
                 highOnsetSeconds: 1e-4,
                 highIntensityExponents: [0.05, 0.04, 0.06],
                 intensityCoupling: 0.30
@@ -1149,7 +1151,7 @@ public enum FilmStockLibrary {
     /// Applies push/pull processing (`pushPullStops` in `-2...3`) on CPU (0 ms GPU).
     /// Interpolates multi-development-time datasheet curves when available on `stock`, otherwise applies
     /// an empirical fit (contrast linear in stops, speed shift, saturating D_max shoulder,
-    /// and chemical fog rise for push > 0) while preserving `dMin` as clear-base reference.
+    /// and chemical fog rise for push > 0) while preserving `dMin` as clear-base reference, so fog is part of the net density.
     /// Returns `normalAnalyticalHD` unchanged when `abs(pushPullStops) <= 1e-4`.
     public static func applyPushPullKinetics(
         normalAnalyticalHD: BakedHDTable,
@@ -1160,14 +1162,15 @@ public enum FilmStockLibrary {
         guard abs(s) > 1e-4 else { return normalAnalyticalHD }
 
         let res = normalAnalyticalHD.resolution
-        let minX = normalAnalyticalHD.minLogE
-        let maxX = normalAnalyticalHD.maxLogE
 
         // Path 1: Multi-development-time datasheet interpolation when supplied by the stock profile.
         if let curves = stock.pushPullCurves, !curves.isEmpty {
             var entries: [(stops: Float, table: BakedHDTable)] = [(0.0, normalAnalyticalHD)]
+            // Every curve is measured from the normal curve's D-min; its own would hide the fog.
+            let normalDMin = stock.hdDensity.map { $0.min() ?? 0.0 }
             for c in curves where abs(c.stops) > 1e-4 {
-                let raw = bakeHD(logE: c.hdLogE, density: c.hdDensity, resolution: res)
+                let baked = bakeHD(logE: c.hdLogE, density: c.hdDensity, resolution: res)
+                let raw = BakedHDTable(resolution: res, minLogE: baked.minLogE, maxLogE: baked.maxLogE, values: baked.values, dMin: normalDMin, dMax: baked.dMax)
                 let ana: BakedHDTable
                 switch stock.kind {
                 case .bwNegative:
@@ -1189,6 +1192,8 @@ public enum FilmStockLibrary {
                 let hi = entries[min(loIdx + 1, entries.count - 1)]
                 let span = max(hi.stops - lo.stops, 1e-6)
                 let t = min(max((s - lo.stops) / span, 0.0), 1.0)
+                let minX = min(lo.table.minLogE, hi.table.minLogE)
+                let maxX = max(lo.table.maxLogE, hi.table.maxLogE)
                 var values = [Float](repeating: 0.0, count: 3 * res)
                 var dMax = normalAnalyticalHD.dMin
                 for ch in 0..<3 {
@@ -1214,6 +1219,9 @@ public enum FilmStockLibrary {
         let fogPerCh: [Float] = isBW
             ? [baseFog, 0.0, 0.0]
             : [baseFog * 1.0, baseFog * 0.85, baseFog * 1.15]
+        // The table's range moves with the curve, so both ends stay on it.
+        let minX = normalAnalyticalHD.minLogE - speedShiftLogE
+        let maxX = normalAnalyticalHD.maxLogE - speedShiftLogE
         let reversalDMaxScale: Float = (isReversal && s > 0) ? max(0.84, 1.0 - 0.035 * s) : 1.0
 
         var values = [Float](repeating: 0.0, count: 3 * res)
@@ -1223,9 +1231,9 @@ public enum FilmStockLibrary {
             let dMinCh = normalAnalyticalHD.dMin[ch]
             let dSpan0 = max(normalAnalyticalHD.dMax[ch] - dMinCh, 0.1)
             let fogCh = fogPerCh[ch]
+            let dMid = max(normalAnalyticalHD.sample(channel: ch, logE: stock.midGrayLogE) - dMinCh, 0.1)
             for i in 0..<res {
-                let x = minX + (maxX - minX) * Float(i) / Float(res - 1)
-                let dNet0 = max(0.0, normalAnalyticalHD.sample(channel: ch, logE: x + speedShiftLogE) - dMinCh)
+                let dNet0 = max(0.0, normalAnalyticalHD.values[ch * res + i] - dMinCh)
                 let dNet: Float
                 if isReversal {
                     // E-6 first-developer push shifts speed left, steepens midtone contrast around clear base, and trims D_max slightly.
@@ -1238,7 +1246,9 @@ public enum FilmStockLibrary {
                 } else {
                     dNet = dNet0 * gammaScale
                 }
-                let gross = dMinCh + fogCh + dNet
+                // Fog is full on unexposed film and gone at the density of a normal grey card, so it lifts the blacks, not the grey.
+                let clear = max(0.0, 1.0 - dNet / dMid)
+                let gross = dMinCh + dNet + fogCh * clear * clear
                 values[ch * res + i] = gross
                 dMax[ch] = max(dMax[ch], gross)
             }
@@ -1301,7 +1311,12 @@ public enum FilmStockLibrary {
         guard shifted.xs.allSatisfy({ $0.count >= 2 }) else {
             return rawTable
         }
-        return bakeHD(logE: shifted.xs, density: shifted.ys, resolution: rawTable.resolution)
+        let baked = bakeHD(logE: shifted.xs, density: shifted.ys, resolution: rawTable.resolution)
+        // Keep the clear base as D-min: the lowest value of a pushed curve includes its fog.
+        return BakedHDTable(
+            resolution: baked.resolution, minLogE: baked.minLogE, maxLogE: baked.maxLogE, values: baked.values,
+            dMin: rawTable.dMin, dMax: baked.dMax
+        )
     }
 
     /// Bakes a 256-entry lookup table mapping normalized net density `q in [0, 1]` to

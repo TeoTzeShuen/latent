@@ -459,15 +459,19 @@ def make_sensitometry_dir():
     dmin_p = float(np.min(portra["hdDensity"][1]))
     dspan_p = float(np.max(portra["hdDensity"][1]) - dmin_p)
 
-    # +2 stop push: the fit of FilmStockLibrary.applyPushPullKinetics. Its fog (0.014 D here) is left out,
-    # because it does not show with DIR couplers on, the default.
+    # +2 stop push: the fit of FilmStockLibrary.applyPushPullKinetics, with its fog.
     s_push = 2.0
     k_gamma, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"let kGamma: Float = isBW \? [\d.]+ : \(isReversal \? [\d.]+ : ([\d.]+)\)")
     speed, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"let speedShiftLogE: Float = \(isReversal \? [\d.]+ : ([\d.]+)\)")
     rolloff, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"\(gammaScale - 1\.0\) \* \(dNet0 / dSpan0\) \* ([\d.]+)\)")
     gamma_scale = 1.0 + k_gamma * s_push
     y_p_shifted = np.maximum(0.0, p_hd(np.clip(x_grid + speed * s_push, portra["hdLogE"][1][0], x_end)) - dmin_p)
-    y_p_push = dmin_p + (y_p_shifted * gamma_scale) / (1.0 + (gamma_scale - 1.0) * (y_p_shifted / dspan_p) * rolloff)
+    y_p_push = (y_p_shifted * gamma_scale) / (1.0 + (gamma_scale - 1.0) * (y_p_shifted / dspan_p) * rolloff)
+    fog, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"isBW \? [\d.]+ : ([\d.]+)\) \* \(tau - 1\.0\)")
+    fog_green, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"baseFog \* 1\.0, baseFog \* ([\d.]+)")
+    tau_base, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"let tau = powf\(([\d.]+), s\)")
+    d_mid = float(p_hd(portra["midGrayLogE"])) - dmin_p
+    y_p_push += fog * fog_green * (tau_base ** s_push - 1.0) * np.maximum(0.0, 1.0 - y_p_push / d_mid) ** 2 + dmin_p
 
     # Ektachrome E100 Green channel PCHIP
     e_hd = PchipInterpolator(ekta["hdLogE"][1], ekta["hdDensity"][1])
@@ -1432,7 +1436,7 @@ def make_reciprocity_animation():
         ax1.set_yticks([])
         ax1.set_title("A. Neutral 7-Step Wedge: Reference vs. Long Exposure", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax1.text(0.35, 5.70, "Reference Exposure  (1/125 s, no reciprocity loss)", fontsize=7.6, color=t["muted"], fontweight="bold", va="center")
-        ax1.text(0.35, 3.04, "Power-Law Reciprocity Failure  (darker, shifted to green)", fontsize=7.5, color=t["cyan"], fontweight="bold", va="center")
+        ax1.text(0.35, 3.04, "Power-Law Reciprocity Failure  (darker, shifted to cyan)", fontsize=7.5, color=t["cyan"], fontweight="bold", va="center")
 
         # Label the 7 steps below the bottom wedge
         for idx, ev in enumerate(ev_steps):
@@ -1447,18 +1451,18 @@ def make_reciprocity_animation():
         ax2.set_xlabel("Scene Tone Relative to 18% Middle Grey (EV)", fontsize=8.7)
         ax2.set_ylabel("Effective Exposure Lost (EV stops)", fontsize=8.7)
         ax2.set_xlim(-3.5, 3.5)
-        ax2.set_ylim(0.0, 2.35)
+        ax2.set_ylim(0.0, 3.6)
         # Static reference dashed lines at 60 s so axes feel grounded
         loss_60 = rlf_loss_stops(ev_curve, 60.0)
         ax2.plot(ev_curve, loss_60[:, 2], color=t["blue"], lw=1.0, ls=":", alpha=0.35)
         ax2.plot(ev_curve, loss_60[:, 0], color=t["red"], lw=1.0, ls=":", alpha=0.35)
         ax2.plot(ev_curve, loss_60[:, 1], color=t["green"], lw=1.0, ls=":", alpha=0.35)
-        ax2.text(-3.35, float(loss_60[0, 2]) + 0.06, "60 s (dotted)", fontsize=7.0, color=t["muted"])
+        ax2.text(-3.35, float(loss_60[0, 0]) + 0.06, "60 s (dotted)", fontsize=7.0, color=t["muted"])
 
         # Legend entries (fake handles matching live drawn lines)
-        ax2.plot([], [], color=t["blue"], lw=2.3, label=f"Blue layer  ($p_B = {exps[2]:g}$, most loss)")
-        ax2.plot([], [], color=t["red"], lw=2.3, label=f"Red layer   ($p_R = {exps[0]:g}$)")
-        ax2.plot([], [], color=t["green"], lw=2.3, label=f"Green layer ($p_G = {exps[1]:g}$, least loss)")
+        ax2.plot([], [], color=t["red"], lw=2.3, label=f"Red layer   ($p_R = {exps[0]:g}$, most loss)")
+        ax2.plot([], [], color=t["green"], lw=2.3, label=f"Green layer ($p_G = {exps[1]:g}$)")
+        ax2.plot([], [], color=t["blue"], lw=2.3, label=f"Blue layer  ($p_B = {exps[2]:g}$, under the green line)")
         leg = ax2.legend(loc="upper right", fontsize=7.1, frameon=True,
                          facecolor=t["bg"], edgecolor=t["border"], labelcolor=t["fg"])
         leg.get_frame().set_alpha(0.92)
@@ -1486,7 +1490,7 @@ def make_reciprocity_animation():
         top_box = box_px(ax1, 0.35, 3.55, 9.65, 5.38)
         bot_box = box_px(ax1, 0.35, 0.82, 9.65, 2.66)
         shutter_row_y = pt_px(ax1, 9.65, 3.04)[1]
-        ax2_box = box_px(ax2, -3.5, 0.0, 3.5, 2.35)
+        ax2_box = box_px(ax2, -3.5, 0.0, 3.5, 3.6)
 
         def patch_rgb_for_ev(ev_val, loss_ev_rgb):
             srgb = film.scan_srgb(mid_log_e + (ev_val - loss_ev_rgb) * math.log10(2.0))

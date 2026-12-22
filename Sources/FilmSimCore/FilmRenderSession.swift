@@ -355,7 +355,7 @@ public final class FilmRenderSession: @unchecked Sendable {
             options: options,
             ambientReferenceD65: metadata.decodeMode == .physicalAmbient,
             sourceShutterSeconds: metadata.shutterSeconds,
-            sourceFocalLengthMm: metadata.focalLengthMm
+            sourceFocalLengthMm: metadata.focalLengthIn35mm ?? metadata.focalLengthMm
         )
         cacheLock.withLock {
             cachedMacroKey = key

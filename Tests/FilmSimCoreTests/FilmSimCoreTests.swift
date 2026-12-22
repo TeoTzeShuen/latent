@@ -2540,10 +2540,10 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let hiRatio = longOut.pixels[hiIdx + 1] / max(refOut.pixels[hiIdx + 1], 1e-5)
     #expect(hiRatio < 0.85, "30s exposure must suffer reciprocity exposure loss: hiRatio=\(hiRatio)")
     #expect(shRatio < hiRatio * 0.92, "Pixel-wise Kron-Halm must hit shadows harder than highlights: shRatio=\(shRatio) hiRatio=\(hiRatio)")
-    // Color negative green exponent (0.14) < blue exponent (0.21) -> G/B rises on long exposure.
-    let refGB = refOut.pixels[hiIdx + 1] / max(refOut.pixels[hiIdx + 2], 1e-5)
-    let longGB = longOut.pixels[hiIdx + 1] / max(longOut.pixels[hiIdx + 2], 1e-5)
-    #expect(longGB > refGB * 1.05, "Expected per-channel reciprocity crossover G/B increase: ref=\(refGB) long=\(longGB)")
+    // The red layer loses most (Kodak advises CC10R for 500T) -> G/R rises on long exposure.
+    let refGR = refOut.pixels[hiIdx + 1] / max(refOut.pixels[hiIdx], 1e-5)
+    let longGR = longOut.pixels[hiIdx + 1] / max(longOut.pixels[hiIdx], 1e-5)
+    #expect(longGR > refGR * 1.05, "Expected per-channel reciprocity crossover G/R increase: ref=\(refGR) long=\(longGR)")
 
     // 3. Kinetic Push (+2) / Pull (-1.5) + coupled grain radius growth.
     let (pushOut, _) = try pipeline.render(twoZone, options: RenderOptions(stockID: "trix_400", halationScale: 0.0, pushPullStops: 2.0, grainMode: .none))
@@ -2649,7 +2649,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     #expect(colDiff.pixels == colCond.pixels)
 }
 
-@Test func fresnelTIRHalationFFTAndChiefRayCornerTilt() throws {
+@Test func fresnelTIRHalationFFT() throws {
     // 1. Fresnel-TIR PSF has an annular peak around r_c ≈ 0.54 * radiusPx exceeding r = 0, compact support, and unit 2D energy.
     let radiusPx: Float = 16.0
     let maxR: Float = 68.0
@@ -2688,32 +2688,125 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let edgePx = fftGray.pixels[(4 * 192 + 4) * 4 + 1]
     let midPx = fftGray.pixels[(64 * 192 + 96) * 4 + 1]
     #expect(abs(edgePx - midPx) < 0.005, "Clamp-to-edge FFT guard band must avoid border darkening: edge=\(edgePx) mid=\(midPx)")
+}
 
-    // 3. Corner HDR LED with EXIF chief-ray tilt shifts halation radially outward toward corner.
-    let w = 256, h = 256
-    var pixels = [Float](repeating: 0.002, count: w * h * 4)
-    let lx = 208, ly = 208
-    for y in 0..<h {
-        for x in 0..<w {
-            let idx = (y * w + x) * 4
-            if hypot(Float(x - lx), Float(y - ly)) <= 6.0 {
-                pixels[idx] = 28.0; pixels[idx + 1] = 0.0; pixels[idx + 2] = 0.0
-            }
-            pixels[idx + 3] = 1.0
+/// A light `lightRadiusMm` wide on black half-frame film, on a strip of `ppm` pixels per millimetre.
+private func makeHalationStrip(ppm: Int, lightX: Int, lightRadiusMm: Float, metadata: RawImageMetadata = RawImageMetadata()) -> LinearImage {
+    let w = 24 * ppm, h = 304
+    var pixels = [Float](repeating: 0.001, count: w * h * 4)
+    let r = lightRadiusMm * Float(ppm), reach = Int(r) + 1
+    for y in (h / 2 - reach)...(h / 2 + reach) { for x in (lightX - reach)...(lightX + reach) {
+        guard hypotf(Float(x - lightX), Float(y - h / 2)) <= r else { continue }
+        for c in 0..<3 { pixels[(y * w + x) * 4 + c] = 400 }
+    } }
+    return LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels, metadata: metadata)
+}
+
+/// Base thickness of 35 mm film: Portra 400 0.10 mm (E-4050, 2025), Ektachrome E100 4.92 mil (Kodak's E100 FAQ, 2024) and
+/// Tri-X 400 5 mil (F-4017, 2002). Kodak gives none for Vision3 500T, so it has Liminal's 0.125 mm.
+@Test(arguments: [("liminal_640t", 0.125, 1), ("vision3_500t", 0.125, 18), ("portra_400", 0.10, 6), ("ektachrome_e100", 0.125, 6), ("trix_400", 0.127, 6)] as [(String, Float, Float)])
+func halationRingFollowsBaseThickness(stockID: String, baseMm: Float, halation: Float) throws {
+    let addons = makeStarterPackAddons()
+    let optics = try addons.stock(id: stockID).optics
+    let ring = 2 * baseMm * tan(asin(Float(1) / 1.49))
+    #expect(abs(0.54 * optics.halationRadiusMm - ring) < 0.001)
+
+    // Emulsion scatter rounds the ring's sharp inner edge, which puts its brightest point 1.19 times further out.
+    let ppm = 100, mid = 12 * ppm
+    let strip = makeHalationStrip(ppm: ppm, lightX: mid, lightRadiusMm: 0.03)
+    let out = try FilmPipeline(context: makeTestContext(), addons: addons).render(strip, options: RenderOptions(
+        stockID: stockID, halationScale: halation, gauge: .halfFrame, enableDIR: false, grainMode: .none
+    )).image
+    let row = strip.height / 2
+    func red(_ r: Int) -> Float { out.pixels[(row * strip.width + mid + r) * 4] + out.pixels[(row * strip.width + mid - r) * 4] }
+    let brightest = Float((10..<100).max { red($0) < red($1) }!) / Float(ppm)
+    #expect(abs(brightest - 1.19 * ring) <= 0.03, "\(stockID): ring at \(brightest) mm, expected \(1.19 * ring) mm")
+}
+
+/// The tilt moves only the mirror reflection of the direct beam. The ring stays centred on the light, and even areas keep their value.
+@Test func chiefRayTiltKeepsTheRingCentred() throws {
+    let pipeline = try FilmPipeline(context: makeTestContext(), addons: coreAddons)
+    // A 24 mm lens, as its equivalent: a phone's real focal length would put the reflection elsewhere.
+    let metadata = RawImageMetadata(focalLengthMm: 6.9, focalLengthIn35mm: 24)
+    let ppm = 100, lightX = 2300
+    let strip = makeHalationStrip(ppm: ppm, lightX: lightX, lightRadiusMm: 0.03, metadata: metadata)
+    func red(tilt: Bool) throws -> (Int) -> Float {
+        let out = try pipeline.render(strip, options: RenderOptions(
+            stockID: "liminal_640t", chiefRayTilt: tilt, gauge: .halfFrame, enableDIR: false, grainMode: .none
+        )).image
+        return { out.pixels[(strip.height / 2 * strip.width + lightX + $0) * 4] }
+    }
+    let flat = try red(tilt: false), tilted = try red(tilt: true)
+    // The light is 11 mm from the centre, where a 13.4 mm lens on this strip sees it at 39 degrees: 2 * d * tan(phi) = 0.118 mm.
+    #expect(tilted(12) > 1.5 * tilted(-12), "outer side \(tilted(12)), inner side \(tilted(-12))")
+    for r in 24...34 {
+        #expect(abs(tilted(r) / tilted(-r) - 1) < 0.05, "ring off centre at \(r) px: \(tilted(r)) and \(tilted(-r))")
+        #expect(tilted(r) < flat(r) && tilted(r) > 0.7 * flat(r))
+    }
+
+    let grey = LinearImage(width: 600, height: 400, colorSpace: .linearDisplayP3, pixels: [Float](repeating: 0.18, count: 600 * 400 * 4), metadata: metadata)
+    for model in HalationModel.allCases {
+        let pictures = try [false, true].map { try pipeline.render(grey, options: RenderOptions(halationModel: model, chiefRayTilt: $0, grainMode: .none)).image.pixels }
+        #expect(zip(pictures[0], pictures[1]).allSatisfy { abs($0 - $1) < 0.0005 })
+    }
+}
+
+@Test(.enabled(if: sampleExists("sampleiPhone.dng"), "needs samples/sampleiPhone.dng"))
+func phoneRawHasItsEquivalentFocalLength() throws {
+    let metadata = try RawLoader.load(url: sampleURL("sampleiPhone.dng"), halfSize: true).metadata
+    #expect(metadata.focalLengthIn35mm == 24)
+    #expect(abs((metadata.focalLengthMm ?? 0) - 6.9) < 0.2)
+}
+
+/// Streiffert 1947, fig. 3 (Super-XX Type 1232, gamma 0.65, Aklo filter), with the base subtracted: density of the silver and Q.
+@Test func callierFactorMatchesStreiffert() {
+    for (density, q) in [(0.09, 2.06), (0.19, 1.96), (0.29, 1.89), (0.49, 1.81), (0.69, 1.74), (0.89, 1.67), (1.09, 1.63), (1.28, 1.59)] as [(Float, Float)] {
+        #expect(abs(Spectral.callierEffectiveDensity(density, specularity: 1) / density - q) < 0.05, "Q at density \(density)")
+        #expect(Spectral.callierEffectiveDensity(density, specularity: 0) == density)
+    }
+    for s in [Float(0.3), 1] {
+        let curve = (0...400).map { Spectral.callierEffectiveDensity(Float($0) / 100, specularity: s) }
+        #expect(zip(curve, curve.dropFirst()).allSatisfy { $0 < $1 })
+    }
+}
+
+/// Slides and prints stay within 0...1 at any contrast, so files hold what the screen shows. Greys at contrast 1 keep their value.
+@Test(arguments: [Float(0.5), 1, 2])
+func slidesAndPrintsEndAtWhite(contrast: Float) throws {
+    let pipeline = try makeStarterPackPipeline(context: makeTestContext())
+    // Row 0: greys from -6 to +8 EV. The others: 12 hues at three saturations and rising exposure.
+    let patch = 12, columns = 29, rows = 37
+    let w = columns * patch, h = rows * patch
+    var pixels = [Float](repeating: 1, count: w * h * 4)
+    for y in 0..<h { for x in 0..<w {
+        let row = y / patch, light = 0.18 * powf(2, Float(x / patch) / 2 - 6)
+        for c in 0..<3 {
+            let k = fmodf([5, 3, 1][c] + Float((row - 1) / 3) / 2, 6)
+            let saturation: Float = row == 0 ? 0 : [0.5, 0.85, 1][(row - 1) % 3]
+            pixels[(y * w + x) * 4 + c] = light * (1 - saturation * max(0, min(min(k, 4 - k), 1)))
+        }
+    } }
+    let chart = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
+    let cases: [(String, ReadoutMode)] = [
+        ("ektachrome_e100", .scanner), ("ektachrome_e100", .printRA4), ("portra_400", .printRA4), ("portra_400", .print2383), ("trix_400", .printRA4)
+    ]
+    for (stock, readout) in cases {
+        for flare in readout == .scanner ? [0] : [0, Float(0.02)] {
+            let out = try pipeline.render(chart, options: RenderOptions(
+                stockID: stock, readout: readout, halationScale: 0, enlargerFlare: flare, scanContrast: contrast, grainMode: .none
+            )).image.pixels
+            #expect(out.allSatisfy { $0 >= 0 && $0 <= 1 }, "\(stock) \(readout): \(out.max()!)")
+            guard readout == .scanner else { continue }
+            let grey = (0..<columns).map { out[(patch / 2 * w + $0 * patch + patch / 2) * 4 + 1] }
+            // +3, +3.5 and +4 EV stay apart in a 16-bit file, and clear film is white from normal contrast up.
+            #expect(grey[19] - grey[18] > 0.001 && grey[20] - grey[19] > 0.001, "\(grey[18...20])")
+            #expect(zip(grey, grey.dropFirst()).allSatisfy { $0 <= $1 })
+            #expect(contrast < 1 || grey[28] > 0.9999)
+            // Clear film at contrast 0.5, and the measured +3 EV grey at contrast 1 before the roll-off existed.
+            if contrast == 0.5 { #expect(abs(grey[28] - 0.4243) < 0.001) }
+            if contrast == 1 { #expect(abs(grey[18] - 0.8913) < 0.002) }
         }
     }
-    var meta = RawImageMetadata()
-    meta.focalLengthMm = 20.0 // strong wide-angle chief-ray angle at frame corner
-    let cornerImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels, metadata: meta)
-    let (noTilt, _) = try pipeline.render(cornerImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 2.0, halationModel: .fresnelFFT, chiefRayTilt: false, enableDIR: false, grainMode: .none))
-    let (withTilt, _) = try pipeline.render(cornerImg, options: RenderOptions(stockID: "liminal_640t", halationScale: 2.0, halationModel: .fresnelFFT, chiefRayTilt: true, enableDIR: false, grainMode: .none))
-
-    // Compare radial asymmetry (outward toward (255,255) vs inward toward (128,128)) 14 px from the LED.
-    let outIdx = ((ly + 10) * w + (lx + 10)) * 4
-    let inIdx = ((ly - 10) * w + (lx - 10)) * 4
-    let asymNoTilt = noTilt.pixels[outIdx] - noTilt.pixels[inIdx]
-    let asymTilt = withTilt.pixels[outIdx] - withTilt.pixels[inIdx]
-    #expect(asymTilt > asymNoTilt + 0.005, "Wide-angle chief-ray tilt must shift corner halation radially outward: noTilt=\(asymNoTilt) tilt=\(asymTilt)")
 }
 
 /// A lamp that clips all three channels takes the "dome fill" path. The fill once skipped dividing by its blur weights and

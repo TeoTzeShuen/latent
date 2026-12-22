@@ -111,6 +111,8 @@ public struct RawImageMetadata: Codable, Sendable, Equatable {
     public var iso: Float?
     public var aperture: Float?
     public var focalLengthMm: Float?
+    /// EXIF 35 mm equivalent of `focalLengthMm`; nil when the file has none.
+    public var focalLengthIn35mm: Float?
     public var cameraMake: String?
     public var cameraModel: String?
     /// Output size a full-resolution decode of this file would produce. Set only when a half-size decode
@@ -129,6 +131,7 @@ public struct RawImageMetadata: Codable, Sendable, Equatable {
         iso: Float? = nil,
         aperture: Float? = nil,
         focalLengthMm: Float? = nil,
+        focalLengthIn35mm: Float? = nil,
         cameraMake: String? = nil,
         cameraModel: String? = nil,
         fullWidth: Int? = nil,
@@ -144,6 +147,7 @@ public struct RawImageMetadata: Codable, Sendable, Equatable {
         self.iso = iso
         self.aperture = aperture
         self.focalLengthMm = focalLengthMm
+        self.focalLengthIn35mm = focalLengthIn35mm
         self.cameraMake = cameraMake
         self.cameraModel = cameraModel
         self.fullWidth = fullWidth
