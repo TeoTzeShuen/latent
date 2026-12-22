@@ -3,8 +3,9 @@
 Latent Add-on Pack Generator
 ============================
 Converts MIT-licensed digitized film & print paper datasheets from
-`JanLohse/spectral_film_lut` into validated Latent `.latentstock` and
-`.latentpaper` add-on packs ready for drag-and-drop import or GitHub Releases.
+`JanLohse/spectral_film_lut` into Latent `.latentstock` and `.latentpaper`
+add-on packs ready for drag-and-drop import or GitHub Releases. Every profile is
+checked against the app's main limits before anything is written.
 
 Requires only Python 3.10+ and NumPy (no PySide6, colour-science, or SciPy).
 
@@ -12,6 +13,11 @@ Usage:
   python3 scripts/generate_packs.py --out Packs/Generated
   python3 scripts/generate_packs.py --source /path/to/spectral_film_lut --out Packs/Generated
   python3 scripts/generate_packs.py --list
+
+To check a run by hand, copy the contents of the packs' Stocks and Papers folders
+into <dir>/Stocks and <dir>/Papers. `filmsim-cli stocks --addons-dir <dir>` must list
+them all without a warning, and an evenly lit 18% grey image rendered with
+`--stock <id> --readout print:<id> --halation 0 --grain-mode none` must stay neutral.
 """
 
 from __future__ import annotations
@@ -36,7 +42,41 @@ UPSTREAM_REPO = "https://github.com/JanLohse/spectral_film_lut.git"
 WAVELENGTHS = np.arange(380.0, 780.1, 5.0, dtype=np.float64)  # 81 bands, 380-780 nm
 BAND_COUNT = 81
 
-# CIE 1931 2-degree Y (luminance) on 380-780 nm (5 nm) for print-paper neutral mid-gray calibration.
+# CIE 1931 2-degree X, Y and Z on 380-780 nm (5 nm) for print-paper neutral mid-gray calibration.
+CIE_X_81 = np.array(
+    [
+        0.001368, 0.002236, 0.004243, 0.007650, 0.014310, 0.023190, 0.043510, 0.077630,
+        0.134380, 0.214770, 0.283900, 0.328500, 0.348280, 0.348060, 0.336200, 0.318700,
+        0.290800, 0.251100, 0.195360, 0.142100, 0.095640, 0.057950, 0.032010, 0.014700,
+        0.004900, 0.002400, 0.009300, 0.029100, 0.063270, 0.109600, 0.165500, 0.225750,
+        0.290400, 0.359700, 0.433450, 0.512050, 0.594500, 0.678400, 0.762100, 0.842500,
+        0.916300, 0.978600, 1.026300, 1.056700, 1.062200, 1.045600, 1.002600, 0.938400,
+        0.854450, 0.751400, 0.642400, 0.541900, 0.447900, 0.360800, 0.283500, 0.218700,
+        0.164900, 0.121200, 0.087400, 0.063600, 0.046770, 0.032900, 0.022700, 0.015840,
+        0.011359, 0.008111, 0.005790, 0.004110, 0.002899, 0.002049, 0.001440, 0.001000,
+        0.000690, 0.000476, 0.000332, 0.000235, 0.000166, 0.000117, 0.000083, 0.000059,
+        0.000041,
+    ],
+    dtype=np.float64,
+)
+
+CIE_Z_81 = np.array(
+    [
+        0.006450, 0.010550, 0.020050, 0.036210, 0.067850, 0.110200, 0.207400, 0.371300,
+        0.645600, 1.039050, 1.385600, 1.622960, 1.747060, 1.782600, 1.772110, 1.744100,
+        1.669200, 1.528100, 1.287640, 1.041900, 0.812950, 0.616200, 0.465180, 0.353300,
+        0.272000, 0.212300, 0.158200, 0.111700, 0.078250, 0.057250, 0.042160, 0.029840,
+        0.020300, 0.013400, 0.008750, 0.005750, 0.003900, 0.002750, 0.002100, 0.001800,
+        0.001650, 0.001400, 0.001100, 0.001000, 0.000800, 0.000600, 0.000340, 0.000240,
+        0.000190, 0.000100, 0.000050, 0.000030, 0.000020, 0.000010, 0.000000, 0.000000,
+        0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000, 0.000000,
+        0.000000,
+    ],
+    dtype=np.float64,
+)
+
 CIE_Y_81 = np.array(
     [
         0.000039, 0.000064, 0.000120, 0.000217, 0.000396, 0.000640, 0.001210, 0.002180,
@@ -84,8 +124,8 @@ def _build_status_filters(raw_log10: list[dict[int, float]]) -> np.ndarray:
 
 STATUS_A_81 = _build_status_filters(_STATUS_A_LOG10)
 
-# Generic C-41 CMY analytical dye shapes used only if a datasheet omits isolated `spectral_density`
-# and provides only composite `d_ref_sd` + `d_min_sd`.
+# Generic C-41 CMY dye shapes, used only for a film or paper with neither its own dye curves nor a neutral curve
+# to split. Its description then says so.
 def _gaussian(x: np.ndarray, mu: float, sigma: float) -> np.ndarray:
     return np.exp(-0.5 * ((x - mu) / sigma) ** 2)
 
@@ -102,6 +142,19 @@ GENERIC_CMY_BASIS = np.stack(
     axis=0,
 )
 GENERIC_CMY_BASIS /= np.max(GENERIC_CMY_BASIS, axis=1, keepdims=True)
+
+
+GENERIC_DYES_NOTE = " Its datasheet gives no dye curves, so it uses generic ones."
+SPLIT_DYES_NOTE = " Its dye curves are estimated from the datasheet's neutral and D-min curves."
+
+# Films balanced for tungsten light that upstream leaves at its 5500 K default. Kodak lists 5248 (1952), 5250 (1959),
+# 5247 (1974) and 5293 (1982 and 1992) as tungsten films: https://www.kodak.com/en/motion/page/chronology-of-film/
+TUNGSTEN_KELVIN = {
+    "kodak_5247_ii": 3200.0,
+    "kodak_5248": 3200.0,
+    "kodak_5250": 3200.0,
+    "kodak_exr_200t_5293": 3200.0,
+}
 
 
 def planckian_spectrum(kelvin: float) -> np.ndarray:
@@ -250,6 +303,78 @@ def resample_density_spectrum(curve_dict: dict[float, float], clamp_zero: bool =
     if clamp_zero:
         vals = np.maximum(vals, 0.0)
     return vals
+
+
+# The next three functions are ported from spectral_film_lut (MIT License, Copyright (c) 2026 Jan Lohse):
+# `gaussian_extrapolation` and `estimate_d_min_sd` in film_spectral.py, `construct_spectral_density` in densiometry.py.
+
+
+def resample_with_gaussian_tails(curve_dict: dict[float, float]) -> np.ndarray:
+    """Resample a density spectrum, continuing it outside the measured range as a Gaussian that fits its end slope."""
+    vals = resample_density_spectrum(curve_dict)
+    inside = np.flatnonzero((WAVELENGTHS >= min(curve_dict)) & (WAVELENGTHS <= max(curve_dict)))
+    for edge, inner, outside in (
+        (inside[0], inside[2], slice(0, inside[0])),
+        (inside[-1], inside[-3], slice(inside[-1] + 1, None)),
+    ):
+        x, y = WAVELENGTHS[edge], vals[edge]
+        slope = (y - vals[inner]) / (x - WAVELENGTHS[inner])
+        if abs(slope) < 1e-9:
+            continue
+        if abs(y) < 0.001:
+            y = math.copysign(0.001, y)
+        d = 30.0 * slope / abs(y) ** 0.75
+        fall = math.exp(-(d**2))
+        width = y / slope * -2.0 * d * fall
+        peak = y / max(fall, 1e-10)
+        vals[outside] = peak * np.exp(-((WAVELENGTHS[outside] - (x - width * d)) ** 2) / max(width**2, 0.0001))
+    return vals
+
+
+def split_neutral_density(net_density: np.ndarray) -> np.ndarray:
+    """Split a neutral's density above D-min into cyan, magenta and yellow at its two valleys, blended over about 20 nm."""
+
+    def extreme(pick: Any, low: float, high: float) -> float:
+        band = np.flatnonzero((WAVELENGTHS >= low) & (WAVELENGTHS <= high))
+        return float(WAVELENGTHS[band[pick(net_density[band])]])
+
+    red_peak = extreme(np.argmax, 600.0, 750.0)
+    green_peak = extreme(np.argmax, 500.0, 600.0)
+    blue_peak = extreme(np.argmax, 400.0, 500.0)
+    blue_green = extreme(np.argmin, blue_peak, green_peak)
+    green_red = extreme(np.argmin, green_peak, red_peak)
+    shares = np.stack(
+        [
+            WAVELENGTHS >= green_red,
+            (WAVELENGTHS > blue_green) & (WAVELENGTHS < green_red),
+            WAVELENGTHS <= blue_green,
+        ]
+    ).astype(np.float64)
+    kernel = _gaussian(np.arange(-80.0, 80.1, 5.0), 0.0, 20.0)
+    kernel /= np.sum(kernel)
+    pad = len(kernel) // 2
+    blended = [np.convolve(np.pad(share, pad, mode="symmetric"), kernel, mode="valid") for share in shares]
+    return np.stack(blended) * net_density
+
+
+def subtract_base_density(curves: list[dict[float, float]]) -> list[dict[float, float]]:
+    """Remove the base density that some print datasheets leave in every dye curve: the lower hull of the three curves."""
+    hull: list[tuple[float, float]] = []
+    for x, y in sorted((float(k), float(v)) for curve in curves for k, v in curve.items()):
+        while len(hull) >= 2:
+            (x0, y0), (x1, y1) = hull[-2], hull[-1]
+            if (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0) > 0:
+                break
+            hull.pop()
+        hull.append((x, y))
+    # The hull always touches the first and last sample, so those two say nothing about the base.
+    xs, ys = np.array(hull[1:-1]).T
+
+    def base(x: float) -> float:
+        i = int(np.clip(np.searchsorted(xs, x), 1, len(xs) - 1))
+        return float(ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1]))
+
+    return [{x: y - base(x) + 0.005 for x, y in curve.items()} for curve in curves]
 
 
 def clean_hd_curve(curve_dict: dict[float, float], exposure_base: int, ref_log_e: float) -> tuple[list[float], list[float]]:
@@ -463,7 +588,8 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
     is_bw = fd.density_measure == "bw" or len(fd.sensiometric_curve) == 1
     is_reversal = (fd.film_type in ("positive", "reversal")) and (not is_bw)
     iso = int(fd.iso) if fd.iso else 200
-    balanced_k = float(fd.exposure_kelvin or 5500)
+    balanced_k = TUNGSTEN_KELVIN.get(sanitize_id(fd.name), float(fd.exposure_kelvin or 5500))
+    dyes_note = ""
     ref_log_e_iso = math.log10(12.5 / max(iso, 1))
 
     # 1. Spectral sensitivities [3][81], normalized so global max == 1.0
@@ -537,8 +663,12 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
                 pk = max(float(np.max(d_arr)), 1e-6)
                 dyes.append(np.round(d_arr / pk, 5).tolist())
             dye_density = dyes
+        elif fd.d_ref_sd and fd.d_min_sd:
+            dyes_note = SPLIT_DYES_NOTE
+            net = resample_with_gaussian_tails(fd.d_ref_sd) - resample_with_gaussian_tails(fd.d_min_sd)
+            dye_density = [np.round(d / np.max(d), 5).tolist() for d in split_neutral_density(net)]
         else:
-            # Fit non-negative weights onto generic C-41 dye basis if only composite d_ref_sd exists.
+            dyes_note = GENERIC_DYES_NOTE
             dye_density = [np.round(GENERIC_CMY_BASIS[c], 5).tolist() for c in range(3)]
 
     # 5. Optics (per-channel Frieser MTF + Eberhard >100% CSF + remjet/halation)
@@ -603,7 +733,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
         "id": stock_id,
         "name": fd.name,
         "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
-        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
+        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).{dyes_note}",
         "license": "MIT",
         "kind": "bwNegative" if is_bw else ("colorReversal" if is_reversal else "colorNegative"),
         "iso": iso,
@@ -650,56 +780,72 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
     else:
         base_arr = np.full(BAND_COUNT, float(hd_density[1][0]), dtype=np.float64)
 
+    dyes_note = ""
     if fd.spectral_density and len(fd.spectral_density) >= 3 and all(fd.spectral_density[c] for c in range(3)):
+        curves = fd.spectral_density[:3]
+        # Upstream's test for dye curves that still contain the base.
+        if fd.density_measure == "status_a" and min(min(curve.values()) for curve in curves) > 0.05:
+            curves = subtract_base_density(curves)
         dye_arrs = []
         for c in range(3):
-            d_arr = resample_density_spectrum(fd.spectral_density[c], clamp_zero=True)
+            d_arr = resample_density_spectrum(curves[c], clamp_zero=True)
             pk = max(float(np.max(d_arr)), 1e-6)
             dye_arrs.append(d_arr / pk)
         dye_mat = np.stack(dye_arrs, axis=0)
     else:
+        dyes_note = GENERIC_DYES_NOTE
         dye_mat = GENERIC_CMY_BASIS.copy()
 
     # Detect reflective RA-4 / color photo papers vs transmissive cinema print film (e.g., Kodak 2383).
     is_reflective = (fd.medium != "cine")
     view_k = float(fd.projection_kelvin or 6500)
     enlarger_k = 3200.0
-    view_w = planckian_spectrum(view_k) * CIE_Y_81
+    view_xyz = planckian_spectrum(view_k) * np.stack([CIE_X_81, CIE_Y_81, CIE_Z_81])
     r1_wc, r2_wc = 0.044, 0.600
     a_wc = (1.0 - r1_wc) * (1.0 - r2_wc)
     r0_base = np.maximum(np.power(10.0, -np.maximum(base_arr, 0.0)), 1e-6)
     rg_wc = np.clip(r0_base / (a_wc + r2_wc * r0_base), 1e-6, 0.995)
 
-    def eval_refl(conc: float) -> np.ndarray:
+    def eval_refl(conc: np.ndarray) -> np.ndarray:
         if is_reflective:
-            d_s = np.maximum(conc * (dye_mat[0] + dye_mat[1] + dye_mat[2]), 0.0)
-            u = rg_wc * np.power(10.0, -2.0 * d_s)
+            u = rg_wc * np.power(10.0, -2.0 * np.maximum(conc @ dye_mat, 0.0))
             return (a_wc * u) / np.maximum(1.0 - r2_wc * u, 1e-6)
-        d_tot = base_arr + conc * (dye_mat[0] + dye_mat[1] + dye_mat[2])
-        return np.power(10.0, -np.maximum(d_tot, 0.0))
+        return np.power(10.0, -np.maximum(base_arr + conc @ dye_mat, 0.0))
 
-    white_y = float(np.sum(eval_refl(0.0) * view_w))
-    lo, hi = 0.02, 3.0
-    for _ in range(40):
-        mid = 0.5 * (lo + hi)
-        y_val = float(np.sum(eval_refl(mid) * view_w)) / max(white_y, 1e-9)
-        if y_val > 0.18:
-            lo = mid
-        else:
-            hi = mid
-    neutral_c = 0.5 * (lo + hi)
+    def solve_dyes(densities: Any, target: np.ndarray, conc: np.ndarray) -> np.ndarray:
+        """Newton's method for the dye amounts (never negative) whose three `densities` equal `target`."""
+        for _ in range(20):
+            miss = densities(conc) - target
+            if np.max(np.abs(miss)) < 1e-7:
+                break
+            slopes = np.stack([(densities(conc + h) - densities(conc - h)) / 2e-4 for h in 1e-4 * np.eye(3)], axis=1)
+            conc = np.maximum(conc - np.linalg.solve(slopes, miss), 0.0)
+        return conc
 
-    # ISO 5-3 Status A integral net density corresponding to analytical concentration (neutral_c, neutral_c, neutral_c)
-    d_base_a = -np.log10(np.maximum(STATUS_A_81 @ eval_refl(0.0), 1e-12))
-    d_mid_a = -np.log10(np.maximum(STATUS_A_81 @ eval_refl(neutral_c), 1e-12))
-    neutral_net_status_a = np.maximum(d_mid_a - d_base_a, 0.0)
+    # The three dye amounts of a neutral mid-gray: the colour of the viewing light at 18% of the paper white.
+    def xyz_density(conc: np.ndarray) -> np.ndarray:
+        return -np.log10(view_xyz @ eval_refl(conc))
 
-    mid_gray_log_e: list[float] = []
-    for c in range(3):
-        ys = np.array(hd_density[c], dtype=np.float64)
-        xs = np.array(hd_log_e[c], dtype=np.float64)
-        target_y = float(ys[0]) + float(neutral_net_status_a[c])
-        mid_gray_log_e.append(round(float(np.interp(target_y, np.maximum.accumulate(ys), xs)), 4))
+    light_xyz = np.sum(view_xyz, axis=1)
+    neutral = xyz_density(np.zeros(3))[1] - np.log10(0.18 * light_xyz / light_xyz[1])
+    neutral_c = solve_dyes(xyz_density, neutral, np.full(3, 0.7))
+    if np.max(np.abs(xyz_density(neutral_c) - neutral)) > 1e-6:
+        raise ValueError(f"{fd.name}: no mix of its dyes gives a neutral mid-gray")
+
+    # The dye amounts along the H&D curves, solved from the three ISO 5-3 Status A densities at each exposure as
+    # `bakeAnalyticalHD` does in the app. Each layer's mid-gray is the exposure that gives its neutral amount.
+    def status_a_density(conc: np.ndarray) -> np.ndarray:
+        return -np.log10(STATUS_A_81 @ eval_refl(conc))
+
+    log_e = np.linspace(min(xs[0] for xs in hd_log_e), max(xs[-1] for xs in hd_log_e), 512)
+    net = np.stack([np.interp(log_e, xs, ys) - min(ys) for xs, ys in zip(hd_log_e, hd_density, strict=True)], axis=1)
+    base_a = status_a_density(np.zeros(3))
+    amounts = np.zeros((len(log_e), 3))
+    for i in range(1, len(log_e)):
+        amounts[i] = np.maximum(solve_dyes(status_a_density, base_a + net[i], amounts[i - 1]), amounts[i - 1])
+    if np.any(neutral_c >= amounts[-1]):
+        raise ValueError(f"{fd.name}: its curves don't reach a neutral mid-gray")
+    mid_gray_log_e = [round(float(np.interp(neutral_c[c], amounts[:, c], log_e)), 4) for c in range(3)]
 
     paper_id = sanitize_id(fd.name)
     profile: dict[str, Any] = {
@@ -707,7 +853,7 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         "id": paper_id,
         "name": fd.name,
         "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
-        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).",
+        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).{dyes_note}",
         "license": "MIT",
         "mediaType": "reflectivePaper" if is_reflective else "transmissivePrint",
         "enlargerKelvin": enlarger_k,
@@ -724,6 +870,74 @@ def build_print_paper_profile(fd: Any) -> dict[str, Any] | None:
         profile["internalReflectanceR2"] = r2_wc
         profile["surfaceSpecularFraction"] = 0.0
     return profile
+
+
+def profile_problems(profile: dict[str, Any]) -> list[str]:
+    """Check a profile against the limits in FilmStock.swift (`validate`, `checkLimits`, `validateHDCurves`)."""
+    problems: list[str] = []
+
+    def check(name: str, value: Any, shape: tuple[int, ...], low: float = -math.inf, high: float = math.inf) -> None:
+        try:
+            arr = np.array(value, dtype=np.float64)
+        except ValueError:
+            problems.append(f"{name} has rows of different length")
+            return
+        if arr.shape != shape:
+            problems.append(f"{name} has shape {arr.shape}, not {shape}")
+        elif not np.all(np.isfinite(arr)) or np.min(arr) < low or np.max(arr) > high:
+            problems.append(f"{name} must be finite and within {low}...{high}")
+
+    if not profile["id"].strip() or not profile["name"].strip():
+        problems.append("id and name must not be empty")
+    check("sensitivity", profile["sensitivity"], (3, BAND_COUNT), 0.0)
+    check("baseDensity", profile["baseDensity"], (BAND_COUNT,))
+    check("dyeDensity", profile["dyeDensity"], (3, BAND_COUNT))
+    for c, (xs, ys) in enumerate(zip(profile["hdLogE"], profile["hdDensity"], strict=True)):
+        check(f"hdLogE[{c}]", xs, (len(xs),))
+        check(f"hdDensity[{c}]", ys, (len(xs),))
+        if not 2 <= len(xs) <= 4096 or np.any(np.diff(xs) <= 0):
+            problems.append(f"hdLogE[{c}] must have 2...4096 strictly increasing knots")
+        # Stricter than the app: density must keep one direction, apart from the digitised plots' reading error.
+        rising = np.array(ys if ys[-1] >= ys[0] else ys[::-1])
+        if np.max(np.maximum.accumulate(rising) - rising) > 0.05:
+            problems.append(f"hdDensity[{c}] goes back by more than 0.05")
+
+    if "mediaType" in profile:
+        check("midGrayLogE", profile["midGrayLogE"], (3,))
+        check("enlargerKelvin and viewingKelvin", [profile["enlargerKelvin"], profile["viewingKelvin"]], (2,), 1000.0, 25000.0)
+        return problems
+
+    check("midGrayLogE", profile["midGrayLogE"], ())
+    check("iso", profile["iso"], (), 1.0)
+    check("balancedKelvin", profile["balancedKelvin"], (), 1000.0, 25000.0)
+    optics, dirs, grain = profile["optics"], profile["dirCouplers"], profile["grain"]
+    check("mtfCoreSigmaMm", optics["mtfCoreSigmaMm"], (), 0.0, 0.5)
+    check("mtfCoreSigmaMmRGB", optics["mtfCoreSigmaMmRGB"], (3,), 0.0, 0.5)
+    check("mtfFlareSigmaMmRGB", optics["mtfFlareSigmaMmRGB"], (3,), 0.0, 0.5)
+    check("mtfFlareWeightRGB", optics["mtfFlareWeightRGB"], (3,), 0.0, 1.0)
+    check("mtfScatterWeight", optics["mtfScatterWeight"], (), 0.0, 1.0)
+    check("halationStrength", optics["halationStrength"], (3,), 0.0)
+    check("halationRadiusMm", optics["halationRadiusMm"], (), 0.0, 20.0)
+    check("halationBounceDecay", optics["halationBounceDecay"], (), 0.0, 0.999)
+    check("dirCouplers.matrix", dirs["matrix"], (3, 3))
+    check("diffusionSigmaMm", dirs["diffusionSigmaMm"], (), 0.0, 0.5)
+    check("intraDiffusionSigmaMm", dirs["intraDiffusionSigmaMm"], (), 0.0, 0.5)
+    check("grain.targetRMS48", grain["targetRMS48"], (), 0.0)
+    check("grain.targetRMS48PerLayer", grain.get("targetRMS48PerLayer", [0.0] * 3), (3,), 0.0)
+    check("grain.sublayerWeights", grain["sublayerWeights"], (3,), 0.0)
+    check("grain.sublayerSpeeds", grain["sublayerSpeeds"], (3,), 1e-6)
+    check("grain.crystalsPerSqUm", grain["crystalsPerSqUm"], (3,), 0.0)
+    check("grain.cloudRadiusUm", grain["cloudRadiusUm"], (3,), 1e-6, 10.0)
+    check("grain.couplerPoolRatio", grain["couplerPoolRatio"], (), 0.0)
+    check("grain.sizeSpread", grain["sizeSpread"], (), 0.0, 0.6)
+    check("grain.channelCrystalScale", grain["channelCrystalScale"], (3,), 1e-6, 16.0)
+    check("grain.channelRadiusScale", grain["channelRadiusScale"], (3,), 1e-6, 8.0)
+    count, radius = np.array(grain["channelCrystalScale"]), np.array(grain["channelRadiusScale"])
+    crystals, clouds = np.array(grain["crystalsPerSqUm"]), np.array(grain["cloudRadiusUm"])
+    layers = 1.0 if profile["kind"] == "bwNegative" else float(np.sum(count))
+    check("crystals per square micron over all layers", np.sum(crystals) * layers, (), 0.0, 1000.0)
+    check("crystal overlap", crystals * clouds**2 * np.max(count * radius**2), (3,), 0.0, 100.0)
+    return problems
 
 
 def classify_pack(subdir: str, fd: Any) -> str | None:
@@ -744,7 +958,7 @@ PACK_TITLES = {
 }
 
 
-def write_pack_docs(pack_dir: pathlib.Path, title: str, items: list[tuple[str, str]], is_paper: bool) -> None:
+def write_pack_docs(pack_dir: pathlib.Path, title: str, items: list[tuple[str, str]], is_paper: bool, upstream_license: str) -> None:
     kind_dir = "Papers" if is_paper else "Stocks"
     ext = ".latentpaper" if is_paper else ".latentstock"
     bullet_lines = "\n".join(f"- `{pid}{ext}` — {name}" for pid, name in sorted(items))
@@ -759,7 +973,7 @@ Generated add-on pack containing {len(items)} profile(s) in `{kind_dir}/`:
 
 - **Drag & drop** this entire `{pack_dir.name}` folder onto the **Latent** window, or
 - Use **File → Import Add-on…** (`⇧⌘I`) and select this folder, or
-- Copy `{kind_dir}/*` into `~/Library/Application Support/Latent/Addons/{kind_dir}/` and click **Reload**.
+- Copy `{kind_dir}/*` into `~/Library/Application Support/Latent/Addons/{kind_dir}/`, then choose **Reload Add-ons** from the **…** menu in the Darkroom toolbar.
 """
     attribution = """# Attribution & License
 
@@ -769,7 +983,9 @@ This add-on pack is distributed under the **MIT License**.
 
 Digitized film and print-paper datasheet curves are adapted from
 [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut)
-(MIT License, Copyright (c) 2026 Jan Lohse), resampled onto Latent's uniform
+(MIT License, Copyright (c) 2026 Jan Lohse; full text in
+[`LICENSE-spectral_film_lut.txt`](LICENSE-spectral_film_lut.txt), keep it with the
+pack when you share it), resampled onto Latent's uniform
 81-band (380–780 nm, 5 nm) grid and paired with Latent's optical/grain parameters.
 
 ## Trademark Disclaimer
@@ -780,6 +996,7 @@ materials. Latent is not affiliated with or endorsed by any manufacturer.
 """
     (pack_dir / "README.md").write_text(readme, encoding="utf-8")
     (pack_dir / "ATTRIBUTION.md").write_text(attribution, encoding="utf-8")
+    (pack_dir / "LICENSE-spectral_film_lut.txt").write_text(upstream_license, encoding="utf-8")
 
 
 def main() -> int:
@@ -846,6 +1063,15 @@ def main() -> int:
                 print(f"\nSkipped ({len(skipped)}): {', '.join(skipped)}")
             return 0
 
+        failed = {pid: problems for items in grouped.values() for pid, _, p in items if (problems := profile_problems(p))}
+        if failed:
+            for pid, problems in failed.items():
+                print(f"  [invalid] {pid}: {'; '.join(problems)}", file=sys.stderr)
+            print("Nothing written.", file=sys.stderr)
+            return 1
+
+        # The MIT licence asks for its notice in every copy; a source without it stops here, before anything is written.
+        upstream_license = (source_root / "LICENSE").read_text(encoding="utf-8")
         out_root = args.out.expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
 
@@ -867,12 +1093,12 @@ def main() -> int:
                 manifest_items.append((pid, name))
                 total_written += 1
 
-            write_pack_docs(pack_dir, title, manifest_items, is_paper=is_paper)
+            write_pack_docs(pack_dir, title, manifest_items, is_paper=is_paper, upstream_license=upstream_license)
             print(f"Wrote {pack_dir} ({len(manifest_items)} {'papers' if is_paper else 'stocks'})")
 
         if skipped:
             print(f"Skipped {len(skipped)} incomplete datasheet(s): {', '.join(skipped)}")
-        print(f"Done: generated {total_written} validated profile(s) in {out_root}")
+        print(f"Done: generated and checked {total_written} profile(s) in {out_root}")
         return 0
     finally:
         if temp_clone is not None:

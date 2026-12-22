@@ -325,7 +325,7 @@ public enum SpectralTables {
         0.0088174
     ]
 
-    // SMPTE ST 2065-3 ACES Printing Density (APD) spectral responsivities resampled onto 380..780 nm (5 nm)
+    // SMPTE ST 2065-2 Academy Printing Density (APD) spectral responsivities resampled onto 380..780 nm (5 nm)
     // and normalized so each channel sums to 1.0 (R peak 690 nm, G peak 550 nm, B peak 465 nm).
     public static let smpteAPDRed: [Float] = [
         0.0001384, 0.0000852, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000, 0.0000000,

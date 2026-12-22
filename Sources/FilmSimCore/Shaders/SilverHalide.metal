@@ -75,7 +75,7 @@ inline float couplerComp(float m, float C, float eta) {
 
 // ---------------------------------------------------------------------------
 // 1. Threadgroup-Cooperative Silver Halide Crystal & Dye-Cloud Kernel
-//    (Powers both `--grain-mode crystal` [full 14.7B crystals] and `--grain-mode fast`)
+//    (Powers both `--grain-mode crystal` [all crystals, about 43 billion in a Portra 400 frame] and `--grain-mode fast`)
 //    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile (up to 17 KB with a border).
 //    BORDER = 0 is the plain kernel. Micro-DIR and the fast mode's own dye-cloud filter mix each sub-pixel with its neighbours,
 //    so their variants also develop a border of the tiles around each tile (the crystals are the same ones, they come from the
@@ -187,8 +187,8 @@ kernel void crystal_tiled_develop(
                 if (dMacroCell <= 1e-6f) continue;
 
                 float qCell = clamp(dMacroCell / dSpanCh, 0.0f, 1.0f);
-                // E-6 reversal: first developer bleaches fast highlight crystals (1 - q), leaving
-                // remaining unexposed crystals (p_dye = 1 - p_firstDev) to form positive dye clouds.
+                // E-6 reversal: first developer turns exposed crystals (1 - q) into silver, leaving
+                // the unexposed crystals (p_dye = 1 - p_firstDev) to form positive dye clouds.
                 float3 probs = (u.channelRadiusScale.w > 0.5f)
                     ? max(float3(0.0f), float3(1.0f) - sampleSublayerProbs(probLUT, 1.0f - qCell))
                     : sampleSublayerProbs(probLUT, qCell);
@@ -257,7 +257,7 @@ kernel void crystal_tiled_develop(
                         float jy = rand01(crng);
                         float uSize = rand01(crng);
 
-                        // Log-normal grain area variation with exact unit expectation E[areaMult] == 1.0.
+                        // Approximately log-normal grain area variation, mean E[areaMult] 0.997 to 0.999.
                         // Fast approximate normal from uniform uSize in (0,1) via logit approximation.
                         float z = clamp(log(max(uSize, 1e-4f) / max(1.0f - uSize, 1e-4f)) * 0.55f, -2.8f, 2.8f);
                         float areaMult = exp(sigmaSize * z - 0.5f * sigmaSize * sigmaSize);
@@ -289,7 +289,7 @@ kernel void crystal_tiled_develop(
                                 }
                             }
                         } else {
-                            // High-res / fine pitch: explicit radial Jarvis dye cloud or Nutting silver disk!
+                            // High-res / fine pitch: explicit radial exponential dye cloud or soft silver disk!
                             float rc = (u.isBW != 0u) ? (1.35f * rCrystal) : (2.4f * rCrystal);
                             int radSub = min(int(ceil(rc * invSubPitchUm)), 4);
                             int cxSub = int(round(fx));
@@ -336,7 +336,7 @@ kernel void crystal_tiled_develop(
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // In-SRAM 3x3 / 5x5 Jarvis exponential dye-cloud filter in fastMode (~0.05 ms)
+            // In-SRAM 3x3 / 5x5 exponential dye-cloud filter in fastMode (~0.05 ms)
             // aligns fast-mode Wiener NPS spatial correlation with crystal-by-crystal mode.
             bool applyJarvisFast = (u.fastMode != 0u) && (radiusUm > 0.25f * subPitchUm);
             if (applyJarvisFast) {
@@ -347,7 +347,7 @@ kernel void crystal_tiled_develop(
 
                 int rad = (2.2f * radiusUm > 1.25f * subPitchUm) ? 2 : 1;
                 float s = subPitchUm / max(radiusUm, 0.05f);
-                // Precompute radial Jarvis exponential (or Nutting B&W disk) weights once per sublayer.
+                // Precompute radial exponential (or soft B&W disk) weights once per sublayer.
                 float w0 = 1.0f;
                 float w1 = (u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 1.0f * s) : exp(-1.0f * s);
                 float wD = (u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 1.41421356f * s) : exp(-1.41421356f * s);
@@ -379,7 +379,7 @@ kernel void crystal_tiled_develop(
                     tgChanDensity[i] += dSub;
                 }
             } else {
-                // Apply Jarvis finite coupler-pool saturation per sub-pixel and accumulate into channel density.
+                // Apply finite coupler-pool saturation per sub-pixel and accumulate into channel density.
                 for (uint i = lid; i < gridCells; i += 256u) {
                     float demand = float(atomic_load_explicit(&tgSubDemand[i], memory_order_relaxed)) * INV_FIXED_SCALE;
                     float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
@@ -392,7 +392,7 @@ kernel void crystal_tiled_develop(
         uint b00 = uint((int(tid.y) * 2 + BORDER) * grid + int(tid.x) * 2 + BORDER);
         uint idxs[4] = { b00, b00 + 1u, b00 + uint(grid), b00 + uint(grid) + 1u };
 
-        // Optional post-grain micro-DIR grain suppression (Jarvis 1997): smooths only the high-frequency
+        // Optional post-grain micro-DIR grain suppression (not a published model): smooths only the high-frequency
         // grain residual (dSub - dMacro) in SRAM while keeping underlying macro image edges razor-sharp.
         if (MICRO_DIR) {
             for (uint i = lid; i < gridCells; i += 256u) {
@@ -459,7 +459,7 @@ kernel decltype(crystal_tiled_develop<3, true>) crystal_tiled_develop<3, true>;
 
 // ---------------------------------------------------------------------------
 // 2. Physical Grain Microscope Kernel (200x - 2000x physical um-scale crop!)
-//    Evaluates exact individual crystals & Jarvis dye clouds / Nutting silver
+//    Evaluates exact individual crystals & exponential dye clouds / soft silver
 //    disks directly at continuous film coordinates (x_um, y_um).
 // ---------------------------------------------------------------------------
 kernel void crystal_microscope(
@@ -578,13 +578,13 @@ kernel void crystal_microscope(
                             float distUm = sqrt(dist2);
                             float vol = vBase * comp * areaMult;
                             if (u.isBW != 0u) {
-                                // Smooth Nutting metallic silver filament disk, normalized to exact unit area integral!
+                                // Soft silver disk, normalized to unit area integral!
                                 // Disk of radius rc with smoothstep(rc, 0.55*rCrystal, r) has effective area ~ pi * (0.98 * rCrystal)^2
                                 float w = smoothstep(rc, 0.55f * rCrystal, distUm);
                                 float normArea = 3.14159265f * (0.97f * rCrystal) * (0.97f * rCrystal);
                                 demand += (vol / max(normArea, 1e-4f)) * w;
                             } else {
-                                // Exact truncated Jarvis exponential dye cloud:
+                                // Truncated exponential dye cloud:
                                 // integral_0^{2.6k} 2*pi*r*exp(-r/k) dr = 2*pi*k^2 * (1 - 3.6*exp(-2.6)) = 2*pi*k^2 * 0.732615
                                 float normArea = 2.0f * 3.14159265f * rCrystal * rCrystal * 0.732615f;
                                 demand += (vol / max(normArea, 1e-4f)) * exp(-distUm / max(rCrystal, 0.05f));

@@ -1,6 +1,6 @@
 # Catalog — Phase 3 Spec: settings commands, Locate…, thumbnails
 
-Status: approved for implementation (2026-12-20). Builds on Phase 1 (`bc39e52`, `docs/specs/catalog-phase1.md`) and
+Status: implemented 2026-12-21 (`a9fad71`). Builds on Phase 1 (`bc39e52`, `docs/specs/catalog-phase1.md`) and
 Phase 2 (`6907e5d`, `docs/specs/catalog-phase2.md`), both implemented and hand-tested.
 
 Implemented in two parts, in this order:

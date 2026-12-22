@@ -31,13 +31,14 @@ public enum PrintMediaType: String, Codable, Sendable {
     /// Transmissive projection print (e.g., Kodak Vision 2383 cinema release print).
     case transmissivePrint
     /// Reflective paper coated with dye-bearing gelatin over diffuse white base (e.g., RA-4 Endura),
-    /// evaluated with Williams & Clapper (1953) multiple internal reflection physics.
+    /// evaluated with a Clapper–Yule-type multiple internal reflection formula.
     case reflectivePaper
 }
 
-/// Optical parameters for Williams & Clapper (1953) reflective print physics.
+/// Optical parameters of the reflective print formula: Clapper–Yule-type internal reflection with constant path lengths. It is simpler
+/// than the Williams & Clapper (1953) model this type is named after, which integrates over the ray angles.
 public struct WilliamsClapperParams: Sendable, Equatable {
-    /// Air–gelatin first-surface Fresnel reflectance at 45° incidence (n ≈ 1.53 → ~0.044).
+    /// Air–gelatin first-surface Fresnel reflectance at normal incidence (n ≈ 1.53 → ~0.044).
     public var r1: Float
     /// Diffuse internal reflectance at the gelatin–air boundary including TIR (n ≈ 1.53 → ~0.600).
     public var r2: Float
@@ -54,7 +55,7 @@ public struct WilliamsClapperParams: Sendable, Equatable {
     public var transmissionScale: Float { (1.0 - r1) * (1.0 - r2) }
 
     /// Solves the bare diffuse paper-base reflectance `R_g(λ)` so unexposed paper (`T = 1`)
-    /// reproduces `10^-baseDensity[i]` under Williams–Clapper multiple internal reflection.
+    /// reproduces `10^-baseDensity[i]` under the same multiple internal reflection.
     public func bareBaseReflectance(fromBaseDensity baseDensity: [Float]) -> [Float] {
         let a = Double(transmissionScale)
         let r2d = Double(r2)
@@ -117,7 +118,7 @@ public enum SceneIlluminantPreset: String, Codable, Sendable, CaseIterable {
     case cieF11 = "f11"
     /// CIE LED-B1: Warm Phosphor White LED (~2733 K).
     case ledWarm = "led_warm"
-    /// CIE LED-B4: Cool Phosphor White LED (~4070 K).
+    /// CIE LED-B4: Cool Phosphor White LED (~5110 K).
     case ledCool = "led_cool"
     /// CIE LED-RGB1: Narrowband RGB LED (~2840 K).
     case ledRGB = "led_rgb"
@@ -133,7 +134,7 @@ public enum SceneIlluminantPreset: String, Codable, Sendable, CaseIterable {
         case .cieF7: return "CIE F7 Daylight Fluor (6500K)"
         case .cieF11: return "CIE F11 Tri-Band Fluor (4000K)"
         case .ledWarm: return "Warm Phosphor LED (2730K)"
-        case .ledCool: return "Cool Phosphor LED (4070K)"
+        case .ledCool: return "Cool Phosphor LED (5110K)"
         case .ledRGB: return "RGB Narrowband LED"
         case .highPressureSodium: return "High-Pressure Sodium (1960K)"
         case .metalHalide: return "Metal Halide Arc (4000K)"
@@ -145,9 +146,9 @@ public enum SceneIlluminantPreset: String, Codable, Sendable, CaseIterable {
 public enum ScannerProfile: String, Codable, Sendable, CaseIterable {
     /// ISO 5-3 Status M color-negative densitometer response (standard C-41 / ECN-2).
     case statusM = "status_m"
-    /// SMPTE ST 2065-3 ACES Printing Density (APD) motion-picture film scanner spectral sensitivities.
+    /// SMPTE ST 2065-2 Academy Printing Density (APD) motion-picture film scanner spectral sensitivities.
     case smpteAPD = "apd"
-    /// SMPTE ST 2065-3 ADX16 cinema scanner: APD spectral sensitivities + ACES ADX channel scales & CDD→CID matrix.
+    /// APD spectral sensitivities + the channel scales and CDD→CID matrix of the Academy's ADX-to-ACES transform (not a full ADX16 decode).
     case adx16 = "adx16"
     /// Legacy synthetic Gaussian filters peaked at 640 / 540 / 450 nm (pre-5.10 compatibility).
     case legacyGaussian = "gaussian"
@@ -194,7 +195,7 @@ public enum CubeLUTInputSpace: String, Codable, Sendable, CaseIterable {
 
 /// Physical optical model for film-base halation backscatter.
 public enum HalationModel: String, Codable, Sendable, CaseIterable {
-    /// Exact 2D Fresnel Total-Internal-Reflection + Beer–Lambert + Mie-scatter PSF via quarter-res Metal FFT (DePalma & Gasper 1972).
+    /// 2D Fresnel Total-Internal-Reflection + Beer–Lambert + Mie-scatter PSF via quarter-res Metal FFT.
     case fresnelFFT = "fresnel_fft"
     /// Classic 3-bounce geometric Gaussian pyramid.
     case gaussianMultiBounce = "gaussian"
@@ -298,12 +299,12 @@ public enum ReadoutMode: Hashable, Sendable, Codable {
 public struct EmulsionOptics: Codable, Sendable {
     public var mtfCoreSigmaMm: Float
     public var mtfScatterWeight: Float
-    /// Optional per-channel [R, G, B] Frieser (1960) core scattering Gaussian sigma (mm).
+    /// Optional per-channel [R, G, B] core scattering Gaussian sigma (mm).
     /// When omitted, falls back to scalar `mtfCoreSigmaMm` across all 3 channels.
     public var mtfCoreSigmaMmRGB: [Float]?
-    /// Optional per-channel [R, G, B] Frieser wide turbidity flare Gaussian sigma (mm).
+    /// Optional per-channel [R, G, B] wide turbidity flare Gaussian sigma (mm).
     public var mtfFlareSigmaMmRGB: [Float]?
-    /// Optional per-channel [R, G, B] Frieser wide turbidity flare weights in [0, 1].
+    /// Optional per-channel [R, G, B] wide turbidity flare weights in [0, 1].
     public var mtfFlareWeightRGB: [Float]?
     /// Multi-bounce halation intensity per [R, G, B] layer.
     public var halationStrength: [Float]
@@ -385,7 +386,7 @@ public struct DIRCouplers: Codable, Sendable {
 public struct ReciprocityProfile: Codable, Sendable {
     /// Low-intensity reciprocity failure onset in seconds (exposures <= onsetSeconds have zero low-intensity RLF).
     public var onsetSeconds: Float
-    /// Per-channel [R, G, B] low-intensity Kron–Halm / Schwarzschild slopes (log10 E loss per decade past onset).
+    /// Per-channel [R, G, B] low-intensity power-law (Schwarzschild-type) slopes (log10 E loss per decade past onset).
     public var lowIntensityExponents: [Float]
     /// Optional high-intensity reciprocity failure onset in seconds (default 1e-4 s = 1/10000 s).
     public var highOnsetSeconds: Float?
@@ -430,7 +431,7 @@ public struct GrainProfile: Codable, Sendable {
     /// Physical silver-halide crystal densities (crystals / um^2) per channel for [Fast, Mid, Slow].
     public var crystalsPerSqUm: [Float]
     /// Mean grain / dye-cloud characteristic radius (um) for [Fast, Mid, Slow].
-    /// For color negatives this is the Jarvis exponential constant k; for B&W, the silver disk radius.
+    /// For color negatives this is the constant k of the exponential dye cloud; for B&W, the silver disk radius.
     public var cloudRadiusUm: [Float]
     /// Coupler-pool saturation ratio relative to sublayer D_max (color negatives; 0 = metallic silver / no coupler pool).
     public var couplerPoolRatio: Float
@@ -486,7 +487,7 @@ public struct FilmStockProfile: Codable, Sendable {
     public var optics: EmulsionOptics
     public var dirCouplers: DIRCouplers
     public var grain: GrainProfile
-    /// Optional per-channel Kron–Halm reciprocity failure parameters (defaults to Kodak/Ilford physics by `kind`).
+    /// Optional per-channel power-law reciprocity failure parameters (defaults to estimates by `kind`).
     public var reciprocity: ReciprocityProfile?
     /// Optional multi-development-time datasheet H&D curves for push/pull interpolation.
     public var pushPullCurves: [PushPullCurve]?
@@ -734,9 +735,9 @@ public struct PrintPaperProfile: Codable, Sendable {
     public var license: String?
     /// Optical medium type (`nil` defaults to `.transmissivePrint` for backward compatibility).
     public var mediaType: PrintMediaType?
-    /// Optional Williams–Clapper air–gelatin Fresnel reflectance `r1` (default 0.044 for n ≈ 1.53).
+    /// Optional air–gelatin Fresnel reflectance `r1` (default 0.044 for n ≈ 1.53).
     public var surfaceFresnelR1: Float?
-    /// Optional Williams–Clapper internal diffuse reflectance `r2` (default 0.600 for n ≈ 1.53).
+    /// Optional internal diffuse reflectance `r2` (default 0.600 for n ≈ 1.53).
     public var internalReflectanceR2: Float?
     /// Optional fraction of surface specular glare entering 45°/0° view (default 0.0 for glossy specular exclusion).
     public var surfaceSpecularFraction: Float?
@@ -880,7 +881,7 @@ public enum FilmStockLibrary {
         try AddonLibrary.shared.printPaper(id: id)
     }
 
-    /// Bakes a 3-channel H&D table using monotone cubic (Fritsch-Carlson PCHIP) interpolation.
+    /// Bakes a 3-channel H&D table using monotone cubic (PCHIP) interpolation.
     public static func bakeHD(
         logE: [[Float]],
         density: [[Float]],
@@ -909,9 +910,9 @@ public enum FilmStockLibrary {
 
     /// Converts an integral Status M / Status A H&D table into analytical dye concentrations `(c_C, c_M, c_Y)`
     /// above base (`dMin = [0, 0, 0]`) so re-measuring through `statusFilters` reproduces the datasheet net
-    /// integral H&D curves without double-counting secondary dye absorptions.
+    /// integral H&D curves (within 0.002 D for the bundled stocks) without double-counting secondary dye absorptions.
     /// When `williamsClapper` is non-nil (reflective RA-4 papers), solves single-pass dye concentrations
-    /// through the Williams & Clapper (1953) multiple internal reflection model.
+    /// through the multiple internal reflection formula of `WilliamsClapperParams`.
     /// Returns `rawTable` unchanged for degenerate or zero-dye profiles.
     public static func bakeAnalyticalHD(
         rawTable: BakedHDTable,
@@ -1145,10 +1146,10 @@ public enum FilmStockLibrary {
         return solve3x3(mod, rhs)
     }
 
-    /// Applies kinetic push/pull processing (`pushPullStops` in `-2...3`) on CPU (0 ms GPU).
+    /// Applies push/pull processing (`pushPullStops` in `-2...3`) on CPU (0 ms GPU).
     /// Interpolates multi-development-time datasheet curves when available on `stock`, otherwise applies
-    /// first-order development kinetics (gamma growth, effective speed shift, saturating D_max shoulder,
-    /// and thermal base-fog rise for push > 0) while preserving `dMin` as clear-base reference.
+    /// an empirical fit (contrast linear in stops, speed shift, saturating D_max shoulder,
+    /// and chemical fog rise for push > 0) while preserving `dMin` as clear-base reference.
     /// Returns `normalAnalyticalHD` unchanged when `abs(pushPullStops) <= 1e-4`.
     public static func applyPushPullKinetics(
         normalAnalyticalHD: BakedHDTable,
@@ -1202,7 +1203,7 @@ public enum FilmStockLibrary {
             }
         }
 
-        // Path 2: First-order development kinetics (Mees & James).
+        // Path 2: Empirical fit. Contrast is a straight line in stops; tau only drives the fog here.
         let isBW = (stock.kind == .bwNegative)
         let isReversal = (stock.kind == .colorReversal)
         let tau = powf(1.35, s)
@@ -1232,7 +1233,7 @@ public enum FilmStockLibrary {
                     let uPush = powf(u, gammaScale) * reversalDMaxScale
                     dNet = uPush * dSpan0
                 } else if gammaScale > 1.0 {
-                    // Monotone C1 saturating first-order growth: steeper contrast with realistic D_max roll-off.
+                    // Monotone C1 saturating growth: steeper contrast with realistic D_max roll-off.
                     dNet = (dNet0 * gammaScale) / (1.0 + (gammaScale - 1.0) * (dNet0 / dSpan0) * 0.45)
                 } else {
                     dNet = dNet0 * gammaScale
@@ -1303,9 +1304,9 @@ public enum FilmStockLibrary {
         return bakeHD(logE: shifted.xs, density: shifted.ys, resolution: rawTable.resolution)
     }
 
-    /// Bakes a 256-entry lookup table mapping normalized net density `q in [0, 1]` to exact
+    /// Bakes a 256-entry lookup table mapping normalized net density `q in [0, 1]` to
     /// 4-photon Poisson latent-image development probabilities `(p_fast, p_mid, p_slow)`
-    /// such that `w0*p0 + w1*p1 + w2*p2 == q` identically across all tones.
+    /// such that `w0*p0 + w1*p1 + w2*p2 == q`.
     public static func bakeSublayerProbLUT(grain: GrainProfile, resolution: Int = 256) -> [SIMD4<Float>] {
         let w0 = Double(grain.sublayerWeights[0])
         let w1 = Double(grain.sublayerWeights[1])
@@ -1364,7 +1365,7 @@ public enum FilmStockLibrary {
     }
 }
 
-/// Monotone Fritsch-Carlson piecewise cubic Hermite interpolator (PCHIP).
+/// Monotone piecewise cubic Hermite interpolator (PCHIP) with Fritsch-Butland (1984) slopes.
 struct PCHIP1D {
     let xs: [Float]
     let ys: [Float]

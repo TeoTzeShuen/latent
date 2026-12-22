@@ -13,7 +13,8 @@ func printUsage() {
     Common Options:
       -o, --output <path>              Output file path (required)
       --stock <id>                     Film stock (default: liminal_640t; use `filmsim-cli stocks` or `passthrough`)
-      --readout <mode>                 scanner | print2383 | print_ra4 | print:<id> | lut:<id> | negative (default: scanner)
+      --readout <mode>                 scanner | print2383 | print_ra4 | print:<id> | lut:<id> | negative (default: scanner;
+                                       print2383 and print_ra4 need the Kodak Starter Pack)
       --scanner <status_m|apd|adx16|gaussian> Virtual scanner spectral profile (default: status_m)
       --lut-space <srgb|cineon_log|adx10|linear> Input encoding for 3D .cube LUTs (default: srgb)
       --callier <float>                B&W condenser Callier Q-factor specularity in 0...1 (default: 0.0)
@@ -37,8 +38,8 @@ func printUsage() {
       --contrast <float>               Scanner contrast multiplier (default: 1.0)
       --no-dir                         Disable DIR interlayer couplers
       --exhaustion <float>             Macro developer exhaustion / stand-dev compensation in 0...1 (default: 0.0)
-      --shutter <auto|sec|1/N>         Exposure time for Kron-Halm reciprocity failure (default: auto from RAW EXIF)
-      --push-pull <stops>              Kinetic push/pull development stops in -2.0...3.0 (default: 0.0)
+      --shutter <auto|sec|1/N>         Exposure time for reciprocity failure (default: auto from RAW EXIF)
+      --push-pull <stops>              Push/pull development in stops, -2.0...3.0 (default: 0.0)
       --grain-mode <none|fast|crystal> Silver halide grain simulation mode (default: fast; the app develops and exports with crystal)
       --grain-scale <float>            Grain RMS multiplier (default: 1.0)
       --micro-dir <float>              Post-grain micro-DIR grain suppression in 0...1 (default: 0.0)
@@ -176,7 +177,7 @@ do {
         print("Film Stocks (\(AddonLibrary.shared.loadedStocks.count)):")
         for item in AddonLibrary.shared.loadedStocks {
             let s = item.profile
-            let totalN = s.grain.crystalsPerSqUm.reduce(0, +) * (s.kind == .bwNegative ? 1.0 : 3.0)
+            let totalN = s.grain.crystalsPerSqUm.reduce(0, +) * (s.kind == .bwNegative ? 1.0 : s.grain.resolvedChannelCrystalScale.sum())
             let billions35 = Double(totalN) * 8.64e8 / 1e9
             let tag = item.source.isUser ? "[user]" : "[built-in]"
             print(String(

@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Pure Metal 2D Radix-2 In-SRAM FFT for Exact Fresnel-TIR Halation Convolution (DePalma & Gasper 1972).
+// Pure Metal 2D Radix-2 In-SRAM FFT for Fresnel-TIR Halation Convolution.
 // Each threadgroup transforms an entire row or column (up to N = 2048 complex float2 = 16 KB) inside
 // Apple Silicon's 32 KB threadgroup SRAM, requiring only 3 global passes for full 2D convolution.
 

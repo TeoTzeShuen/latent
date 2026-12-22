@@ -27,8 +27,8 @@ struct BlurUniforms {
 struct CombineOpticsUniforms {
     float4 bounceWeights;    // xyz = normalized geometric bounce weights (b0, b1, b2), w = useHalation (0/1)
     float4 invHaloGridSize;  // xy = 1.0 / (haloW * scale, haloH * scale), zw = 1.0 / (flareW * scale, flareH * scale)
-    float4 mtfCoreWeights;   // rgb = per-channel Frieser core scatter weights, w = useFlare (0/1)
-    float4 mtfFlareWeights;  // rgb = per-channel Frieser wide turbidity flare weights
+    float4 mtfCoreWeights;   // rgb = per-channel core scatter weights, w = useFlare (0/1)
+    float4 mtfFlareWeights;  // rgb = per-channel wide turbidity flare weights
     float4 chiefRayParams;   // x = 2 * d_base_mm (0 = disabled), y = focalLengthMm, z = filmWidthMm, w = filmHeightMm
 };
 
@@ -44,7 +44,7 @@ struct HDUniforms {
     float4 intraDiag;        // xyz = intra-layer Eberhard CSF diagonal [R, G, B]
     float4 exhaustion;       // x = developer exhaustion strength [0..1], yzw = neutral mid-gray net density
     float4 invGridSizes;     // xy = 1/(intraW*scale, intraH*scale), zw = 1/(macroW*scale, macroH*scale)
-    float4 rlfExponents;     // xyz = low-intensity Kron-Halm exponents [R, G, B], w = irradiance coupling alpha
+    float4 rlfExponents;     // xyz = low-intensity power-law slopes [R, G, B], w = irradiance coupling alpha
     float4 rlfTiming;        // x = lowTimeLog, y = lowRamp (0 = bypass), z = hiTimeLog, w = hiRamp (0 = bypass)
     float4 rlfHighExponents; // xyz = high-intensity exponents [R, G, B]
     float4 reversalSpan;     // xyz = reversal dSpan (dMax - dMin), w = isReversal (0/1)
@@ -330,7 +330,7 @@ kernel void separable_blur_v(
     outTex.write(acc, gid);
 }
 
-// Per-channel [R, G, B, A] separable Gaussian blur for Frieser emulsion layer-depth scattering MTF.
+// Per-channel [R, G, B, A] separable Gaussian blur for emulsion layer-depth scattering MTF.
 kernel void separable_blur_h_rgb(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> outTex [[texture(1)]],
@@ -440,7 +440,7 @@ kernel void combine_optics(
 inline float3 applyReciprocity(float3 logERel, constant HDUniforms &u) {
     float3 loss = float3(0.0f);
     if (u.rlfTiming.y > 0.0f) {
-        // Pixel-wise Kron-Halm low-intensity reciprocity failure: dimmer regions (logERel < 0) lose more exposure.
+        // Pixel-wise low-intensity reciprocity failure, a power law in time plus an irradiance term: dimmer regions (logERel < 0) lose more exposure.
         float3 xi = float3(u.rlfTiming.x) - u.rlfExponents.w * clamp(logERel, float3(-2.5f), float3(2.5f));
         float3 softXi = 0.5f * (xi + sqrt(xi * xi + float3(0.04f)));
         loss += u.rlfExponents.xyz * softXi * u.rlfTiming.y;
@@ -561,7 +561,7 @@ inline float3 readoutDensity(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Exact 81-Band Beer-Lambert Spectral Readout (Scanner / Optical Print / Negative)
+// 4. 81-Band Beer-Lambert Spectral Readout (Scanner / Optical Print / Negative)
 // ---------------------------------------------------------------------------
 kernel void readout_spectral(
     texture2d<float, access::read> densityTex [[texture(0)]],
@@ -584,7 +584,7 @@ kernel void readout_spectral(
     }
 
     float3 d = readoutDensity(densityTex, macroTex, toneShift, shiftInvSpan, gid);
-    // B&W metallic silver Callier Q-factor specularity (condenser vs diffuser illumination):
+    // B&W metallic silver Callier effect, a simple factor that grows with density (condenser vs diffuser illumination):
     // D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)], Q_max = 1.55, D_0 = 0.45.
     if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
         float d0 = d.x;
@@ -615,7 +615,7 @@ kernel void readout_spectral(
             Dscan = -log10(max(T / max(u.scanBaseT.rgb, float3(1e-7f)), float3(1e-7f)));
         }
 
-        // Delta printing density above neutral mid-gray (optionally decoupled through SMPTE ST 2065-3 ADX CDD->CID).
+        // Delta density above neutral mid-gray (optionally decoupled through the CDD->CID matrix of the Academy's ADX-to-ACES transform).
         float3 deltaD = Dscan - u.scanMidD.rgb;
         if (u.isBW == 0 && u.scanMidD.w > 0.5f) {
             float3 cdd = deltaD * float3(1.00f, 0.92f, 0.95f);
@@ -626,7 +626,7 @@ kernel void readout_spectral(
             );
         }
 
-        // Convert printing density above mid-gray into linear positive light.
+        // Convert density above mid-gray into linear positive light.
         float3 expStops = (deltaD / max(u.scanGamma.rgb, float3(0.05f))) * u.scanGamma.w;
         outRGB = 0.18f * exp(2.302585093f * clamp(expStops, float3(-6.0f), float3(4.0f)));
         // Scanner shoulder: linear up to 0.85, then a hyperbola that leaves with slope 1 and approaches 1.0 slowly enough
@@ -689,7 +689,7 @@ kernel void readout_spectral(
             float4 pbd = printBaseDye[i];
             float refl;
             if (isReflective) {
-                // Williams & Clapper (1953) multiple internal reflection physics for reflective RA-4 paper:
+                // Clapper-Yule-type multiple internal reflection for reflective RA-4 paper (constant path lengths):
                 // pbd.x = bare paper base reflectance R_g(lambda); pbd.yzw = 2 * log2(10) * dye_CMY(lambda).
                 float twoD = max(dpC * pbd.y + dpM * pbd.z + dpY * pbd.w, 0.0f);
                 float uRefl = pbd.x * exp2(-twoD);

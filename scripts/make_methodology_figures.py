@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Generate publication-grade diagrams, scientific plots, and animations for METHODOLOGY.md.
 
-Reads real 81-band spectral tables, Jakob-Hanika rgb2spec_rec2020_32.bin, and stock/paper
-profiles directly from this repository so every curve reflects Latent's exact math.
+Reads the 81-band spectral tables, Jakob-Hanika rgb2spec_rec2020_32.bin and stock profiles from this
+repository, and the constants of the reciprocity, push and scanner formulas from the source code. The
+formulas themselves are ports of the engine: when the engine changes, check them against it again.
 
 Outputs dark and light GitHub-themed variants into docs/images/methodology/:
   - spectral_exposure_{dark,light}.png
   - emulsion_halation_{dark,light}.webp   (animated cross-section + Fresnel-TIR PSF)
   - sensitometry_dir_{dark,light}.png
-  - crystal_development_{dark,light}.webp (animated 3-sublayer 4-photon Poisson + Jarvis clouds)
+  - crystal_development_{dark,light}.webp (animated 3-sublayer 4-photon Poisson + dye clouds)
   - spectral_readout_{dark,light}.png
+  - highlight_headroom_{dark,light}.webp  (animated clipped vs unclipped highlights through Portra 400)
+  - reciprocity_failure_{dark,light}.webp (animated 1/125 s to 60 s)
 
 Requires Python 3 + NumPy + SciPy + Matplotlib + Pillow.
 """
@@ -27,6 +30,7 @@ from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.interpolate import PchipInterpolator
+from scipy.optimize import least_squares
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs/images/methodology"
@@ -100,6 +104,14 @@ def load_swift_array(name: str) -> np.ndarray:
     return np.array(vals, dtype=np.float64)
 
 
+def code_floats(rel_path: str, pattern: str) -> list[float]:
+    """The numbers captured by `pattern` in a source file; fails if the code no longer looks like that."""
+    m = re.search(pattern, (ROOT / rel_path).read_text(), re.S)
+    if not m:
+        raise RuntimeError(f"{rel_path} no longer matches {pattern!r}")
+    return [float(x) for g in m.groups() for x in g.split(",")]
+
+
 def load_json(rel_path: str) -> dict:
     return json.loads((ROOT / rel_path).read_text())
 
@@ -162,7 +174,7 @@ def carey_lea_base_trans() -> np.ndarray:
 
 
 def build_fresnel_psf(radius_mm: float = 0.42, decay: float = 0.50, max_r: float = 1.75, n_pts: int = 512):
-    """Exact port of FilmPipeline.buildFresnelHalationPSF (DePalma & Gasper 1972)."""
+    """Port of FilmPipeline.buildFresnelHalationPSF."""
     n_base = 1.49
     r_crit = 0.54 * radius_mm
     base_depth = 0.5 * r_crit * math.sqrt(n_base * n_base - 1.0)
@@ -212,7 +224,7 @@ def build_fresnel_psf(radius_mm: float = 0.42, decay: float = 0.50, max_r: float
 
 
 def bake_sublayer_prob_lut(weights, speeds, res=256):
-    """Exact port of FilmStockLibrary.bakeSublayerProbLUT (4-photon Poisson threshold)."""
+    """Port of FilmStockLibrary.bakeSublayerProbLUT (4-photon Poisson threshold)."""
     w = np.array(weights, dtype=np.float64)
     w /= np.sum(w)
     a = np.array(speeds, dtype=np.float64)
@@ -247,12 +259,96 @@ def bake_sublayer_prob_lut(weights, speeds, res=256):
     return qs, lut
 
 
+class NegativeModel:
+    """A colour negative's curves as the engine uses them: datasheet Status M density -> dye amounts
+    (FilmStockLibrary.bakeAnalyticalHD) -> Status M scan (readout_spectral). Leaves out DIR couplers,
+    which change flat greys by nothing and other flat colours by little."""
+
+    def __init__(self, stock: dict):
+        self.mid = float(stock["midGrayLogE"])
+        self.x_end = float(stock["hdLogE"][1][-1])
+        self.hd = [PchipInterpolator(stock["hdLogE"][c], stock["hdDensity"][c]) for c in range(3)]
+        self.range = [(stock["hdLogE"][c][0], stock["hdLogE"][c][-1]) for c in range(3)]
+        self.dmin = [float(np.min(stock["hdDensity"][c])) for c in range(3)]
+        self.dye_curves = np.array(stock["dyeDensity"])
+        t_base = 10.0 ** -np.array(stock["baseDensity"])
+        w = np.array([load_swift_array(f"statusM{c}") for c in ("Red", "Green", "Blue")]) * t_base
+        self.weights = w / w.sum(axis=1, keepdims=True)
+
+        self.xs = np.linspace(min(r[0] for r in self.range), max(r[1] for r in self.range), 160)
+        dyes = np.zeros((len(self.xs), 3))
+        c = np.zeros(3)
+        for i, x in enumerate(self.xs):
+            target = self.net_density(np.full(3, x))
+            fit = least_squares(lambda c: self.status_m(c) - target, np.maximum(c, 1e-4), bounds=(0.0, 9.0))
+            c = np.maximum(c, fit.x)
+            dyes[i] = c
+        self.dyes = dyes
+
+        self.mid_d = self.net_density(np.full(3, self.mid))
+        self.gamma = (self.net_density(np.full(3, self.mid + 0.30103)) - self.net_density(np.full(3, self.mid - 0.30103))) / 0.60206
+
+    def net_density(self, log_e: np.ndarray) -> np.ndarray:
+        """Datasheet Status M density above base for the three layers, `log_e[..., 3]`."""
+        return np.stack([np.maximum(0.0, self.hd[c](np.clip(log_e[..., c], *self.range[c])) - self.dmin[c])
+                         for c in range(3)], axis=-1)
+
+    def dye_amounts(self, log_e: np.ndarray) -> np.ndarray:
+        return np.stack([np.interp(log_e[..., c], self.xs, self.dyes[:, c]) for c in range(3)], axis=-1)
+
+    def status_m(self, dyes: np.ndarray) -> np.ndarray:
+        return -np.log10((10.0 ** -(dyes @ self.dye_curves)) @ self.weights.T)
+
+    def scan_srgb(self, log_e: np.ndarray, contrast: float = 1.0) -> np.ndarray:
+        """Layer exposures -> scanner positive, sRGB-encoded in 0...1."""
+        stops = (self.status_m(self.dye_amounts(log_e)) - self.mid_d) / np.maximum(self.gamma, 0.25) * contrast
+        x = 0.18 * 10.0 ** np.clip(stops, -6.0, 4.0)
+        knee, room = code_floats("Sources/FilmSimCore/Shaders/FilmMacro.metal",
+                                 r"outRGB = min\(outRGB, float3\(([\d.]+)f\)\) \+ ([\d.]+)f \* over / \(over \+")
+        over = np.maximum(x - knee, 0.0)
+        return linear_to_srgb(np.minimum(x, knee) + room * over / (over + room))
+
+
+def linear_to_srgb(x):
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
+
+
 def fig_to_pil(fig, dpi=200) -> Image.Image:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, facecolor=fig.get_facecolor(), edgecolor="none")
     plt.close(fig)
     buf.seek(0)
     return Image.open(buf).convert("RGBA")
+
+
+def save_animation(frames: list[Image.Image], name: str, fps: int, lossy: dict | None = None):
+    """Writes an animated WebP (lossless apart from slight rounding, or with the `lossy` encoder options), then decodes
+    it and fails if any area drifted from the drawn frames: lossy WebP can leave slow changes out, which once
+    froze the reciprocity patches."""
+    path = OUT / name
+    drawn = np.stack([np.asarray(f.convert("RGB")) for f in frames])
+    options = lossy
+    if not lossy:
+        # Multiples of 3 (at most 1/255 off) compress much better than all 256 levels.
+        frames = [Image.fromarray(f) for f in (np.round(drawn / 3.0) * 3.0).astype(np.uint8)]
+        options = dict(lossless=True, quality=50, method=4)
+    ms = 1000 // fps
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=ms, loop=0, **options)
+
+    worst, k = 0.0, 0
+    with Image.open(path) as im:
+        for i in range(im.n_frames):
+            im.seek(i)
+            shown = np.asarray(im.convert("RGB"), dtype=np.float32)
+            for _ in range(round(im.info["duration"] / ms)):  # equal frames are merged
+                diff = Image.fromarray((shown - drawn[k]).mean(axis=2))
+                worst = max(worst, float(np.abs(np.asarray(diff.reduce(8))).max()))
+                k += 1
+    if k != len(drawn) or worst > 12.0:
+        raise RuntimeError(f"{name}: decoded file differs from the drawn frames ({k} frames, {worst:.1f}/255 in an 8 px block)")
+    print(f"Wrote {name} ({path.stat().st_size // 1024} KB, {frames[0].width}x{frames[0].height}, {len(frames)} frames, "
+          f"largest 8 px block error {worst:.1f}/255)")
 
 
 def style_axes(ax, t):
@@ -303,12 +399,12 @@ def make_spectral_exposure():
         ax1_r.plot(WL, d65 / d65.max(), color=t["fg"], lw=1.2, ls="--", alpha=0.55, label="CIE D65")
         ax1_r.plot(WL, tung / tung.max(), color=t["amber"], lw=1.3, ls=":", alpha=0.8, label="3200 K Planck")
         ax1_r.plot(WL, f11 / f11.max(), color=t["purple"], lw=1.2, alpha=0.7, label="CIE F11 Fluor.")
-        ax1_r.set_ylabel("Normalized Lamp SPD", fontsize=8.5, color=t["muted"])
+        ax1_r.set_ylabel("Normalised Lamp SPD", fontsize=8.5, color=t["muted"])
         ax1_r.set_ylim(0, 1.54)
 
         ax1.set_title("A. Jakob–Hanika Spectral Upsampling & Scene Illuminants", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax1.set_xlabel("Wavelength (nm)", fontsize=9)
-        ax1.set_ylabel("Reconstructed Reflectance", fontsize=9)
+        ax1.set_ylabel(r"Relative Radiance  $R(\lambda)$", fontsize=9)
         ax1.set_xlim(380, 780)
         ax1.set_ylim(0, 1.24)
 
@@ -329,7 +425,7 @@ def make_spectral_exposure():
         ax2.plot(WL, sens_norm[2], color=t["blue"], lw=2.0, label="Blue-sens. layer (top)")
         ax2.plot(WL, sens_norm[1], color=t["green"], lw=2.0, label="Green-sens. layer (mid)")
         ax2.plot(WL, sens_norm[0], color=t["red"], lw=2.0, label="Red-sens. layer (bottom)")
-        ax2.plot(WL, cl_trans, color=t["yellow"], lw=1.8, ls="--", label="Base trans. (Carey Lea <495 nm)")
+        ax2.plot(WL, cl_trans, color=t["yellow"], lw=1.8, ls="--", label="To the base (yellow filter)")
         ax2.plot(WL, w85b, color=t["orange"], lw=1.5, ls=":", label="Wratten 85B on-lens filter")
 
         ax2.set_title("B. Portra 400 Emulsion Sensitivity & Spectral Gates", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
@@ -347,7 +443,7 @@ def make_spectral_exposure():
 
 
 # ---------------------------------------------------------------------------
-# Figure 2: Sensitometry (H&D Curves, Push/Pull) & DIR / Eberhard Edge Effect
+# Figure 2: Sensitometry (H&D Curves, Push/Pull) & DIR Edge Effect
 # ---------------------------------------------------------------------------
 def make_sensitometry_dir():
     portra = load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock")
@@ -357,40 +453,37 @@ def make_sensitometry_dir():
     x_grid = np.linspace(-3.5, 1.2, 400)
     # Portra Green channel PCHIP
     p_hd = PchipInterpolator(portra["hdLogE"][1], portra["hdDensity"][1])
-    y_p = np.clip(p_hd(np.clip(x_grid, portra["hdLogE"][1][0], portra["hdLogE"][1][-1])), 0, None)
+    x_end = portra["hdLogE"][1][-1]
+    end_ev = (x_end - portra["midGrayLogE"]) / math.log10(2.0)
+    y_p = np.clip(p_hd(np.clip(x_grid, portra["hdLogE"][1][0], x_end)), 0, None)
     dmin_p = float(np.min(portra["hdDensity"][1]))
     dspan_p = float(np.max(portra["hdDensity"][1]) - dmin_p)
 
-    # +2 stop push using exact FilmStockLibrary.applyPushPullKinetics formula
+    # +2 stop push: the fit of FilmStockLibrary.applyPushPullKinetics. Its fog (0.014 D here) is left out,
+    # because it does not show with DIR couplers on, the default.
     s_push = 2.0
-    tau = 1.35 ** s_push
-    gamma_scale = 1.0 + 0.14 * s_push
-    shift = 0.22 * s_push
-    fog = 0.018 * (tau - 1.0) * 0.85
-    y_p_shifted = np.maximum(0.0, p_hd(np.clip(x_grid + shift, portra["hdLogE"][1][0], portra["hdLogE"][1][-1])) - dmin_p)
-    y_p_push = dmin_p + fog + (y_p_shifted * gamma_scale) / (1.0 + (gamma_scale - 1.0) * (y_p_shifted / dspan_p) * 0.45)
+    k_gamma, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"let kGamma: Float = isBW \? [\d.]+ : \(isReversal \? [\d.]+ : ([\d.]+)\)")
+    speed, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"let speedShiftLogE: Float = \(isReversal \? [\d.]+ : ([\d.]+)\)")
+    rolloff, = code_floats("Sources/FilmSimCore/FilmStock.swift", r"\(gammaScale - 1\.0\) \* \(dNet0 / dSpan0\) \* ([\d.]+)\)")
+    gamma_scale = 1.0 + k_gamma * s_push
+    y_p_shifted = np.maximum(0.0, p_hd(np.clip(x_grid + speed * s_push, portra["hdLogE"][1][0], x_end)) - dmin_p)
+    y_p_push = dmin_p + (y_p_shifted * gamma_scale) / (1.0 + (gamma_scale - 1.0) * (y_p_shifted / dspan_p) * rolloff)
 
     # Ektachrome E100 Green channel PCHIP
     e_hd = PchipInterpolator(ekta["hdLogE"][1], ekta["hdDensity"][1])
     x_ek = np.linspace(ekta["hdLogE"][1][0], ekta["hdLogE"][1][-1], 300)
     y_ek = e_hd(x_ek)
 
-    # 1D DIR + Eberhard edge simulation using liminal_640t parameters
-    px_per_mm = 1000.0  # 1 um per sample
-    x_um = np.linspace(-180.0, 180.0, 361)  # um
-    # Sharp exposure edge in logE (from shadow -2.3 to highlight -0.9 around midGray -1.69)
-    l_hd = PchipInterpolator(liminal["hdLogE"][1], liminal["hdDensity"][1])
-    dmin_l = float(np.min(liminal["hdDensity"][1]))
-    log_e_step = np.where(x_um >= 0.0, -0.85, -2.35)
-    # Build DIR-precompensated H&D for green channel (uniform total row sum)
+    # 1D DIR edge simulation with liminal_640t's couplers, on the dye amounts of all three layers as in the engine.
+    # The emulsion scatter that softens the exposure itself is left out.
+    x_um = np.linspace(-180.0, 180.0, 361)  # 1 um per sample
+    film = NegativeModel(liminal)
+    log_e_step = np.where(x_um >= 0.0, -0.85, -2.35)  # about 2.8 EV above and 2.2 EV below middle grey
     m_dir = np.array(liminal["dirCouplers"]["matrix"], dtype=np.float64)
-    row_sum = float(np.sum(m_dir[1]))
-    xs_raw = np.linspace(liminal["hdLogE"][1][0], liminal["hdLogE"][1][-1], 256)
-    ys_raw = np.maximum(0.0, l_hd(xs_raw) - dmin_l)
-    u_shift = xs_raw - row_sum * ys_raw
-    # keep strictly increasing
-    keep = np.concatenate(([True], np.diff(u_shift) > 1e-5))
-    hd_precomp = PchipInterpolator(u_shift[keep], ys_raw[keep])
+    # DIR-precompensated curves (FilmStockLibrary.bakeDIRPrecompensatedHD)
+    xs_raw = np.linspace(film.xs[0], film.xs[-1], 256)
+    ys_raw = film.dye_amounts(np.repeat(xs_raw[:, None], 3, axis=1))
+    u_shift = xs_raw[:, None] - ys_raw @ m_dir.T
 
     def gauss_conv_1d(arr, sigma_um):
         rad = int(math.ceil(4.0 * sigma_um))
@@ -400,21 +493,21 @@ def make_sensitometry_dir():
         padded = np.pad(arr, rad, mode="edge")
         return np.convolve(padded, k, mode="valid")
 
-    d0 = np.maximum(0.0, l_hd(log_e_step) - dmin_l)
+    dyes0 = film.dye_amounts(np.repeat(log_e_step[:, None], 3, axis=1))
     sigma_inter = liminal["dirCouplers"]["diffusionSigmaMm"] * 1000.0  # 12 um
     sigma_intra = liminal["dirCouplers"]["intraDiffusionSigmaMm"] * 1000.0  # 38 um
-    w_inter = float(m_dir[1, 0] + m_dir[1, 2])
-    w_intra = float(m_dir[1, 1])
+    m_intra = np.diag(np.diag(m_dir))
+    m_inter = m_dir - m_intra
 
     # 2-step damped fixed-point solver (omega = 1.0, then 0.75) matching FilmPipeline.swift
-    d_cur = d0.copy()
-    for it, omega in enumerate((1.0, 0.75)):
-        d_inter = gauss_conv_1d(d_cur, sigma_inter)
-        d_intra = gauss_conv_1d(d_cur, sigma_intra)
-        inhib = w_inter * d_inter + w_intra * d_intra
-        log_eff = np.clip(log_e_step - inhib, u_shift[keep][0], u_shift[keep][-1])
-        d_new = np.maximum(0.0, hd_precomp(log_eff))
-        d_cur = d_new if omega >= 0.999 else (1.0 - omega) * d_cur + omega * d_new
+    dyes = dyes0.copy()
+    for omega in (1.0, 0.75):
+        d_inter = np.stack([gauss_conv_1d(dyes[:, c], sigma_inter) for c in range(3)], axis=1)
+        d_intra = np.stack([gauss_conv_1d(dyes[:, c], sigma_intra) for c in range(3)], axis=1)
+        inhib = d_inter @ m_inter.T + d_intra @ m_intra.T
+        d_new = np.stack([np.interp(log_e_step - inhib[:, c], u_shift[:, c], ys_raw[:, c]) for c in range(3)], axis=1)
+        dyes = (1.0 - omega) * dyes + omega * d_new
+    d0, d_cur = dyes0[:, 1], dyes[:, 1]  # green-sensitive layer
 
     for theme_name, t in THEMES.items():
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.05), dpi=200)
@@ -424,23 +517,23 @@ def make_sensitometry_dir():
         # Panel A: H&D curves
         style_axes(ax1, t)
         ax1.plot(x_grid, y_p, color=t["orange"], lw=2.3, label="Portra 400 (C-41 negative, normal)")
-        ax1.plot(x_grid, y_p_push, color=t["amber"], lw=1.9, ls="--", label="Portra 400 (+2 push kinetics)")
+        ax1.plot(x_grid, y_p_push, color=t["amber"], lw=1.9, ls="--", label="Portra 400 (+2 push, empirical fit)")
         ax1.plot(x_ek, y_ek, color=t["cyan"], lw=2.2, label="Ektachrome E100 (E-6 reversal)")
 
         # Annotations on Portra curve
         ax1.axvline(portra["midGrayLogE"], color=t["muted"], lw=0.9, ls=":", alpha=0.8)
-        ax1.text(portra["midGrayLogE"] + 0.05, 0.12, "18% gray", color=t["muted"], fontsize=7.5, rotation=90, va="bottom")
+        ax1.text(portra["midGrayLogE"] + 0.05, 0.12, "Portra 18% grey", color=t["muted"], fontsize=7.5, rotation=90, va="bottom")
         ax1.annotate("Toe + $D_{\\min}$\n(base & fog)", xy=(-2.85, dmin_p + 0.04), xytext=(-3.35, 1.05),
                      fontsize=7.6, color=t["fg"],
                      arrowprops=dict(arrowstyle="->", color=t["muted"], lw=0.9))
-        ax1.annotate("Shoulder\n(highlight roll-off)", xy=(0.50, float(p_hd(0.50))), xytext=(-0.05, 1.38),
+        ax1.annotate(f"Published data ends\n(+{end_ev:.1f} EV, no shoulder)", xy=(x_end, float(p_hd(x_end))), xytext=(-0.25, 1.38),
                      fontsize=7.6, color=t["fg"], ha="left",
                      arrowprops=dict(arrowstyle="->", color=t["muted"], lw=0.9))
-        ax1.annotate("Steeper $\\gamma$ + fog rise", xy=(-1.55, float(y_p_push[np.argmin(np.abs(x_grid + 1.55))])),
+        ax1.annotate("Steeper $\\gamma$ + speed gain", xy=(-1.55, float(y_p_push[np.argmin(np.abs(x_grid + 1.55))])),
                      xytext=(-2.95, 2.05), fontsize=7.5, color=t["amber"],
                      arrowprops=dict(arrowstyle="->", color=t["amber"], lw=0.9))
 
-        ax1.set_title("A. PCHIP H&D Curves, Push Kinetics & Reversal Polarity", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.set_title("A. PCHIP H&D Curves, Push Fit & Reversal Polarity", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax1.set_xlabel(r"Log Exposure  ($\log_{10} E$)", fontsize=9)
         ax1.set_ylabel(r"Optical Density  ($D$)", fontsize=9)
         ax1.set_xlim(-3.5, 1.2)
@@ -449,13 +542,13 @@ def make_sensitometry_dir():
                           facecolor=t["bg"], edgecolor=t["border"], labelcolor=t["fg"])
         leg1.get_frame().set_alpha(0.9)
 
-        # Panel B: DIR Eberhard edge effect
+        # Panel B: DIR edge effect
         style_axes(ax2, t)
-        ax2.plot(x_um, d0, color=t["muted"], lw=1.7, ls="--", label="Uninhibited step (no DIR)")
-        ax2.plot(x_um, d_cur, color=t["green"], lw=2.4, label="2-step damped DIR + Eberhard CSF")
+        ax2.plot(x_um, d0, color=t["muted"], lw=1.7, ls="--", label="First pass $d_0$ (H&D curve)")
+        ax2.plot(x_um, d_cur, color=t["green"], lw=2.4, label="After the 2-step damped DIR solver")
         # Shade overshoot / undershoot
         ax2.fill_between(x_um, d0, d_cur, where=(d_cur > d0), color=t["green"], alpha=0.22, label="Edge acutance boost (overshoot)")
-        ax2.fill_between(x_um, d0, d_cur, where=(d_cur < d0), color=t["red"], alpha=0.18, label="Bromide drag (undershoot)")
+        ax2.fill_between(x_um, d0, d_cur, where=(d_cur < d0), color=t["red"], alpha=0.18, label="Inhibitor spillover (undershoot)")
 
         peak_idx = int(np.argmax(d_cur))
         ax2.annotate("Mackie line overshoot\n(less inhibitor from dark side)",
@@ -468,9 +561,9 @@ def make_sensitometry_dir():
                      fontsize=7.5, color=t["red"],
                      arrowprops=dict(arrowstyle="->", color=t["red"], lw=1.0))
 
-        ax2.set_title("B. Chemical DIR Diffusion & Eberhard Edge Effect", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax2.set_title("B. DIR Diffusion & Edge Effect (Liminal 640T, Green Layer)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax2.set_xlabel("Position Across Exposure Edge (µm)", fontsize=9)
-        ax2.set_ylabel("Net Developed Density  (ΔD)", fontsize=9)
+        ax2.set_ylabel("Magenta Dye Density", fontsize=9)
         ax2.set_xlim(-175, 175)
         ax2.set_ylim(-0.05, float(np.max(d_cur)) + 0.34)
         leg2 = ax2.legend(loc="lower right", fontsize=7.3, frameon=True,
@@ -483,7 +576,7 @@ def make_sensitometry_dir():
 
 
 # ---------------------------------------------------------------------------
-# Figure 3: Dye Absorption, Orange Mask, Scanner Filters & Williams-Clapper
+# Figure 3: Dye Absorption, Orange Mask, Scanner Filters & RA-4 Internal Reflection
 # ---------------------------------------------------------------------------
 def make_spectral_readout():
     portra = load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock")
@@ -519,7 +612,7 @@ def make_spectral_readout():
         ax1.fill_between(WL, 0, (apd_g / apd_g.max()) * 0.42, color=t["green"], alpha=0.10)
         ax1.fill_between(WL, 0, (apd_b / apd_b.max()) * 0.42, color=t["blue"], alpha=0.10)
 
-        ax1.set_title("A. Portra 400 Dye Spectra, Orange Mask & Scanner Filters", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.set_title("A. Portra 400 Orange Mask, Estimated Dyes & Scanner Filters", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax1.set_xlabel("Wavelength (nm)", fontsize=9)
         ax1.set_ylabel("Spectral Optical Density", fontsize=9)
         ax1.set_xlim(380, 780)
@@ -528,7 +621,7 @@ def make_spectral_readout():
                           facecolor=t["bg"], edgecolor=t["border"], labelcolor=t["fg"])
         leg1.get_frame().set_alpha(0.92)
 
-        # Panel B: Williams & Clapper (1953) Multiple Internal Reflection Schematic
+        # Panel B: Clapper-Yule-type internal reflection schematic (WilliamsClapperParams in FilmStock.swift)
         ax2.set_facecolor(t["card"])
         for spine in ax2.spines.values():
             spine.set_color(t["border"])
@@ -536,7 +629,7 @@ def make_spectral_readout():
         ax2.set_yticks([])
         ax2.set_xlim(0, 10)
         ax2.set_ylim(0, 6.45)
-        ax2.set_title("B. RA-4 Paper: Williams–Clapper Multiple Internal Reflection", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax2.set_title("B. RA-4 Paper: Clapper–Yule-Type Internal Reflection", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
 
         # Layers
         # Air label top-right, well clear of rays
@@ -545,7 +638,7 @@ def make_spectral_readout():
         gel = patches.Rectangle((0.2, 2.2), 9.6, 2.35, facecolor=t["cyan"], alpha=0.14 if theme_name == "dark" else 0.12, edgecolor="none")
         ax2.add_patch(gel)
         ax2.plot([0.2, 9.8], [4.55, 4.55], color=t["fg"], lw=1.3, alpha=0.8)
-        ax2.text(9.65, 4.18, "Gelatin + CMY Dyes\n($n \\approx 1.53$)\n$T = 10^{-D(\\lambda)}$", fontsize=7.4, color=t["fg"], ha="right", va="top")
+        ax2.text(9.65, 4.18, "Gelatin +\nCMY Dyes\n($n \\approx 1.53$)\n$T = 10^{-D(\\lambda)}$", fontsize=7.4, color=t["fg"], ha="right", va="top")
 
         # Diffuse baryta / RC paper base
         paper = patches.Rectangle((0.2, 1.0), 9.6, 1.2, facecolor=t["fg"], alpha=0.12, edgecolor="none")
@@ -557,33 +650,29 @@ def make_spectral_readout():
             ax2.annotate("", xy=p1, xytext=p0,
                          arrowprops=dict(arrowstyle="-|>", color=col, lw=lw, ls=ls, alpha=alpha, mutation_scale=10.5))
 
-        # Incoming 45 deg light (all rays kept left of x = 6.9 so right-side labels stay clean)
-        arrow((0.85, 5.85), (2.05, 4.55), t["amber"], lw=2.3)
-        ax2.text(0.32, 4.95, "45° light", fontsize=7.5, color=t["amber"], fontweight="bold", ha="left")
+        # Incoming light (all rays kept left of x = 6.9 so right-side labels stay clean)
+        arrow((1.62, 5.95), (2.05, 4.55), t["amber"], lw=2.3)
+        ax2.text(1.50, 5.30, "Viewing\nlight", fontsize=7.5, color=t["amber"], fontweight="bold", ha="right", va="center")
         # First-surface Fresnel reflection r1 = 0.044
-        arrow((2.05, 4.55), (2.75, 5.45), t["muted"], lw=1.4, ls="--", alpha=0.85)
-        ax2.text(2.75, 5.95, "$r_1 = 4.4\\%$\n(Fresnel)", fontsize=7.0, color=t["muted"], ha="center", va="center")
+        arrow((2.05, 4.55), (2.42, 5.75), t["muted"], lw=1.4, ls="--", alpha=0.85)
+        ax2.text(2.55, 5.10, "$r_1 = 4.4\\%$\n(at 0°)", fontsize=7.0, color=t["muted"], ha="left", va="center")
 
         # Refracted ray down through dye (1 - r1) * T
-        arrow((2.05, 4.55), (2.70, 2.2), t["amber"], lw=2.2)
+        arrow((2.05, 4.55), (2.32, 2.2), t["amber"], lw=2.2)
         ax2.text(2.02, 3.28, r"$(1-r_1)\,T$", fontsize=7.4, color=t["amber"], ha="right")
 
-        # Bounce 1 up from paper base -> exits to viewer
-        arrow((2.70, 2.2), (3.55, 4.55), t["orange"], lw=2.0)
-        arrow((3.55, 4.55), (4.05, 5.85), t["orange"], lw=2.0)
-        ax2.text(4.35, 5.80, "To viewer\n$(1-r_2)$", fontsize=7.3, color=t["orange"], ha="left", va="center", fontweight="bold")
+        # The paper base scatters in all directions: steep light leaves to the viewer...
+        arrow((2.32, 2.2), (3.62, 4.55), t["orange"], lw=2.0)
+        arrow((3.62, 4.55), (4.75, 5.80), t["orange"], lw=2.0)
+        ax2.text(4.92, 5.72, "To viewer\n$(1-r_2)$", fontsize=7.3, color=t["orange"], ha="left", va="center", fontweight="bold")
 
-        # Internal TIR bounce r2 = 0.600 back down and up
-        arrow((3.55, 4.55), (4.40, 2.2), t["red"], lw=1.7, alpha=0.9)
-        arrow((4.40, 2.2), (5.25, 4.55), t["red"], lw=1.5, alpha=0.82)
-        arrow((5.25, 4.55), (5.60, 5.65), t["orange"], lw=1.4, alpha=0.75)
-        ax2.text(4.40, 3.88, "$r_2 = 60\\%$\n(TIR)", fontsize=7.1, color=t["red"], ha="center", va="center", fontweight="bold")
-
-        # Second internal bounce (fainter, stays left of x = 6.9)
-        arrow((5.25, 4.55), (5.95, 2.2), t["red"], lw=1.1, alpha=0.52)
-        arrow((5.95, 2.2), (6.55, 4.55), t["red"], lw=1.0, alpha=0.45)
-        arrow((6.55, 4.55), (6.82, 5.45), t["orange"], lw=1.0, alpha=0.45)
-        ax2.text(6.95, 5.05, "…", fontsize=11, color=t["muted"])
+        # ... and oblique light (beyond 41 degrees at n = 1.53) is reflected back for another pass
+        arrow((2.32, 2.2), (4.52, 4.55), t["red"], lw=1.7, alpha=0.9)
+        arrow((4.52, 4.55), (6.72, 2.2), t["red"], lw=1.7, alpha=0.9)
+        ax2.text(4.52, 3.45, "$r_2 = 60\\%$\n(mostly TIR)", fontsize=7.1, color=t["red"], ha="center", va="center", fontweight="bold")
+        arrow((6.72, 2.2), (6.95, 4.55), t["orange"], lw=1.4, alpha=0.75)
+        arrow((6.95, 4.55), (7.15, 5.65), t["orange"], lw=1.4, alpha=0.75)
+        ax2.text(7.30, 5.05, "…", fontsize=11, color=t["muted"])
 
         # Equation footer box
         eq_box = FancyBboxPatch((0.35, 0.14), 9.3, 0.72, boxstyle="round,pad=0.06,rounding_size=0.12",
@@ -640,10 +729,12 @@ def add_glow_spot(canvas_f, xx, yy, p, amp, color_rgb, sigma=16.0, is_dark=True)
 
 
 def make_emulsion_halation_animation():
-    rs, psf_fresnel, r_crit, _ = build_fresnel_psf(radius_mm=0.42, decay=0.50, max_r=1.65)
+    optics = load_json("Sources/FilmSimCore/Profiles/liminal_640t.json")["optics"]
+    s = optics["halationRadiusMm"]
+    d = optics["halationBounceDecay"]
+    halo_share = [100.0 * h / (1.0 + h) for h in optics["halationStrength"]]
+    rs, psf_fresnel, r_crit, _ = build_fresnel_psf(radius_mm=s, decay=d, max_r=1.65)
     # 3-bounce Gaussian comparison (matching FilmPipeline.swift gaussianMultiBounce weights 1, d, d^2)
-    s = 0.42
-    d = 0.50
     w0, w1, w2 = 1.0, d, d * d
     wsum = w0 + w1 + w2
     psf_gauss = (
@@ -675,38 +766,48 @@ def make_emulsion_halation_animation():
         ax1.set_ylim(0, 7.0)
         ax1.set_xticks([])
         ax1.set_yticks([])
-        ax1.set_title("A. Color Film Cross-Section & Fresnel-TIR Halation", fontsize=10.2, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.set_title("A. Colour Film Cross-Section & Fresnel-TIR Halation", fontsize=10.2, fontweight="bold", pad=10, loc="left", color=t["fg"])
 
         layers = [
             (5.55, 6.20, t["blue"], 0.22, r"Blue-Sens. AgX  $\rightarrow$  Yellow Dye"),
-            (5.15, 5.55, t["yellow"], 0.34, "Carey Lea Yellow Filter  (<495 nm blocked)"),
+            (5.15, 5.55, t["yellow"], 0.34, "Yellow Filter  ($D \\approx 2.5$ below 450 nm)"),
             (4.45, 5.15, t["green"], 0.22, r"Green-Sens. AgX  $\rightarrow$  Magenta Dye"),
-            (3.70, 4.45, t["red"], 0.22, r"Red-Sens. AgX  $\rightarrow$  Cyan Dye"),
-            (1.30, 3.70, t["muted"], 0.14, "Cellulose Acetate Base  ($n = 1.49$)"),
+            (3.40, 4.45, t["red"], 0.22, r"Red-Sens. AgX  $\rightarrow$  Cyan Dye"),
+            (1.30, 3.40, t["muted"], 0.14, ""),
         ]
         for y0, y1, col, alpha, label in layers:
             rect = patches.Rectangle((0.15, y0), 9.7, y1 - y0, facecolor=col, alpha=alpha, edgecolor=t["border"], lw=0.7)
             ax1.add_patch(rect)
+            if y0 == 1.30:
+                continue  # the base is labelled between the rays below
             ax1.text(9.65, 0.5 * (y0 + y1), label, fontsize=7.6, color=t["fg"], ha="right", va="center", fontweight="medium")
 
         # Bottom backing interface: split Remjet-free (Air) vs Remjet carbon note
         ax1.plot([0.15, 9.85], [1.30, 1.30], color=t["fg"], lw=1.3, alpha=0.85)
         ax1.text(0.35, 0.72, r"Air interface (remjet-free, $n = 1.00$):  $\theta > \theta_c \approx 42.2^\circ \rightarrow$ 100% Total Internal Reflection",
                  fontsize=7.2, color=t["red"], fontweight="bold", va="center")
-        ax1.text(0.35, 0.30, r"With Remjet carbon backing (e.g. Vision3 500T):  backscatter absorbed $\rightarrow$ minimal halation",
+        ax1.text(0.35, 0.30, r"With Remjet carbon backing (e.g. Vision3 500T):  stray light absorbed $\rightarrow$ minimal halation",
                  fontsize=7.0, color=t["muted"], va="center")
         ax1.text(0.35, 6.62, "Incident light from lens", fontsize=7.8, color=t["amber"], fontweight="bold")
 
         # Draw faint static guide paths kept left of x = 6.6 so right-aligned layer labels stay completely clear
-        blue_pts_data = [(0.95, 6.32), (0.95, 5.85)]
-        green_pts_data = [(1.80, 6.32), (1.80, 4.80)]
-        red_down = [(2.65, 6.32), (2.65, 3.70), (3.70, 1.30)]
-        red_tir1 = [(3.70, 1.30), (4.75, 3.70), (4.88, 4.08)]
-        red_tir2 = [(4.75, 3.70), (5.60, 1.30), (6.45, 3.70), (6.55, 4.02)]
+        blue_pts_data = [(0.45, 6.32), (0.45, 5.85)]
+        green_pts_data = [(0.90, 6.32), (0.90, 4.80)]
+        # Unscattered light meets the back below the critical angle and leaves. Light scattered by the crystals
+        # can travel obliquely enough for total reflection (drawn at 46 degrees, true to scale on the page).
+        scatter = (1.45, 3.95)
+        red_leaves = [scatter, (1.45, 0.98)]
+        slope = 0.928  # horizontal per vertical data unit at 46 degrees in this panel
+        x_top = scatter[0] + slope * (scatter[1] - 3.40)
+        x_back, x_up = x_top + slope * 2.10, x_top + slope * 4.20
+        red_down = [(1.45, 6.32), scatter, (x_back, 1.30)]
+        red_tir1 = [(x_back, 1.30), (x_up, 3.40), (x_up + slope * 0.55, 3.95)]
+        red_tir2 = [(x_up, 3.40), (x_up + slope * 2.10, 1.30), (x_up + slope * 4.20, 3.40)]
 
         for pts, col, ls in [
             (blue_pts_data, t["blue"], "--"),
             (green_pts_data, t["green"], "--"),
+            (red_leaves, t["muted"], "--"),
             (red_down, t["red"], "-"),
             (red_tir1, t["red"], "-"),
             (red_tir2, t["orange"], ":"),
@@ -715,18 +816,20 @@ def make_emulsion_halation_animation():
             ax1.plot(xs, ys, color=col, lw=1.3, ls=ls, alpha=0.38)
 
         # Annotate r_c and TIR cleanly without intersecting rays
-        ax1.annotate("", xy=(4.75, 3.48), xytext=(2.65, 3.48),
+        ax1.plot(*scatter, "o", color=t["red"], ms=4.5)
+        ax1.text(scatter[0] + 0.28, scatter[1] + 0.12, "scattered by crystals", fontsize=7.0, color=t["red"], ha="left", va="center")
+        ax1.annotate("", xy=(x_up, 3.18), xytext=(x_top, 3.18),
                      arrowprops=dict(arrowstyle="<->", color=t["amber"], lw=1.0))
-        ax1.text(3.70, 3.16, r"$r_c = 2d \tan\theta_c$", fontsize=7.5, color=t["amber"], ha="center", fontweight="bold")
-        ax1.annotate(r"TIR ($\theta > 42.2^\circ$)", xy=(3.64, 1.34), xytext=(1.55, 1.72),
-                     fontsize=7.2, color=t["red"], ha="center", fontweight="bold",
-                     arrowprops=dict(arrowstyle="->", color=t["red"], lw=0.9))
+        ax1.text(x_back, 2.86, r"$r_c = 2d \,\tan\theta_c$", fontsize=7.5, color=t["amber"], ha="center", fontweight="bold")
+        ax1.text(x_back, 2.28, r"TIR ($\theta > 42.2^\circ$)", fontsize=7.2, color=t["red"], ha="center", fontweight="bold")
+        ax1.text(x_up + slope * 2.10, 2.72, "Acetate Base\n($n = 1.49$)", fontsize=7.6, color=t["fg"], ha="center", va="center", fontweight="medium")
+        ax1.text(1.60, 1.10, "unscattered light leaves", fontsize=6.6, color=t["muted"], va="center")
 
         # --- Right panel: Radial Halation Flux 2*pi*r*K(r) ---
         style_axes(ax2, t)
         ax2.fill_between(rs, 0, ring_fresnel, color=t["red"], alpha=0.16)
-        ax2.plot(rs, ring_fresnel, color=t["red"], lw=2.2, label="Fresnel-TIR FFT (DePalma & Gasper)")
-        ax2.plot(rs, ring_gauss, color=t["muted"], lw=1.7, ls="--", label="3-Bounce Gaussian approx.")
+        ax2.plot(rs, ring_fresnel, color=t["red"], lw=2.2, label="Fresnel-TIR model (default)")
+        ax2.plot(rs, ring_gauss, color=t["muted"], lw=1.7, ls="--", label="3-bounce Gaussian model")
         ax2.axvline(r_crit, color=t["amber"], lw=1.1, ls=":", alpha=0.9)
         rc_val = float(ring_fresnel[np.argmin(np.abs(rs - r_crit))])
         ax2.annotate(f"TIR ring onset\n$r_c \\approx {r_crit:.2f}$ mm", xy=(r_crit, rc_val),
@@ -734,12 +837,16 @@ def make_emulsion_halation_animation():
                      arrowprops=dict(arrowstyle="->", color=t["amber"], lw=1.0))
         ax2.set_title(r"B. Radial Halation Flux  $2\pi r \cdot \mathrm{PSF}(r)$  (Liminal 640T)", fontsize=10.2, fontweight="bold", pad=10, loc="left", color=t["fg"])
         ax2.set_xlabel("Radial Distance on Film  $r$ (mm)", fontsize=8.8)
-        ax2.set_ylabel("Normalized Radial Flux Density", fontsize=8.8)
+        ax2.set_ylabel("Share of Halo Light per mm", fontsize=8.8)
         ax2.set_xlim(0, 1.65)
         ax2.set_ylim(0, float(np.max(ring_fresnel)) * 1.18)
         leg = ax2.legend(loc="upper right", fontsize=7.3, frameon=True,
                          facecolor=t["bg"], edgecolor=t["border"], labelcolor=t["fg"])
         leg.get_frame().set_alpha(0.9)
+
+        ax2.text(1.60, float(np.max(ring_fresnel)) * 0.80,
+                 "Halo's share of a neutral's exposure\nred {:.0f}%, green {:.0f}%, blue {:.1f}%".format(*halo_share),
+                 fontsize=7.3, color=t["fg"], ha="right", va="center")
 
         # Render static base image and transform data points to pixel coordinates
         fig.canvas.draw()
@@ -817,18 +924,7 @@ def make_emulsion_halation_animation():
 
             frames.append(Image.fromarray((np.clip(arr, 0.0, 1.0) * 255).astype(np.uint8), "RGB"))
 
-        out_path = OUT / f"emulsion_halation_{theme_name}.webp"
-        frames[0].save(
-            out_path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=1000 // fps,
-            loop=0,
-            quality=80,
-            method=5,
-            minimize_size=True,
-        )
-        print(f"Wrote {out_path.name} ({out_path.stat().st_size // 1024} KB, {bw}x{bh}, {len(frames)} frames)")
+        save_animation(frames, f"emulsion_halation_{theme_name}.webp", fps, lossy=dict(quality=80, method=5, kmin=0, kmax=0))
 
 
 # ---------------------------------------------------------------------------
@@ -839,27 +935,40 @@ def make_crystal_development_animation():
     grain = liminal["grain"]
     qs, lut = bake_sublayer_prob_lut(grain["sublayerWeights"], grain["sublayerSpeeds"], res=256)
 
-    # Generate deterministic crystal sites in a 22 um x 22 um patch using fixed RNG
+    # Crystal sites of one layer (green-sensitive) in a 22 um x 22 um patch, at the density the engine uses.
+    # Sites are uniform here; the engine draws them cell by cell from its hash.
     rng = np.random.default_rng(42)
     patch_um = 22.0
-    # Sublayer properties: Fast (large), Mid (medium), Slow (fine)
-    sub_counts = [
-        int(round(grain["crystalsPerSqUm"][0] * patch_um * patch_um * 0.45)),  # ~96 fast
-        int(round(grain["crystalsPerSqUm"][1] * patch_um * patch_um * 0.25)),  # ~155 mid
-        int(round(grain["crystalsPerSqUm"][2] * patch_um * patch_um * 0.18)),  # ~165 slow
-    ]
-    crystals = []  # (x_um, y_um, sublayer, u_dev, r_um, angle)
-    for s_idx, cnt in enumerate(sub_counts):
-        for _ in range(cnt):
-            x = rng.uniform(0.7, patch_um - 0.7)
-            y = rng.uniform(0.7, patch_um - 0.7)
-            u_dev = rng.uniform(0.01, 0.99)
-            z = np.clip(rng.normal(0.0, 1.0), -2.2, 2.2)
-            sig = grain["sizeSpread"]
-            area_mult = math.exp(sig * z - 0.5 * sig * sig)
-            r_cloud = grain["cloudRadiusUm"][s_idx] * math.sqrt(area_mult)
+    margin_um = 7.0  # clouds of crystals outside the patch reach into it
+    film = NegativeModel(liminal)
+    d_span = float(film.dyes[-1, 1])
+    w_sub = np.array(grain["sublayerWeights"])
+    n_sub = np.array(grain["crystalsPerSqUm"]) * grain["channelCrystalScale"][1]
+    k_sub = np.array(grain["cloudRadiusUm"]) * grain["channelRadiusScale"][1]
+    sub_dmax = w_sub * d_span
+    c_pool = grain["couplerPoolRatio"] * sub_dmax
+    sig = grain["sizeSpread"]
+    cloud_area = 2.0 * math.pi * 0.732615  # integral of exp(-r/k) out to 2.6 k, in units of k^2
+
+    def coupler_comp(m, c, eta):
+        """Port of couplerComp in SilverHalide.metal."""
+        if m <= 1e-6:
+            return 1.0
+        alpha = -math.log(1.0 - min(m / c, 0.94))
+        disc = min(2.0 * eta * alpha, 0.72)
+        u = (1.0 - math.sqrt(1.0 - disc)) / eta if disc > 1e-4 else alpha * (1.0 + 0.5 * eta * alpha)
+        return c * u / m
+
+    crystals = []  # (x_um, y_um, sublayer, u_dev, k_um, angle)
+    for s_idx in range(3):
+        for _ in range(rng.poisson(n_sub[s_idx] * (patch_um + 2.0 * margin_um) ** 2)):
+            x, y = rng.uniform(-margin_um, patch_um + margin_um, 2)
+            u_dev = rng.uniform(0.0, 1.0)
+            u_size = np.clip(rng.uniform(0.0, 1.0), 1e-4, 1.0 - 1e-4)
+            z = np.clip(0.55 * math.log(u_size / (1.0 - u_size)), -2.8, 2.8)
+            k_cloud = k_sub[s_idx] * math.sqrt(math.exp(sig * z - 0.5 * sig * sig))
             ang = rng.uniform(0, 2 * math.pi)
-            crystals.append((x, y, s_idx, u_dev, r_cloud, ang))
+            crystals.append((x, y, s_idx, u_dev, k_cloud, ang))
 
     # Compute the threshold q_thresh at which each crystal crosses p_sub(q) >= u_dev
     crystal_records = []
@@ -869,8 +978,8 @@ def make_crystal_development_animation():
         q_th = qs[min(idx, len(qs) - 1)]
         crystal_records.append((x, y, s_idx, q_th, r_cloud, ang))
 
-    fps = 16
-    n_frames = 68  # 4.25s loop
+    fps = 12
+    n_frames = 51  # 4.25s loop
 
     for theme_name, t in THEMES.items():
         is_dark = (theme_name == "dark")
@@ -889,21 +998,23 @@ def make_crystal_development_animation():
         ax1.set_aspect("equal")
         ax1.set_xticks([])
         ax1.set_yticks([])
-        ax1.set_title(r"A. 22 µm Emulsion Patch (AgX $\rightarrow$ Jarvis Dye Clouds)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.set_title("A. 22 µm Patch of One Layer: Crystals to Dye Clouds", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+
+        ax1.set_xlabel("All crystals of the green-sensitive layer, coloured by sublayer", fontsize=8.0, color=t["muted"], labelpad=6)
 
         # Right panel: Sublayer development probabilities from bakeSublayerProbLUT
         style_axes(ax2, t)
-        ax2.plot(qs, lut[:, 0], color=t["amber"], lw=2.3, label="Fast (4.2×, large)")
-        ax2.plot(qs, lut[:, 1], color=t["cyan"], lw=2.3, label="Mid (1.0×, medium)")
-        ax2.plot(qs, lut[:, 2], color=t["purple"], lw=2.3, label="Slow (0.25×, fine)")
+        ax2.plot(qs, lut[:, 0], color=t["amber"], lw=2.3, label=f"Fast ({grain['sublayerSpeeds'][0]:g}×, large)")
+        ax2.plot(qs, lut[:, 1], color=t["cyan"], lw=2.3, label=f"Mid ({grain['sublayerSpeeds'][1]:g}×, medium)")
+        ax2.plot(qs, lut[:, 2], color=t["purple"], lw=2.3, label=f"Slow ({grain['sublayerSpeeds'][2]:g}×, fine)")
         ax2.plot(qs, qs, color=t["muted"], lw=1.2, ls="--", label=r"Sum $\sum w_s p_s = q$")
 
         ax2.text(0.14, 0.87, "Shadows:\nFast coarse\ngrains open", fontsize=7.2, color=t["amber"], ha="center")
-        ax2.text(0.50, 0.22, "Midtones:\nPeak RMS\ngranularity", fontsize=7.2, color=t["cyan"], ha="center")
-        ax2.text(0.87, 0.08, "Highlights:\nSlow fine grains\nfill & smooth", fontsize=7.2, color=t["purple"], ha="center")
+        ax2.text(0.50, 0.22, "Midtones:\nMid crystals\njoin in", fontsize=7.2, color=t["cyan"], ha="center")
+        ax2.text(0.87, 0.08, "Highlights:\nSlow fine grains\nfill the gaps", fontsize=7.2, color=t["purple"], ha="center")
 
         ax2.set_title("B. 4-Photon Poisson Sublayer Probabilities (Liminal 640T)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
-        ax2.set_xlabel(r"Normalized Macro Net Density  $q = D / (D_{\max} - D_{\min})$", fontsize=8.8)
+        ax2.set_xlabel(r"Normalised Macro Net Density  $q = D / (D_{\max} - D_{\min})$", fontsize=8.8)
         ax2.set_ylabel(r"Crystal Development Probability  $p_s(q)$", fontsize=8.8)
         ax2.set_xlim(0.0, 1.0)
         ax2.set_ylim(-0.02, 1.34)
@@ -938,7 +1049,7 @@ def make_crystal_development_animation():
         gy = np.linspace(patch_um, 0.0, ph, dtype=np.float32)
         GXX, GYY = np.meshgrid(gx, gy)
 
-        # Precompute each crystal's pixel-space bounding box & Jarvis exponential cloud stamp!
+        # Precompute each crystal's pixel-space bounding box and exponential cloud stamp
         um_to_px = pw / patch_um
         sub_colors_dark = [
             np.array([0.96, 0.72, 0.25], np.float32),  # Fast: warm amber-yellow
@@ -956,15 +1067,18 @@ def make_crystal_development_animation():
         for x, y, s_idx, q_th, r_cloud, ang in crystal_records:
             cx_px = int(round((x / patch_um) * (pw - 1)))
             cy_px = int(round(((patch_um - y) / patch_um) * (ph - 1)))
-            rad_px = max(3, int(math.ceil(2.5 * r_cloud * um_to_px)))
+            rad_px = int(math.ceil(2.6 * r_cloud * um_to_px))
             x0 = max(0, cx_px - rad_px)
             x1 = min(pw, cx_px + rad_px + 1)
             y0 = max(0, cy_px - rad_px)
             y1 = min(ph, cy_px + rad_px + 1)
+            if x0 >= x1 or y0 >= y1:
+                continue
             dist = np.hypot(GXX[y0:y1, x0:x1] - x, GYY[y0:y1, x0:x1] - y)
-            edge_val = math.exp(-2.5 / 0.78)
-            cloud = np.maximum(0.0, np.exp(-dist / max(r_cloud * 0.78, 0.15)) - edge_val) / (1.0 - edge_val)
-            core = np.exp(-0.5 * (dist / max(0.24 * r_cloud, 0.08)) ** 2).astype(np.float32)
+            # Density of one cloud: its share of the sublayer's D_max, spread as exp(-r/k) out to 2.6 k
+            vol = sub_dmax[s_idx] / n_sub[s_idx] * (r_cloud / k_sub[s_idx]) ** 2
+            cloud = np.where(dist < 2.6 * r_cloud, np.exp(-dist / r_cloud), 0.0) * vol / (cloud_area * r_cloud ** 2)
+            core = np.exp(-0.5 * (dist / max(0.12 * r_cloud, 0.08)) ** 2).astype(np.float32)
             stamps.append((x0, x1, y0, y1, s_idx, q_th, cloud.astype(np.float32), core, cx_px, cy_px))
 
         # Draw static undeveloped crystal hexagons onto a patch base copy
@@ -978,7 +1092,7 @@ def make_crystal_development_animation():
         for x, y, s_idx, q_th, r_cloud, ang in crystal_records:
             cx_px = (x / patch_um) * (pw - 1)
             cy_px = ((patch_um - y) / patch_um) * (ph - 1)
-            r_hex = max(1.6, 0.34 * r_cloud * um_to_px)
+            r_hex = max(1.6, 0.2 * r_cloud * um_to_px)
             verts = [(cx_px + r_hex * math.cos(ang + k * math.pi / 3),
                       cy_px + r_hex * math.sin(ang + k * math.pi / 3)) for k in range(6)]
             udraw.polygon(verts, outline=site_col)
@@ -990,7 +1104,6 @@ def make_crystal_development_animation():
             scale_font = ImageFont.load_default()
 
         frames = []
-        C_pool = 2.2
         for fi in range(n_frames):
             # Smooth sweep q: 0 -> 0.96 -> hold -> reset softly
             phase = fi / n_frames
@@ -1003,28 +1116,30 @@ def make_crystal_development_animation():
 
             # Accumulate per-sublayer dye demand + latent flash
             demand = np.zeros((ph, pw, 3), dtype=np.float32)
+            p_now = [float(np.interp(q_now, qs, lut[:, k])) for k in range(3)]
+            comp = [coupler_comp(sub_dmax[k] * p_now[k], c_pool[k],
+                                 math.exp(sig * sig) / max(n_sub[k] * p_now[k] * 2.0 * cloud_area * k_sub[k] ** 2, 0.25))
+                    for k in range(3)]
             flash_acc = np.zeros((ph, pw), dtype=np.float32)
             for x0, x1, y0, y1, s_idx, q_th, cloud, core, cx_px, cy_px in stamps:
                 if q_now >= q_th:
                     grow = min(1.0, (q_now - q_th) / 0.08)
-                    demand[y0:y1, x0:x1, s_idx] += cloud * (0.58 * grow)
+                    demand[y0:y1, x0:x1, s_idx] += cloud * (comp[s_idx] * grow)
                     # Brief latent-image amber flash right when threshold crosses
                     if q_now - q_th < 0.09 and phase < 0.78:
                         f_amp = math.sin(math.pi * (q_now - q_th) / 0.09)
                         flash_acc[y0:y1, x0:x1] += core * f_amp
 
             # Apply finite coupler-pool saturation C * (1 - exp(-D/C))
-            sat = C_pool * (1.0 - np.exp(-demand / C_pool))
-            patch = patch_bg.copy()
-            for s_idx in range(3):
-                a = np.clip(sat[..., s_idx:s_idx + 1] * 0.42, 0.0, 0.85)
-                if is_dark:
-                    patch = np.clip(patch + sub_cols[s_idx][None, None, :] * a, 0.0, 1.0)
-                else:
-                    patch = patch * (1.0 - a * 0.78) + sub_cols[s_idx][None, None, :] * (a * 0.78)
+            sat = c_pool * (1.0 - np.exp(-demand / c_pool))
+            # Hue from the sublayers' shares, strength proportional to the dye density
+            total = sat.sum(axis=2, keepdims=True)
+            hue = sat @ np.stack(sub_cols) / np.maximum(total, 1e-6)
+            a = np.clip(total / (1.25 * d_span), 0.0, 1.0).astype(np.float32)
+            patch = patch_bg * (1.0 - a) + hue.astype(np.float32) * a
 
             # Latent silver speck flash
-            fa = np.clip(flash_acc[..., None], 0.0, 1.0)
+            fa = np.clip(flash_acc[..., None], 0.0, 1.0) * 0.6
             if is_dark:
                 patch = np.clip(patch + t["glow_rgb"][None, None, :] * fa * 0.95, 0.0, 1.0)
             else:
@@ -1065,67 +1180,32 @@ def make_crystal_development_animation():
 
             frames.append(frame_img)
 
-        out_path = OUT / f"crystal_development_{theme_name}.webp"
-        frames[0].save(
-            out_path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=1000 // fps,
-            loop=0,
-            quality=78,
-            method=5,
-            minimize_size=True,
-        )
-        print(f"Wrote {out_path.name} ({out_path.stat().st_size // 1024} KB, {bw}x{bh}, {len(frames)} frames)")
+        save_animation(frames, f"crystal_development_{theme_name}.webp", fps,
+                       lossy=dict(quality=65, method=6, kmin=1, kmax=3))  # full frames often, so nothing goes stale
 
 
 # ---------------------------------------------------------------------------
-# Animation 3: Clipped Single-Frame RAW vs GPU Bayer / HDR Highlight Headroom
+# Animation 3: Clipped Single-Frame RAW vs Bracket / Float HDR Highlight Headroom
 # ---------------------------------------------------------------------------
-def linear_to_srgb(x):
-    x = np.clip(x, 0.0, 1.0)
-    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055)
-
-
 def make_highlight_headroom_animation():
-    """Animated comparison of clipped single-frame RAW vs unclipped HDR / GPU Bayer
-    entering Portra 400's actual PCHIP H&D shoulder (with warm tungsten specular light)."""
-    portra = load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock")
-    mid_log_e = float(portra["midGrayLogE"])
-    hd = [PchipInterpolator(portra["hdLogE"][c], portra["hdDensity"][c]) for c in range(3)]
-    dmin = [float(np.min(portra["hdDensity"][c])) for c in range(3)]
-    lo_x = [float(portra["hdLogE"][c][0]) for c in range(3)]
-    hi_x = [float(portra["hdLogE"][c][-1]) for c in range(3)]
+    """Clipped single-frame RAW against unclipped bracket or float HDR input, through Portra 400's curves and
+    today's scanner. The RGB values stand for the exposures of the three layers (no spectra, halation or DIR)."""
+    film = NegativeModel(load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock"))
+    mid_log_e = film.mid
+    end_ev = (film.x_end - mid_log_e) / math.log10(2.0)
+    # A flat scan (`--contrast 0.5`) for both strips: at 1.0 the scanner shows nearly all of these highlights white.
+    scan_contrast = 0.5
 
     def eval_net_d(log_e, ch):
-        return np.maximum(0.0, hd[ch](np.clip(log_e, lo_x[ch], hi_x[ch])) - dmin[ch])
-
-    # Midtone gamma & mid-gray net density for realistic scanner positive inversion
-    mid_d = np.array([float(eval_net_d(mid_log_e, c)) for c in range(3)])
-    gamma = np.array([
-        float((eval_net_d(mid_log_e + 0.30103, c) - eval_net_d(mid_log_e - 0.30103, c)) / 0.60206)
-        for c in range(3)
-    ])
-
-    def film_scan_rgb(lin_rgb):
-        """Pass linear exposure RGB (0.18 = mid-gray) through Portra 400 H&D + scanner ceiling."""
-        e_rel = np.maximum(lin_rgb / 0.18, 1e-6)
-        log_e = np.log10(e_rel) + mid_log_e
-        out = np.zeros_like(lin_rgb)
-        for c in range(3):
-            d = eval_net_d(log_e[..., c], c)
-            stops = (d - mid_d[c]) / max(gamma[c], 0.25)
-            val = 0.18 * np.power(10.0, np.clip(stops, -4.0, 3.0))
-            out[..., c] = val / (1.0 + np.maximum(val - 0.85, 0.0) * 0.22)
-        return linear_to_srgb(np.clip(out, 0.0, 1.0))
+        return film.net_density(np.repeat(np.asarray(log_e, dtype=np.float64)[..., None], 3, axis=-1))[..., ch]
 
     # Warm golden-hour highlight ratio (R strongest -> clips first in camera sensor!)
     warm_chroma = np.array([1.00, 0.54, 0.22], dtype=np.float64)
     ev_curve = np.linspace(-2.0, 8.0, 360)
     x_log = mid_log_e + ev_curve * math.log10(2.0)
 
-    fps = 16
-    n_frames = 64  # 4.0s loop
+    fps = 12
+    n_frames = 48  # 4.0s loop
 
     for theme_name, t in THEMES.items():
         is_dark = (theme_name == "dark")
@@ -1143,12 +1223,12 @@ def make_highlight_headroom_animation():
         ax1.set_ylim(0, 6.2)
         ax1.set_xticks([])
         ax1.set_yticks([])
-        ax1.set_title("A. Specular Highlight Roll-Off (Portra 400 Shoulder)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
-        ax1.text(0.35, 5.72, "Hard-Clipped RAW  (--highlights clip)", fontsize=7.6, color=t["red"], fontweight="bold", va="center")
-        ax1.text(0.35, 2.88, "GPU Bayer / Bracket HDR  (unclipped radiance)", fontsize=7.6, color=t["green"], fontweight="bold", va="center")
-        ax1.text(0.35, 0.24, "Same warm specular source sweeping +0 to +6.5 EV above middle gray", fontsize=7.1, color=t["muted"])
+        ax1.set_title("A. Specular Highlight on Portra 400 (Flat Scan)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.text(0.35, 5.72, "Clipped RAW  (--highlights clip)", fontsize=7.6, color=t["red"], fontweight="bold", va="center")
+        ax1.text(0.35, 2.88, "Bracket or Float HDR  (unclipped radiance)", fontsize=7.6, color=t["green"], fontweight="bold", va="center")
+        ax1.text(0.35, 0.24, "Same warm light, red peak +0.5 to +6.5 EV above middle grey, --contrast 0.5", fontsize=7.1, color=t["muted"])
 
-        # Right panel: Portra 400 H&D shoulder with sensor clip wall & horizontal clamped plateau
+        # Right panel: Portra 400 H&D curves with sensor clip wall & horizontal clamped plateau
         style_axes(ax2, t)
         d_r_curve = eval_net_d(x_log, 0)
         d_g_curve = eval_net_d(x_log, 1)
@@ -1156,21 +1236,21 @@ def make_highlight_headroom_animation():
         clip_ev = math.log2(1.0 / 0.18)  # +2.47 EV above 18% gray
         d_clip_val = float(eval_net_d(mid_log_e + clip_ev * math.log10(2.0), 0))
 
-        ax2.plot(ev_curve, d_r_curve, color=t["red"], lw=2.2, label="Red layer (HDR shoulder)")
+        ax2.plot(ev_curve, d_r_curve, color=t["red"], lw=2.2, label="Red layer")
         ax2.plot(ev_curve, d_g_curve, color=t["green"], lw=1.6, alpha=0.85, label="Green layer")
         ax2.plot(ev_curve, d_b_curve, color=t["blue"], lw=1.6, alpha=0.85, label="Blue layer")
         # Show the flat clamped Red density plateau when RAW clips at +2.5 EV
         ev_post = ev_curve[ev_curve >= clip_ev]
-        ax2.plot(ev_post, np.full_like(ev_post, d_clip_val), color=t["red"], lw=1.8, ls="--", alpha=0.85, label="Clipped RAW ceiling (flat)")
+        ax2.plot(ev_post, np.full_like(ev_post, d_clip_val), color=t["red"], lw=1.8, ls="--", alpha=0.85, label="Clipped RAW ceiling (red)")
 
         ax2.axvline(clip_ev, color=t["red"], lw=1.1, ls=":", alpha=0.8)
         ax2.axvspan(clip_ev, 8.0, color=t["red"], alpha=0.06)
         ax2.text(clip_ev + 0.15, 0.14, "RAW clip\n(+2.5 EV)", fontsize=7.2, color=t["red"], fontweight="bold", va="bottom")
-        ax2.text(5.8, 2.52,
-                 "True shoulder\nroll-off", fontsize=7.2, color=t["green"], fontweight="bold", ha="center", va="bottom")
+        ax2.axvline(end_ev, color=t["muted"], lw=1.1, ls=":", alpha=0.8)
+        ax2.text(end_ev + 0.12, 0.14, f"Data ends\n(+{end_ev:.1f} EV)", fontsize=7.2, color=t["muted"], fontweight="bold", va="bottom")
 
-        ax2.set_title("B. Operating Point on Portra 400 H&D Shoulder", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
-        ax2.set_xlabel("Scene Radiance Relative to 18% Middle Gray (EV)", fontsize=8.7)
+        ax2.set_title("B. Operating Point on the Portra 400 H&D Curves", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax2.set_xlabel("Scene Radiance Relative to 18% Middle Grey (EV)", fontsize=8.7)
         ax2.set_ylabel("Net Film Optical Density (ΔD)", fontsize=8.7)
         ax2.set_xlim(-2.0, 8.0)
         ax2.set_ylim(0.0, 3.05)
@@ -1212,7 +1292,7 @@ def make_highlight_headroom_animation():
             ramp = np.power(2.0, -2.0 + 2.0 * (u / 0.64))
             cx, cy = 0.83, 0.0
             rad = np.hypot((u - cx) * (w_s / h_s), v - cy)
-            orb = 0.05 + 2.4 * np.exp(-0.5 * (rad / 0.25) ** 2)
+            orb = 0.05 + 0.95 * np.exp(-0.5 * (rad / 0.25) ** 2)
             blend = 1.0 / (1.0 + np.exp(-(u - 0.66) / 0.015))
             return (1.0 - blend) * ramp + blend * orb, u, blend
 
@@ -1226,30 +1306,11 @@ def make_highlight_headroom_animation():
             hud_font = ImageFont.load_default()
             tag_font = hud_font
 
-        # Filmic highlight tone-compression so HDR retains smooth warm golden-cream roll-off
-        # while sensor-clipped RAW clearly breaks into a harsh yellow ring + flat white plateau.
         def film_scan_highlight_view(lin_rgb, clip_sensor):
             if clip_sensor:
                 lin_rgb = np.minimum(lin_rgb, 1.0)
-            e_rel = np.maximum(lin_rgb / 0.18, 1e-6)
-            log_e = np.log10(e_rel) + mid_log_e
-            out = np.zeros_like(lin_rgb)
-            for c in range(3):
-                d = eval_net_d(log_e[..., c], c)
-                # Normalized optical print/scan response compressing the 6-stop shoulder into [0, 1]
-                stops = (d - mid_d[c]) / max(gamma[c], 0.25)
-                val = 0.18 * np.power(10.0, np.clip(stops, -4.0, 4.0))
-                # Soft optical print shoulder roll-off (like 2383 / RA-4) so +6 EV stays distinguishable
-                out[..., c] = val / (1.0 + 0.55 * val)
-            if clip_sensor:
-                # Visually highlight the hard flat-white digital clip ceiling when all channels hit 1.0
-                clipped_r = lin_rgb[..., 0] >= 0.999
-                clipped_g = lin_rgb[..., 1] >= 0.999
-                # Hard digital clipping pulls RGB abruptly toward flat harsh white/yellow
-                out[..., 0] = np.where(clipped_r, np.maximum(out[..., 0], 0.94), out[..., 0])
-                out[..., 1] = np.where(clipped_g, np.maximum(out[..., 1], 0.94), out[..., 1])
-                out[..., 2] = np.where(clipped_r & clipped_g & (lin_rgb[..., 2] >= 0.999), 0.97, out[..., 2])
-            return linear_to_srgb(np.clip(out * 1.15, 0.0, 1.0))
+            log_e = np.log10(np.maximum(lin_rgb / 0.18, 1e-6)) + mid_log_e
+            return film.scan_srgb(log_e, scan_contrast)
 
         base_rgb = base_img.convert("RGB")
         frames = []
@@ -1295,7 +1356,7 @@ def make_highlight_headroom_animation():
             draw.rounded_rectangle([px1 - bw_pill, py0, px1, py0 + bh_pill], radius=4, fill=pill_bg, outline=border_c)
             draw.text((px1 - bw_pill + 7, py0 + 3), badge, font=hud_font, fill=pill_fg)
 
-            # Right panel: plot moving markers on Red channel (HDR glides into shoulder; Clipped stays flat on dashed ceiling!)
+            # Right panel: plot moving markers on Red channel (Clipped stays flat on dashed ceiling)
             ev_hdr_r = min(7.7, ev_peak)
             d_hdr_r = float(eval_net_d(mid_log_e + ev_hdr_r * math.log10(2.0), 0))
             d_clip_r = d_clip_val if ev_hdr_r > clip_ev else d_hdr_r
@@ -1315,53 +1376,29 @@ def make_highlight_headroom_animation():
             draw.ellipse([p_clip[0] - r_dot, p_clip[1] - r_dot, p_clip[0] + r_dot, p_clip[1] + r_dot],
                          fill=col_clip, outline=outline_c, width=2)
             if ev_hdr_r > clip_ev + 0.55:
-                draw.text((p_hdr[0] - 12, p_hdr[1] - 20), "HDR", font=tag_font, fill=col_hdr)
-                draw.text((p_clip[0] - 22, p_clip[1] + 9), "Clamped", font=tag_font, fill=col_clip)
+                draw.text((p_hdr[0] - 34, p_hdr[1] - 26), "HDR", font=tag_font, fill=col_hdr)
+                draw.text((p_clip[0] - 22, p_clip[1] + 9), "Clipped", font=tag_font, fill=col_clip)
 
             frames.append(frame)
 
-        out_path = OUT / f"highlight_headroom_{theme_name}.webp"
-        frames[0].save(
-            out_path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=1000 // fps,
-            loop=0,
-            quality=82,
-            method=5,
-            minimize_size=True,
-        )
-        print(f"Wrote {out_path.name} ({out_path.stat().st_size // 1024} KB, {bw}x{bh}, {len(frames)} frames)")
+        save_animation(frames, f"highlight_headroom_{theme_name}.webp", fps)
 
 
 # ---------------------------------------------------------------------------
-# Animation 4: Kron-Halm Reciprocity Failure (1/125 s -> 60 s)
+# Animation 4: Power-Law Reciprocity Failure (1/125 s -> 60 s)
 # ---------------------------------------------------------------------------
 def make_reciprocity_animation():
-    """Animated comparison of Kron-Halm low-intensity reciprocity failure across shutter time
-    using Latent's exact color-negative exponents [0.18, 0.14, 0.21] and alpha = 0.35."""
-    portra = load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock")
-    mid_log_e = float(portra["midGrayLogE"])
-    hd = [PchipInterpolator(portra["hdLogE"][c], portra["hdDensity"][c]) for c in range(3)]
-    dmin = [float(np.min(portra["hdDensity"][c])) for c in range(3)]
-    lo_x = [float(portra["hdLogE"][c][0]) for c in range(3)]
-    hi_x = [float(portra["hdLogE"][c][-1]) for c in range(3)]
-
-    def eval_net_d(log_e, ch):
-        return np.maximum(0.0, hd[ch](np.clip(log_e, lo_x[ch], hi_x[ch])) - dmin[ch])
-
-    mid_d = np.array([float(eval_net_d(mid_log_e, c)) for c in range(3)])
-    gamma = np.array([
-        float((eval_net_d(mid_log_e + 0.30103, c) - eval_net_d(mid_log_e - 0.30103, c)) / 0.60206)
-        for c in range(3)
-    ])
-
-    onset = 0.5
-    exps = np.array([0.18, 0.14, 0.21], dtype=np.float64)
-    alpha = 0.35
+    """Power-law reciprocity failure across shutter time with Latent's colour-negative defaults."""
+    film = NegativeModel(load_json("Packs/KodakStarterPack/Stocks/portra_400.latentstock"))
+    mid_log_e = film.mid
+    onset, *exps, alpha = code_floats(
+        "Sources/FilmSimCore/FilmStock.swift",
+        r"case \.colorNegative:\s*(?://[^\n]*\s*)?return ReciprocityProfile\(\s*onsetSeconds: ([\d.]+),"
+        r"\s*lowIntensityExponents: \[([^\]]+)\].*?intensityCoupling: ([\d.]+)")
+    exps = np.array(exps)
 
     def rlf_loss_stops(ev_arr, shutter_s):
-        """Exact port of FilmMacro.metal applyReciprocity, returned in EV stops lost (positive)."""
+        """Port of applyReciprocity in FilmMacro.metal, returned in EV stops lost (positive)."""
         if shutter_s <= onset:
             return np.zeros((len(ev_arr), 3), dtype=np.float64)
         low_time_log = math.log10(shutter_s / onset)
@@ -1375,8 +1412,8 @@ def make_reciprocity_animation():
     ev_steps = np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float64)
     ev_curve = np.linspace(-3.5, 3.5, 200)
 
-    fps = 16
-    n_frames = 64  # 4.0s loop
+    fps = 12
+    n_frames = 48  # 4.0s loop
 
     for theme_name, t in THEMES.items():
         is_dark = (theme_name == "dark")
@@ -1393,21 +1430,21 @@ def make_reciprocity_animation():
         ax1.set_ylim(0, 6.2)
         ax1.set_xticks([])
         ax1.set_yticks([])
-        ax1.set_title("A. Neutral 7-Stop Wedge: Reference vs. Long Exposure", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
-        ax1.text(0.35, 5.70, "Reference Exposure  (1/125 s — zero reciprocity loss)", fontsize=7.6, color=t["muted"], fontweight="bold", va="center")
-        ax1.text(0.35, 3.04, "Kron–Halm Reciprocity  (shadow loss + green/cyan shift)", fontsize=7.5, color=t["cyan"], fontweight="bold", va="center")
+        ax1.set_title("A. Neutral 7-Step Wedge: Reference vs. Long Exposure", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
+        ax1.text(0.35, 5.70, "Reference Exposure  (1/125 s, no reciprocity loss)", fontsize=7.6, color=t["muted"], fontweight="bold", va="center")
+        ax1.text(0.35, 3.04, "Power-Law Reciprocity Failure  (darker, shifted to green)", fontsize=7.5, color=t["cyan"], fontweight="bold", va="center")
 
-        # Label the 7 stops below the bottom wedge
+        # Label the 7 steps below the bottom wedge
         for idx, ev in enumerate(ev_steps):
             cx = 0.35 + (idx + 0.5) * (9.30 / len(ev_steps))
             lbl = "0 EV" if ev == 0 else f"{ev:+.0f}"
             ax1.text(cx, 0.42, lbl, fontsize=7.2, color=t["muted"], ha="center")
-        ax1.text(5.0, 0.08, r"Scene Tone (Shadows $\rightarrow$ Middle Gray $\rightarrow$ Highlights)", fontsize=7.3, color=t["muted"], ha="center")
+        ax1.text(5.0, 0.08, r"Scene Tone (Shadows $\rightarrow$ Middle Grey $\rightarrow$ Highlights)", fontsize=7.3, color=t["muted"], ha="center")
 
         # Right panel: live loss curves in stops vs scene tone
         style_axes(ax2, t)
         ax2.set_title("B. Per-Channel Exposure Loss  (ΔEV vs. Scene Tone)", fontsize=10, fontweight="bold", pad=10, loc="left", color=t["fg"])
-        ax2.set_xlabel("Scene Tone Relative to 18% Middle Gray (EV)", fontsize=8.7)
+        ax2.set_xlabel("Scene Tone Relative to 18% Middle Grey (EV)", fontsize=8.7)
         ax2.set_ylabel("Effective Exposure Lost (EV stops)", fontsize=8.7)
         ax2.set_xlim(-3.5, 3.5)
         ax2.set_ylim(0.0, 2.35)
@@ -1416,12 +1453,12 @@ def make_reciprocity_animation():
         ax2.plot(ev_curve, loss_60[:, 2], color=t["blue"], lw=1.0, ls=":", alpha=0.35)
         ax2.plot(ev_curve, loss_60[:, 0], color=t["red"], lw=1.0, ls=":", alpha=0.35)
         ax2.plot(ev_curve, loss_60[:, 1], color=t["green"], lw=1.0, ls=":", alpha=0.35)
-        ax2.text(-3.35, float(loss_60[0, 2]) + 0.06, "60 s max envelope", fontsize=7.0, color=t["muted"])
+        ax2.text(-3.35, float(loss_60[0, 2]) + 0.06, "60 s (dotted)", fontsize=7.0, color=t["muted"])
 
         # Legend entries (fake handles matching live drawn lines)
-        ax2.plot([], [], color=t["blue"], lw=2.3, label="Blue layer  ($p_B = 0.21$ — most loss)")
-        ax2.plot([], [], color=t["red"], lw=2.3, label="Red layer   ($p_R = 0.18$)")
-        ax2.plot([], [], color=t["green"], lw=2.3, label="Green layer ($p_G = 0.14$ — least loss)")
+        ax2.plot([], [], color=t["blue"], lw=2.3, label=f"Blue layer  ($p_B = {exps[2]:g}$, most loss)")
+        ax2.plot([], [], color=t["red"], lw=2.3, label=f"Red layer   ($p_R = {exps[0]:g}$)")
+        ax2.plot([], [], color=t["green"], lw=2.3, label=f"Green layer ($p_G = {exps[1]:g}$, least loss)")
         leg = ax2.legend(loc="upper right", fontsize=7.1, frameon=True,
                          facecolor=t["bg"], edgecolor=t["border"], labelcolor=t["fg"])
         leg.get_frame().set_alpha(0.92)
@@ -1452,15 +1489,7 @@ def make_reciprocity_animation():
         ax2_box = box_px(ax2, -3.5, 0.0, 3.5, 2.35)
 
         def patch_rgb_for_ev(ev_val, loss_ev_rgb):
-            out = np.zeros(3)
-            for c in range(3):
-                log_e = mid_log_e + (ev_val - loss_ev_rgb[c]) * math.log10(2.0)
-                d = float(eval_net_d(log_e, c))
-                stops = (d - mid_d[c]) / max(gamma[c], 0.25)
-                val = 0.18 * (10.0 ** max(-4.0, min(3.0, stops)))
-                val = val / (1.0 + max(val - 0.85, 0.0) * 0.22)
-                out[c] = val
-            srgb = linear_to_srgb(np.clip(out, 0.0, 1.0))
+            srgb = film.scan_srgb(mid_log_e + (ev_val - loss_ev_rgb) * math.log10(2.0))
             return tuple(int(round(v * 255)) for v in srgb)
 
         try:
@@ -1545,18 +1574,7 @@ def make_reciprocity_animation():
 
             frames.append(frame)
 
-        out_path = OUT / f"reciprocity_failure_{theme_name}.webp"
-        frames[0].save(
-            out_path,
-            save_all=True,
-            append_images=frames[1:],
-            duration=1000 // fps,
-            loop=0,
-            quality=82,
-            method=5,
-            minimize_size=True,
-        )
-        print(f"Wrote {out_path.name} ({out_path.stat().st_size // 1024} KB, {bw}x{bh}, {len(frames)} frames)")
+        save_animation(frames, f"reciprocity_failure_{theme_name}.webp", fps)
 
 
 if __name__ == "__main__":

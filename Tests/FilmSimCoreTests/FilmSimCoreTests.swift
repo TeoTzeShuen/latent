@@ -926,6 +926,21 @@ import Testing
     #expect(coreOnly.availableStockIDs.contains("trix_400"))
     #expect(coreOnly.availablePrintPaperIDs.contains("kodak_2383"))
     #expect(coreOnly.availablePrintPaperIDs.contains("ra4_endura"))
+    #expect(coreOnly.loadWarnings.isEmpty)
+}
+
+/// Liminal 640T and the starter pack are derived from spectral_film_lut, whose MIT licence asks for its notice in every copy (H13, M51).
+@Test func upstreamLicenceTravelsWithTheData() throws {
+    let name = "LICENSE-spectral_film_lut"
+    let inApp = try #require(Bundle.module.url(forResource: name, withExtension: "txt", subdirectory: "Profiles"))
+    let inPack = starterPackURL().appendingPathComponent("\(name).txt")
+    for url in [inApp, inPack] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text.contains("Copyright (c) 2026 Jan Lohse"))
+        #expect(text.contains("The above copyright notice and this permission notice shall be included"))
+    }
+    #expect(Bundle.module.url(forResource: "LICENSE-colour-science", withExtension: "txt", subdirectory: "Profiles") != nil)
+    #expect(try makeStarterPackAddons().stock(id: "liminal_640t").description?.contains("spectral_film_lut") == true)
 }
 
 @Test func profileValidationRejectsMalformedStocksAndPapers() throws {

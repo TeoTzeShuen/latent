@@ -1,6 +1,6 @@
 # Crop & Tilt: Spec
 
-Status: **implemented 2026-12-21, not committed** (see §10). Tilt means rotation; flip / mirror stays out.
+Status: **implemented 2026-12-21** (`8c26a1d`, fixes in `af0aa12`; see §10). Tilt means rotation; flip / mirror stays out.
 Builds on `light-table-grid.md`, `liquid-glass.md` and `catalog-phase3.md`.
 
 Mockup: open `crop/mockups/crop.html` in a browser (`#crop`, `#horizon`, `#done` start in that state). It is clickable and uses the
@@ -59,7 +59,7 @@ Done when you can level a tilted sea horizon with one line, crop to 65:24, expor
 
 **Tilt:** slider −45° to +45° in 0.1° steps and an editable number field. Positive is clockwise. ⟲ 90° and ⟳ 90° turn the photo and carry
 the crop content with it, and also turn a fixed ratio.
-- Tilting shrinks the box just enough to stay inside the photo. Tilting back restores the size it had, because the size is always worked out
+- Tilting shrinks the box just enough to stay inside the photo. Tilting back restores the size it had, until the crop is applied and opened again, because the size is always worked out
   from the last box set by hand (`base` in §5), not from the previous step.
 
 **Finishing**
@@ -150,7 +150,7 @@ background, so the shader needs that check after the mapping as well. The zoom p
 Applying a crop resets zoom to fit.
 
 **Files and thumbnails.** One new compute pass, `FilmPipeline.cropped(_ texture:, crop:) -> MTLTexture`, in a new `Shaders/CropResample.metal`:
-- `angle == 0`: exact pixel copy, including quarter turns.
+- `angle == 0`: exact pixel copy, including quarter turns. On export this copy runs on the CPU (`FilmPipeline.copied`), which halves the peak memory.
 - Otherwise **Lanczos-3** in linear light. For per-pixel noise the calculated contrast kept, averaged over all positions, is 89%, against
   81% for Catmull-Rom and 67% for bilinear. Real grain spans several pixels and should lose less. Clamp results to ≥ 0 and sample positions
   to the photo's edge.
@@ -230,7 +230,8 @@ Implemented by a Sonnet agent in two stages (C0–C1, then C2–C4), reviewed an
 - **Corrected in review:** typed custom ratios swapped their numbers after the first field; a portrait custom ratio was shown reversed after reopening or undo;
   Level across ±45° animated the long way round; the session measured on the rounded preview, which cost a pixel of output height.
 - **Measured (release build):** rotate drag 2.1 ms from event to drawn frame on average, 2.9 ms at most; angled 42 MP TIFF16 export from a finished develop 1.28 s,
-  uncropped 0.57 s; the crop pass itself 31–42 ms. Exporting again after only a crop change doesn't develop again.
+  uncropped 0.57 s; the crop pass itself 31–42 ms. Exporting again after only a crop change doesn't develop again. Since `af0aa12` an untilted export is copied on the CPU with half the peak memory; a tilted one still
+  peaks at about 2.5 GB for 42 MP.
 - **Differs from the draft:** `R` isn't shown as a menu shortcut (the key monitor handles it, so it stays out of text fields); the panel note says that grain and halation don't
   change with the crop; the horizon line doesn't follow the photo if the window is resized while it is showing.
 - **Not tried by hand:** VoiceOver, cursors, the look over a very bright photo, dragging the horizon line as a whole (unit-tested), Export and paste started mid-crop, and

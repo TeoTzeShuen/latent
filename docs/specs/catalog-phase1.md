@@ -1,6 +1,6 @@
 # Catalog — Phase 1 Spec: persistent Light Table + per-frame edits
 
-Status: approved for implementation (2026-12-20).
+Status: implemented 2026-12-20 (`bc39e52`). The catalog file has since changed: `light-table-grid.md` §8.
 Scope: Phase 1 only. History/undo (Phase 2) and thumbnails/relink/copy-paste settings (Phase 3) are **out of scope** — do not build them.
 
 ## 1. Goal
@@ -27,6 +27,7 @@ the image exactly — **do not persist developed images or `isDeveloped`.**
 - Directory: `~/Library/Application Support/Latent/Catalog/` (per-machine, not synced).
   Override with env var `LATENT_CATALOG_DIR` (same pattern as `LATENT_ADDONS_DIR` in `AddonLibrary`).
 - Files:
+  Since schema 2 they are `catalog-v2.json` and `catalog-v2.bak.json`; the old `catalog.json` is only read. `catalog.json` below means the current file.
   - `catalog.json` — the catalog.
   - `catalog.bak.json` — copy of the last good `catalog.json`, refreshed once per launch after a successful load.
   - `catalog.corrupt-<yyyyMMdd-HHmmss>.json` — a catalog that failed to decode, moved aside (never deleted, never overwritten).
@@ -98,10 +99,12 @@ public struct CatalogStore: Sendable {
 
 | State | Result |
 |---|---|
-| No `catalog.json` (fresh install) | `.empty`, `warning == nil`. Do **not** create files. |
+| No `catalog.json`, `.bak` decodes | the backup's catalog; warning says the file was missing and was restored from backup. |
+| Neither exists (fresh install) | the old schema 1 catalog if there is one, else `.empty`; `warning == nil`. Do **not** create files. |
+| Written by a newer Latent | what can be read, read-only: nothing is saved. Warning says so. |
 | `catalog.json` decodes | that catalog; then copy it to `catalog.bak.json` (replace). `warning == nil`. |
 | `catalog.json` fails to decode, `.bak` decodes | move bad file to `catalog.corrupt-<ts>.json`; return the backup's catalog; warning says the catalog was restored from backup and names the moved-aside file. |
-| Both fail / no `.bak` | move bad file aside as above; return `.empty`; warning names the moved-aside file. |
+| Both fail / no `.bak` | move bad file aside as above; return the old schema 1 catalog if there is one, else `.empty`; warning names the moved-aside file. |
 
 - Moving the bad file aside means the next `save` can never overwrite the user's only copy.
 - Frames whose `edit.settings.validate()` throws: set that frame's `edit = nil` and mention it in the warning. Do not drop the frame.
@@ -140,7 +143,7 @@ Add the fields needed to round-trip to `CatalogFrame`: `addedAt: Date`, `fileRef
   - Sets `isApplyingFrameEdit = true` (new private flag) for the duration.
   - Sets `decodeMode` / `highlightMode` **without** triggering their `didSet` reload (guard the `didSet` bodies with `!isApplyingFrameEdit`). The subsequent frame load in `selectFrame` already reads `decodeMode`/`highlightMode`.
   - Calls `assignParameters(from: edit.settings)` with `suppressParameterRender = true`.
-  - If the edit's stock / print paper / LUT is not installed: apply the same fallback coercion `reloadAddons` does (extract that coercion into `private func coerceMissingAddons() -> Bool` and reuse it in both places), and set `statusNotice` to e.g. "Frame uses stock 'x', which is not installed — showing <fallback>. Saved settings are kept until you edit this frame." **The frame's stored `edit` is not modified by this.**
+  - If the edit's stock / print paper / LUT is not installed: apply the same fallback coercion `reloadAddons` does (extract that coercion into `private func coerceMissingAddons() -> Bool` and reuse it in both places), and set `statusNotice` to e.g. "Frame uses stock 'x', which is not installed — showing \<fallback>. Saved settings are kept until you edit this frame." **The frame's stored `edit` is not modified by this.**
   - Does not call `onParameterChanged()` (the frame load renders with the new options).
 
 ### 5.3 When the active frame's edit is written

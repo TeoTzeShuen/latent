@@ -327,7 +327,7 @@ public enum Spectral {
     /// Physical spectral transmittance from scene entry through the emulsion stack to the film base
     /// (driving optical halation reflection back into the emulsion).
     /// - Color negative: models the Carey Lea colloidal silver yellow filter below the top blue layer
-    ///   (absorbing >99% of light below ~495 nm so blue LEDs cannot produce spurious red halation)
+    ///   (density 2.5 at short wavelengths and half that at 492 nm, a model choice, so blue LEDs cannot produce spurious red halation)
     ///   plus depth-dependent green/red emulsion transmission.
     /// - Monochrome negative: single panchromatic AgBr layer with no Carey Lea yellow filter and
     ///   natural Rayleigh-weighted transmission across visible wavelengths.
@@ -337,7 +337,7 @@ public enum Spectral {
             let wl = Double(SpectralTables.minWavelengthNm) + Double(i) * Double(SpectralTables.stepWavelengthNm)
             switch kind {
             case .colorNegative, .colorReversal:
-                // Carey Lea yellow filter optical density (~2.5 below 470 nm, sharp transition near 492 nm).
+                // Carey Lea yellow filter optical density (~2.5 below 450 nm, 1.25 at 492 nm).
                 let dCareyLea = 2.5 / (1.0 + exp((wl - 492.0) / 11.0))
                 let tCareyLea = pow(10.0, -dCareyLea)
                 // Longer red wavelengths penetrate deepest through the multi-layer stack to the base.
@@ -363,7 +363,7 @@ public enum Spectral {
         return SIMD3<Float>(Float(x), Float(y), Float(z))
     }
 
-    /// Exact 3x3 Bradford (Lam 1985 / ICC v4) chromatic adaptation matrix mapping CIE XYZ
+    /// Linearised 3x3 Bradford (ICC.1 Annex E) chromatic adaptation matrix mapping CIE XYZ
     /// from `sourceWhite` to `destinationWhite` (row-major 9-element array).
     public static func bradfordAdaptationMatrix(
         from sourceWhite: SIMD3<Float>,
@@ -439,12 +439,12 @@ public enum Spectral {
         [SpectralTables.statusARed, SpectralTables.statusAGreen, SpectralTables.statusABlue]
     }
 
-    /// SMPTE ST 2065-3 ACES Printing Density (APD) spectral sensitivities [R, G, B] (normalized to sum == 1).
+    /// SMPTE ST 2065-2 Academy Printing Density (APD) spectral sensitivities [R, G, B] (normalized to sum == 1).
     public static func smpteAPDFilters() -> [[Float]] {
         [SpectralTables.smpteAPDRed, SpectralTables.smpteAPDGreen, SpectralTables.smpteAPDBlue]
     }
 
-    /// Callier Q-factor effective specular density for metallic silver B&W emulsions:
+    /// Effective specular density of metallic silver B&W emulsions (Callier effect), with a simple factor that grows with density:
     /// `D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)]` with `Q_max = 1.55`, `D_0 = 0.45`.
     /// At `specularity = 0` (diffused), returns `d` unchanged.
     @inline(__always)
@@ -453,7 +453,7 @@ public enum Spectral {
         return d * (1.0 + s * 0.55 * (d / (d + 0.45)))
     }
 
-    /// SMPTE ST 2065-3 Table 4 Channel-Dependent Density (CDD) to Channel-Independent Density (CID) matrix.
+    /// Channel-Dependent Density (CDD) to Channel-Independent Density (CID) matrix of the Academy's ADX-to-ACES transform.
     public static let adxCDDToCIDMatrix: [Float] = [
         0.75573, 0.22197,  0.02230,
         0.05901, 0.96928, -0.02829,
@@ -485,7 +485,7 @@ public enum Spectral {
         )
     }
 
-    /// Evaluates Williams & Clapper (1953) reflective integral densitometer densities for a reflective paper.
+    /// Evaluates integral densitometer densities of a reflective paper, with the internal reflection formula of `WilliamsClapperParams`.
     public static func measureWilliamsClapperDensity(
         baseDensity: [Float],
         dyeDensity: [[Float]],

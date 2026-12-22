@@ -212,10 +212,10 @@ func oneStopEqualsTwiceTheLight(stock: String) throws {
 /// negative on the scanner (film RGB, whatever the working space) and `slide` for E100 on the light table, in linear sRGB
 /// with what is outside sRGB cut to 0. Both were measured, and are the same from and in all three spaces.
 private let patches: [(name: String, sRGB: SIMD3<Float>, scanned: SIMD3<Float>, slide: SIMD3<Float>)] = [
-    ("red", SIMD3(0.40, 0.04, 0.03), SIMD3(0.372, 0.068, 0.051), SIMD3(0.406, 0.014, 0.003)),
-    ("green", SIMD3(0.05, 0.30, 0.06), SIMD3(0.076, 0.183, 0.064), SIMD3(0, 0.167, 0.037)),
-    ("blue", SIMD3(0.04, 0.07, 0.40), SIMD3(0.049, 0.126, 0.393), SIMD3(0, 0.032, 0.281)),
-    ("yellow", SIMD3(0.45, 0.32, 0.03), SIMD3(0.361, 0.240, 0.056), SIMD3(0.513, 0.363, 0))
+    ("red", SIMD3(0.40, 0.04, 0.03), SIMD3(0.423, 0.057, 0.048), SIMD3(0.406, 0.014, 0.003)),
+    ("green", SIMD3(0.05, 0.30, 0.06), SIMD3(0.069, 0.236, 0.064), SIMD3(0, 0.167, 0.037)),
+    ("blue", SIMD3(0.04, 0.07, 0.40), SIMD3(0.046, 0.124, 0.424), SIMD3(0, 0.032, 0.281)),
+    ("yellow", SIMD3(0.45, 0.32, 0.03), SIMD3(0.364, 0.273, 0.053), SIMD3(0.513, 0.363, 0))
 ]
 
 /// ColorSync's conversion, so the app's own matrices are not used to check themselves.

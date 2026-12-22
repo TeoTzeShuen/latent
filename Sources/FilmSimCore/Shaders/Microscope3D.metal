@@ -432,7 +432,7 @@ fragment float4 m3d_crystal_frag(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Instanced 3D Jarvis Dye-Cloud Volumetric Billboards
+// 5. Instanced 3D Dye-Cloud Volumetric Billboards
 // ---------------------------------------------------------------------------
 struct CloudVSOut {
     float4 clipPos [[position]];

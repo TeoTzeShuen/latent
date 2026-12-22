@@ -24,7 +24,7 @@ public struct RenderOptions: Sendable, Equatable {
     /// Optical print viewing illuminant Kelvin; `nil` uses the print paper's `viewingKelvin`.
     public var viewingKelvin: Float?
     public var halationScale: Float
-    /// Halation optical model (`.fresnelFFT` exact DePalma-Gasper Fresnel-TIR 2D Metal FFT or `.gaussianMultiBounce`).
+    /// Halation optical model (`.fresnelFFT` Fresnel-TIR 2D Metal FFT or `.gaussianMultiBounce`).
     public var halationModel: HalationModel
     /// Optional EXIF field-angle chief-ray tilt shifting corner halation rings radially outward (default false).
     public var chiefRayTilt: Bool
@@ -32,9 +32,9 @@ public struct RenderOptions: Sendable, Equatable {
     public var enableDIR: Bool
     /// Macro developer exhaustion / stand-development highlight compensation in [0, 1] (0 = off / byte-identical).
     public var developerExhaustion: Float
-    /// Exposure time in seconds for Kron–Halm reciprocity failure (`nil` = use RAW EXIF shutter; bypassed for normal daylight speeds).
+    /// Exposure time in seconds for power-law reciprocity failure (`nil` = use RAW EXIF shutter; bypassed for normal daylight speeds).
     public var shutterSeconds: Float?
-    /// Kinetic push/pull development stops in `-2.0...3.0` (0.0 = normal / byte-identical; couples contrast, speed, fog, and grain radius).
+    /// Push/pull development stops in `-2.0...3.0` (0.0 = normal / byte-identical; couples contrast, speed, fog, and grain radius).
     public var pushPullStops: Float
     /// Virtual scanner / densitometer spectral filter standard (ISO 5-3 Status M default, SMPTE APD, ADX16, or legacy Gaussian).
     public var scannerProfile: ScannerProfile
@@ -49,7 +49,7 @@ public struct RenderOptions: Sendable, Equatable {
     public var scanContrast: Float
     public var grainMode: GrainMode
     public var grainScale: Float
-    /// Optional post-grain micro-DIR grain suppression (Jarvis 1997) in `0...1` (0.0 = off / byte-identical).
+    /// Optional post-grain micro-DIR grain suppression (a smoothing step, not a published model) in `0...1` (0.0 = off / byte-identical).
     public var microDirStrength: Float
     public var seed: UInt32
 
@@ -864,7 +864,7 @@ public final class FilmPipeline: @unchecked Sendable {
         let rawScale = options.grainScale.isFinite ? options.grainScale : 1.0
         let pushPull = clampFloat(options.pushPullStops, -2.0, 3.0, fallback: 0.0)
         let devTimeRatio: Float = abs(pushPull) > 1e-4 ? powf(1.35, pushPull) : 1.0
-        // Coupled kinetic grain growth: dye-cloud / silver-clump radius grows as r ~ tau^0.28 and RMS as tau^0.22.
+        // Grain growth with development time: dye-cloud / silver-clump radius grows as r ~ tau^0.28 and RMS as tau^0.22.
         let radiusMult: Float = abs(pushPull) > 1e-4 ? powf(devTimeRatio, 0.28) : 1.0
         let rmsPushMult: Float = abs(pushPull) > 1e-4 ? powf(devTimeRatio, 0.22) : 1.0
         let effScale = max(rawScale * rmsPushMult, 0.05)
@@ -1280,7 +1280,7 @@ public final class FilmPipeline: @unchecked Sendable {
                 )
             }
             if let rg = wcRg {
-                // Reflective Williams-Clapper path: .x = bare paper R_g(lambda), .yzw = 2*log2(10)*dye_CMY(lambda).
+                // Reflective path (Clapper-Yule-type internal reflection): .x = bare paper R_g(lambda), .yzw = 2*log2(10)*dye_CMY(lambda).
                 let twoLog2 = 2.0 * FilmPipeline.log2Of10
                 printBaseDye[i] = SIMD4<Float>(
                     rg[i],
@@ -1306,7 +1306,7 @@ public final class FilmPipeline: @unchecked Sendable {
         }
 
         // Anchor scanner & print enlarger calibration to normal (N = 0) development so push/pull processing
-        // genuinely lifts contrast, speed, and base fog rather than being auto-cancelled by the scanner.
+        // changes contrast and speed rather than being auto-cancelled by the scanner.
         let midNetD = SIMD3<Float>(
             max(0.0, normalRawHD.sample(channel: 0, logE: stock.midGrayLogE) - normalRawHD.dMin[0]),
             isBW != 0 ? 0.0 : max(0.0, normalRawHD.sample(channel: 1, logE: stock.midGrayLogE) - normalRawHD.dMin[1]),
@@ -1595,7 +1595,7 @@ public final class FilmPipeline: @unchecked Sendable {
         }
         dispatch2D(encoder: enc, pso: spectralExposePSO, width: w, height: h)
 
-        // Pass 2: Per-channel Frieser (1960) Two-Component Turbidity MTF + Multi-Octave Halation
+        // Pass 2: Per-channel Turbidity MTF (core + flare Gaussians) + Multi-Octave Halation
         let mtfCoreTex = encodeSeparableBlurRGB(encoder: enc, src: expRawTex, tmp: scratchTexA, dst: scratchTexB, sigmaPx: mtfCoreSigmaPx, width: w, height: h)
         var extraFullTex: MTLTexture? = nil
         var mtfFlareTex: MTLTexture = dummyHaloTex
@@ -1810,7 +1810,7 @@ public final class FilmPipeline: @unchecked Sendable {
 
         var densityTex: MTLTexture = expRawTex
         if runChemicalSolver {
-            // Initial uninhibited density d0 in scratchTexA.
+            // First density d0 from the datasheet curve (neutral inhibition included) in scratchTexA.
             enc.setComputePipelineState(hdInitialPSO)
             enc.setTexture(expOpticsTex, index: 0)
             enc.setTexture(scratchTexA, index: 1)
@@ -2053,7 +2053,7 @@ public final class FilmPipeline: @unchecked Sendable {
     }
 
     /// Builds the 1D radial Fresnel Total-Internal-Reflection + Beer–Lambert + emulsion Mie-scatter PSF LUT
-    /// (DePalma & Gasper 1972) on `[0, maxRadiusPx]` and computes the exact discrete 2D normalization factor
+    /// on `[0, maxRadiusPx]` and computes the discrete 2D normalization factor
     /// so `sum_{dx,dy} K(hypot(dx,dy)) * psfNorm == 1.0` identically.
     public static func buildFresnelHalationPSF(
         radiusPx: Float,
@@ -2065,6 +2065,7 @@ public final class FilmPipeline: @unchecked Sendable {
         let rMax = max(Double(maxRadiusPx), rChar * 2.0)
         let nBase = 1.49
         // Critical TIR onset radius r_c = 2*d*tan(theta_c) ≈ 0.54 * halationRadiusMm (0.227 mm for 0.42 mm stock).
+        // The radius is a free number per stock, so `baseDepth` is an effective fit parameter and not the real base thickness.
         let rCrit = 0.54 * rChar
         let baseDepth = 0.5 * rCrit * sqrt(nBase * nBase - 1.0)
         let muAbs = 0.14 / rChar
@@ -2159,7 +2160,7 @@ public final class FilmPipeline: @unchecked Sendable {
         return v
     }
 
-    /// Convolves the per-layer base light (`spectral_expose`) with the exact 2D Fresnel-TIR halation PSF
+    /// Convolves the per-layer base light (`spectral_expose`) with the 2D Fresnel-TIR halation PSF
     /// at quarter-res (or 8x if needed to stay within 2048-pt threadgroup SRAM) via 3-pass pure Metal FFT.
     private func encodeFresnelFFTHalation(
         encoder: MTLComputeCommandEncoder,
@@ -2343,7 +2344,7 @@ public final class FilmPipeline: @unchecked Sendable {
         return (0...radius).map { k in SIMD4<Float>(wR[k], wG[k], wB[k], wG[k]) }
     }
 
-    /// Per-channel [R, G, B] separable Gaussian blur for Frieser emulsion turbidity MTF.
+    /// Per-channel [R, G, B] separable Gaussian blur for emulsion turbidity MTF.
     /// Delegates to scalar blur whenever all 3 channel sigmas match.
     private func encodeSeparableBlurRGB(
         encoder: MTLComputeCommandEncoder,

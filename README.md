@@ -9,7 +9,7 @@
 
 ![Remjet-free halation: Digital RAW vs Vision3 500T vs Liminal 640T](docs/images/spread_halation.jpg)
 
-*Rendered at +1.5 EV with Highlights set to GPU Bayer HDR (`--highlights gpu-bayer`). The app's default, Reconstruct, recovers less highlight light, so halation is weaker.*
+*Rendered at +1.5 EV with Highlights set to GPU Bayer HDR (`--highlights gpu-bayer`). The app's default, Reconstruct, looks nearly the same here; with Clip, halation is weaker.*
 
 ## Architecture
 
@@ -33,7 +33,7 @@ One Portra 400 negative read out three ways: a neutral densitometric scan, an op
 ![Scanner vs Vision 2383 vs RA-4 Endura](docs/images/spread_print.jpg)
 
 ### Grain
-Grain is built from simulated silver-halide crystals, not an overlay. The Grain Microscope shows the same crystal field down to sub-micron scale: dye clouds in colour stocks, metallic silver grains in black and white.
+Grain is built from simulated silver-halide crystals, not an overlay. The app's Develop and export simulate every crystal, as does `--grain-mode crystal`; the CLI's default, `fast`, draws from the same crystal statistics instead. The Grain Microscope shows the same crystal field down to sub-micron scale: dye clouds in colour stocks, metallic silver grains in black and white.
 
 ![Crystal grain at full frame, 100% crop, and under the Grain Microscope](docs/images/spread_grain.jpg)
 
@@ -41,7 +41,7 @@ Grain is built from simulated silver-halide crystals, not an overlay. The Grain 
 
 ## Built-in Stock & Add-on Packs
 
-Latent ships cleanly with **1 original built-in film stock** (`liminal_640t`, a clean-room remjet-removed tungsten stock) and supports drop-in community add-ons for unlimited additional stocks, print papers, 3D LUTs, and darkroom recipes.
+Latent ships with **1 built-in film stock**, `liminal_640t`: an invented tungsten film without remjet, derived from the Kodak Vision3 500T data in [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) (see [Licence and data sources](#licence-and-data-sources)). Drop-in add-ons bring more stocks, print papers, 3D LUTs, and darkroom recipes.
 
 ### Supported Add-on Formats
 
@@ -50,7 +50,7 @@ Latent ships cleanly with **1 original built-in film stock** (`liminal_640t`, a 
 | **Film Stock** | `.latentstock` / `.json` | Full 81-band spectral sensitivity, H&D curves, dye spectra, optics/halation, DIR couplers, and grain profile |
 | **Print Paper** | `.latentpaper` / `.json` | Optical enlarger print paper sensitivity, H&D curves, and dye absorption spectra (e.g., Kodak 2383, RA-4 Endura, Fuji Crystal Archive) |
 | **3D Print / Scanner LUT** | `.cube` | Standard Adobe/DaVinci 3D LUT (`2³–65³`) applied on top of Latent's physical scanner readout on GPU |
-| **Darkroom Recipe** | `.latentrecipe` | Shareable preset saving the stock, readout, and all render settings (exposure, WB/illuminant, filters, halation, DIR, reciprocity, push/pull, scanner, grain, seed, …) |
+| **Darkroom Recipe** | `.latentrecipe` | Shareable preset saving the stock, readout, and film settings (exposure, scene light, filters, halation, DIR, reciprocity, push/pull, scanner, grain, seed, …), but not the RAW white balance, highlight mode, or crop |
 
 ### Installing Packs
 
@@ -63,7 +63,7 @@ Importing a stock, paper or recipe again replaces the installed one with the sam
 
 ### Generating Additional MIT Packs
 
-[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into validated drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy):
+[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy). It checks every profile against the app's main limits before writing. For 24 of the 35 color negatives upstream has no separate dye curves, so their dyes are estimated from the published neutral and D-min curves, as upstream does; each of those profiles says so in its description. Each pack includes the upstream licence text:
 
 ```bash
 # Generate all 4 MIT packs into Packs/Generated/
@@ -78,11 +78,13 @@ python3 scripts/generate_packs.py --list
 ## Prerequisites
 
 - macOS 26+ on Apple Silicon (M1 or later)
-- Swift 6+ (Xcode Command Line Tools — **full Xcode is not required**; Metal shaders compile at runtime via `MTLCompilerService` and cache with `MTLBinaryArchive`)
+- Swift 6.2+ (Xcode Command Line Tools — **full Xcode is not required**; Metal shaders compile at runtime via `MTLCompilerService` and cache with `MTLBinaryArchive`)
 - `libraw` & `pkg-config`:
   ```bash
   brew install libraw pkg-config
   ```
+
+  The packaged app also uses Homebrew's `libraw` and `little-cms2` (installed with `libraw`). It won't start on a Mac without them, and has to be packaged again after an upgrade that changes the library version.
 
 ## The App
 
@@ -94,11 +96,13 @@ In the Darkroom, `R` crops and tilts the photo (ratios, 90° turns, or drag a li
 ## Quick Start
 
 ```bash
+git clone https://github.com/TeoTzeShuen/latent.git && cd latent
+
 # Build & run all unit tests
 swift test
 
 # Build & package the native macOS app (zero Xcode required)
-./scripts/bundle-app.sh
+./scripts/bundle-app.sh            # add --install to also copy it to /Applications
 open dist/Latent.app
 
 # Inspect Metal GPU capabilities & installed stocks/papers/LUTs
@@ -114,7 +118,7 @@ swift run filmsim-cli render photo.dng -o out/print.tiff \
   --addons-dir Packs/KodakStarterPack \
   --stock vision3_500t --readout print2383 --grain-mode crystal
 
-# Recover highlight headroom: GPU Bayer reconstruction, or merge an exposure bracket
+# Recover highlight headroom: GPU Bayer reconstruction, or merge an exposure bracket (use a tripod: frames aren't aligned)
 swift run filmsim-cli render photo.dng -o out/hdr.tiff --highlights gpu-bayer
 swift run filmsim-cli merge under.dng normal.dng over.dng -o out/merged.tiff
 
@@ -128,7 +132,7 @@ Run `swift run filmsim-cli --help` for the full list.
 
 | Option | What it does |
 | :--- | :--- |
-| `--readout scanner\|print2383\|print_ra4\|lut:<id>\|negative` | Scan the negative, print it optically, apply a `.cube` LUT, or view the raw negative |
+| `--readout scanner\|print2383\|print_ra4\|lut:<id>\|negative` | Scan the negative, print it optically (`print2383` and `print_ra4` need the Kodak Starter Pack), apply a `.cube` LUT, or view the raw negative |
 | `--scanner status_m\|apd\|adx16\|gaussian` | Virtual scanner spectral response |
 | `--decode-wb camera\|auto\|ambient` | RAW white balance; `ambient` keeps the real light color for the film to react to |
 | `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode (default: `reconstruct`, like the app) |
@@ -140,4 +144,8 @@ Run `swift run filmsim-cli --help` for the full list.
 | `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format |
 | `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags |
 
-E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render as a projected slide, with no negative inversion.
+E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render as a projected slide, with no negative inversion. Printed on paper (`print2383`, `print_ra4`), they come out as a negative, because both papers are made for negatives.
+
+## Licence and Data Sources
+
+Latent is under the [MIT License](LICENSE). Liminal 640T and most of the Kodak Starter Pack are derived from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) (MIT License, Copyright (c) 2026 Jan Lohse), whose licence text is in [LICENSE-spectral_film_lut.txt](Sources/FilmSimCore/Profiles/LICENSE-spectral_film_lut.txt) and in each pack. The lamp spectra match those in [`colour-science`](https://github.com/colour-science/colour) ([BSD licence](Sources/FilmSimCore/Profiles/LICENSE-colour-science.txt)). What comes from where: [built-in data](Sources/FilmSimCore/Profiles/ATTRIBUTION.md), [Kodak Starter Pack](Packs/KodakStarterPack/ATTRIBUTION.md).

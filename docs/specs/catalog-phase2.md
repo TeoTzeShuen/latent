@@ -1,6 +1,6 @@
 # Catalog — Phase 2 Spec: per-frame edit history + undo/redo
 
-Status: approved for implementation (2026-12-20). Builds on Phase 1 (`docs/specs/catalog-phase1.md`, implemented and hand-tested).
+Status: implemented 2026-12-20 (`6907e5d`). Builds on Phase 1 (`docs/specs/catalog-phase1.md`, implemented and hand-tested).
 Out of scope (Phase 3): thumbnails, Locate…/relink, Copy/Paste Settings, Reset to Defaults, named snapshots. Do not build them.
 
 ## 1. Goal

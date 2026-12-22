@@ -1,6 +1,6 @@
 # Proxy cache + batch preview generation — Spec
 
-Status: approved for implementation (2026-12-21). Builds on the catalog work (Phases 1–3, `docs/specs/catalog-phase{1,2,3}.md`,
+Status: implemented 2026-12-21 (`cb2158c`). Builds on the catalog work (Phases 1–3, `docs/specs/catalog-phase{1,2,3}.md`,
 commits `bc39e52`, `6907e5d`, `a9fad71`).
 
 ## 1. Goal
@@ -162,9 +162,11 @@ banner as "Decoding full-resolution RAW…" (progress 0, cancel button still wor
 
 ### 6.5 Triggers
 
+Superseded by `light-table-grid.md` §6: there is no alert, previews build in the background, and the menu item is "Build Missing Previews".
+
 - `importFiles` / Finder "Open With": if **2 or more** new RAW frames were added (not counting re-imports of existing frames or
   bracket merges), after the import show an `NSAlert`: message "Generate previews for N photos?", informative text "Latent decodes
-  each RAW once to build its thumbnail and editing preview. The last <capacity> stay in memory so they open instantly.", buttons
+  each RAW once to build its thumbnail and editing preview. The last \<capacity> stay in memory so they open instantly.", buttons
   **Generate Previews** (default) and **Later**. Generate → `generatePreviews(for: newFrameIDs)`.
 - Menu (`CommandMenu("Darkroom")` in `LatentApp.swift`): "Generate Missing Previews" → all online, non-chart frames without a
   thumbnail; disabled while a batch runs or when there are none.

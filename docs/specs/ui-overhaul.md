@@ -25,7 +25,7 @@ between machines through Syncthing only; regenerate them with `filmsim-cli rende
   property wrappers. UI state (collapsed sections, sidebar visibility, strip visibility, hint shown) lives on
   `DarkroomViewModel` (`@Observable`), persisted through `UserDefaults` where it should survive relaunch. Try any new
   property wrapper in a CLT build before relying on it.
-- **Deployment target stays macOS 15.** Native toolbars and sidebars get the system glass on macOS 26+ by themselves. Any
+- **Deployment target stays macOS 15** (26 since `liquid-glass.md`). Native toolbars and sidebars get the system glass on macOS 26+ by themselves. Any
   explicit glass API (`glassEffect` etc.) goes behind `#available(macOS 26, *)` with a material fallback.
 - **No behaviour changes** outside what a phase names: every menu command, shortcut, context menu, drag-and-drop target, undo
   step and catalog write must work as before. Rendering code (`FilmSimCore`, `RenderWorker`) is untouched except in Phase 3

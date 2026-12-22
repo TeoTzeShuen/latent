@@ -15,4 +15,11 @@ Optional add-on pack containing 4 classic film stocks and 2 optical print papers
 
 - **Drag & drop** this entire `KodakStarterPack` folder (or individual `.latentstock` / `.latentpaper` files) directly onto the **Latent** window, or
 - Use **File → Import Add-on…** (`⇧⌘I`) in Latent, or
-- Copy `Stocks/*` and `Papers/*` into `~/Library/Application Support/Latent/Addons/` and click **Reload** in the Film Stock panel.
+- Copy the contents of `Stocks/` into `~/Library/Application Support/Latent/Addons/Stocks/` and the contents of `Papers/` into `~/Library/Application Support/Latent/Addons/Papers/`, then choose **Reload Add-ons** from the **…** menu in the Darkroom toolbar.
+
+## Data and Licence
+
+See [ATTRIBUTION.md](ATTRIBUTION.md) for where the curves come from, and keep it and [LICENSE-spectral_film_lut.txt](LICENSE-spectral_film_lut.txt) with the pack when you share it. Two things to know:
+
+- Portra 400's dye curves are estimated from its datasheet's neutral and D-min curves, and its exposure curves have no highlight shoulder.
+- Ektachrome E100 uses curves written for Latent, not Kodak's datasheet curves.

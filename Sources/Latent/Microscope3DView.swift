@@ -560,7 +560,7 @@ final class Microscope3DNSView: NSView {
         if data.isBW {
             specs = [
                 LayerSpec(text: " Gelatin + AgX Emulsion ", y: 0.5 * (layout.redMinY + layout.redMaxY), tint: NSColor(red: 0.88, green: 0.90, blue: 0.94, alpha: 1)),
-                LayerSpec(text: " Celluloid Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.72, green: 0.76, blue: 0.84, alpha: 1)),
+                LayerSpec(text: " Film Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.72, green: 0.76, blue: 0.84, alpha: 1)),
                 LayerSpec(text: " Anti-Halation Coat ", y: 0.5 * (layout.backMinY + layout.backMaxY), tint: NSColor(red: 0.65, green: 0.65, blue: 0.68, alpha: 1))
             ]
         } else {
@@ -581,7 +581,7 @@ final class Microscope3DNSView: NSView {
                 LayerSpec(text: " Yellow Filter ", y: 0.5 * (layout.yFilterMinY + layout.yFilterMaxY), tint: NSColor(red: 1.0, green: 0.86, blue: 0.30, alpha: 1)),
                 LayerSpec(text: " Green-Sens → Magenta ", y: 0.5 * (layout.greenMinY + layout.greenMaxY), tint: NSColor(red: 0.46, green: 0.94, blue: 0.56, alpha: 1)),
                 LayerSpec(text: " Red-Sens → Cyan Dye ", y: 0.5 * (layout.redMinY + layout.redMaxY), tint: NSColor(red: 1.0, green: 0.46, blue: 0.40, alpha: 1)),
-                LayerSpec(text: " Celluloid Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.82, green: 0.74, blue: 0.66, alpha: 1)),
+                LayerSpec(text: " Film Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.82, green: 0.74, blue: 0.66, alpha: 1)),
                 LayerSpec(text: backTitle, y: 0.5 * (layout.backMinY + layout.backMaxY), tint: backTint)
             ]
         }
