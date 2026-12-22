@@ -31,8 +31,8 @@ public enum RawLoader {
     /// preserving unbounded `> 1.0` linear headroom and extracted camera metadata.
     ///
     /// `halfSize` opts into LibRaw's `half_size` mode (each 2x2 Bayer block averaged into one pixel, no demosaic,
-    /// a quarter of the pixels) for fast proxy/thumbnail decodes. It has no effect on float HDR inputs
-    /// (EXR/TIFF, floating-point DNG) or `highlightMode == .gpuBayer`, which always decode at full resolution.
+    /// a quarter of the pixels) for fast proxy/thumbnail decodes. It has no effect on EXR/TIFF, files without a colour
+    /// mosaic (linear DNG) or `highlightMode == .gpuBayer`, which always decode at full resolution.
     public static func load(
         url: URL,
         colorSpace: WorkingColorSpace = .linearDisplayP3,
@@ -91,6 +91,8 @@ public enum RawLoader {
         // Off: by default LibRaw takes the brightest pixel as white if it lies between 75% and 100% of sensor white,
         // which makes the exposure of the whole photo depend on that pixel.
         libraw_set_adjust_maximum_thr(lr, 0)
+        // Off: by default LibRaw turns a floating-point DNG into 14-bit integers, divided by its brightest value.
+        lr.pointee.rawparams.options &= ~UInt32(LIBRAW_RAWOPTIONS_CONVERTFLOAT_TO_INT.rawValue)
         switch decodeMode {
         case .cameraWB:
             lr.pointee.params.use_camera_wb = 1
@@ -129,19 +131,12 @@ public enum RawLoader {
             decodeMode = .cameraWB
         }
 
-        // Detect floating-point HDR DNGs (e.g. Lightroom 16/32-bit float HDR merge) directly from LibRaw's
-        // unpacked buffer without touching ImageIO on integer RAWs, then decode via CoreImage float32
-        // without 16-bit integer [0, 1] quantization/clamping.
-        let isFloatingPointDNG =
-            lr.pointee.rawdata.float_image != nil ||
-            lr.pointee.rawdata.float3_image != nil ||
-            lr.pointee.rawdata.float4_image != nil ||
-            lr.pointee.color.raw_bps == 32
-        if isFloatingPointDNG {
+        if let raw = floatSamples(of: lr) {
             metadata.isFloatHDRSource = true
-            if let hdrImage = try? loadFloatHDRImage(url: url, colorSpace: colorSpace, baseMetadata: metadata) {
-                return DecodedFrame(image: hdrImage)
-            }
+            return try decodeFloatDNG(
+                lr: lr, samples: raw.samples, channels: raw.channels, colorSpace: colorSpace, decodeMode: decodeMode,
+                fullSize: expectedFullSize, metadata: metadata
+            )
         }
 
         // Phase 5.12: Pure-Metal GPU Bayer Opposed-Color / Guided-Laplacian Highlight Reconstruction
@@ -175,6 +170,31 @@ public enum RawLoader {
             }
         }
 
+        var image = try processedImage(of: lr, colorSpace: colorSpace, scale: headroomScale)
+        metadata.peakLinearValue = image.metadata.peakLinearValue
+        // Record the full-decode size only when half-size actually shrank the output (it is a no-op on some
+        // non-Bayer sources), so `fullWidth/fullHeight` is non-nil exactly when the caller got a reduced image.
+        if lr.pointee.params.half_size != 0,
+           expectedFullSize.width != image.width || expectedFullSize.height != image.height {
+            metadata.fullWidth = expectedFullSize.width
+            metadata.fullHeight = expectedFullSize.height
+        }
+        image.metadata = metadata
+        var frame = DecodedFrame(image: image)
+        if !isMonochrome && lr.pointee.color.as_shot_wb_applied == 0 {
+            let applied = lr.pointee.color.pre_mul
+            frame.whiteBalance = SIMD4(applied.0, applied.1, applied.2, applied.3)
+        }
+        if wantsSensorLevels {
+            frame.sensorLevels = sensorLevels(of: lr, width: image.width, height: image.height)
+        }
+        return frame
+    }
+
+    /// The output of `dcraw_process` as a float image, multiplied by `scale`.
+    private static func processedImage(
+        of lr: UnsafeMutablePointer<libraw_data_t>, colorSpace: WorkingColorSpace, scale: Float = 1.0
+    ) throws -> LinearImage {
         var errCode: Int32 = 0
         guard let memImage = libraw_dcraw_make_mem_image(lr, &errCode) else {
             throw RawLoaderError.libRawError(
@@ -197,33 +217,24 @@ public enum RawLoader {
         }
 
         let rawBytes = UnsafeRawPointer(memImage).advanced(by: dataOffset)
-        var image = try unpackBitmap16(
+        return try unpackBitmap16(
             width: Int(header.width),
             height: Int(header.height),
             colors: colors,
             dataSize: Int(header.data_size),
             rawBytes: rawBytes,
             colorSpace: colorSpace,
-            scale: headroomScale
+            scale: scale
         )
-        metadata.peakLinearValue = image.metadata.peakLinearValue
-        // Record the full-decode size only when half-size actually shrank the output (it is a no-op on some
-        // non-Bayer sources), so `fullWidth/fullHeight` is non-nil exactly when the caller got a reduced image.
-        if lr.pointee.params.half_size != 0,
-           expectedFullSize.width != image.width || expectedFullSize.height != image.height {
-            metadata.fullWidth = expectedFullSize.width
-            metadata.fullHeight = expectedFullSize.height
-        }
-        image.metadata = metadata
-        var frame = DecodedFrame(image: image)
-        if !isMonochrome && lr.pointee.color.as_shot_wb_applied == 0 {
-            let applied = lr.pointee.color.pre_mul
-            frame.whiteBalance = SIMD4(applied.0, applied.1, applied.2, applied.3)
-        }
-        if wantsSensorLevels {
-            frame.sensorLevels = sensorLevels(of: lr, width: image.width, height: image.height)
-        }
-        return frame
+    }
+
+    /// The sensor pixel shown at `x`, `y` of the picture. LibRaw's flip: 4 swaps the axes, 2 mirrors rows, 1 mirrors columns.
+    @inline(__always)
+    private static func sensorPosition(x: Int, y: Int, sensorWidth: Int, sensorHeight: Int, flip: Int) -> (row: Int, column: Int) {
+        var (row, column) = flip & 4 != 0 ? (x, y) : (y, x)
+        if flip & 2 != 0 { row = sensorHeight - 1 - row }
+        if flip & 1 != 0 { column = sensorWidth - 1 - column }
+        return (row, column)
     }
 
     /// How close the sensor came to clipping around each pixel of the decoded picture: the brightest raw value of any colour
@@ -259,10 +270,7 @@ public enum RawLoader {
             nonisolated(unsafe) let dst = buffer.baseAddress!
             DispatchQueue.concurrentPerform(iterations: height) { y in
                 for x in 0..<width {
-                    // LibRaw's flip: 4 swaps the axes, 2 mirrors rows, 1 mirrors columns.
-                    var (row, column) = flip & 4 != 0 ? (x, y) : (y, x)
-                    if flip & 2 != 0 { row = h - 1 - row }
-                    if flip & 1 != 0 { column = w - 1 - column }
+                    let (row, column) = sensorPosition(x: x, y: y, sensorWidth: w, sensorHeight: h, flip: flip)
                     let p = src + row * pitch + column * channels
                     var v: UInt16 = 0
                     for c in 0..<channels { v = max(v, p[c]) }
@@ -450,14 +458,7 @@ public enum RawLoader {
         let minWB = max(min(rawWB.x, min(rawWB.y, rawWB.z)), 1e-5)
         let wbGain = rawWB / minWB
 
-        // Compose cameraRGB -> sRGB (LibRaw rgb_cam) -> target WorkingColorSpace.
-        let rgbCamT = UnsafeRawPointer(colorPtr)
-            .advanced(by: MemoryLayout<libraw_colordata_t>.offset(of: \.rgb_cam)!)
-            .assumingMemoryBound(to: ((Float, Float, Float, Float), (Float, Float, Float, Float), (Float, Float, Float, Float)).self).pointee
-        guard let rgbCamD = extract3x3From3x4(rgbCamT) else { return nil }
-        let rgbCam = rgbCamD.map { Float($0) }
-        let srgbToWork = Spectral.matMul3(Spectral.xyzToWorkingMatrix(colorSpace), SpectralTables.srgbToXYZ)
-        let camToWork = Spectral.matMul3(srgbToWork, rgbCam)
+        guard let camToWork = cameraToWorkingMatrix(lr.pointee.color.rgb_cam, colorSpace) else { return nil }
 
         let reconstructor = try BayerHDRReconstructor.shared()
         let image = try reconstructor.reconstruct(
@@ -473,6 +474,195 @@ public enum RawLoader {
             metadata: metadata
         )
         return DecodedFrame(image: image, whiteBalance: SIMD4(wbGain.x, wbGain.y, wbGain.z, wbGain.y))
+    }
+
+    /// Composes cameraRGB -> sRGB (LibRaw rgb_cam) -> target WorkingColorSpace.
+    private static func cameraToWorkingMatrix(
+        _ rgbCam: ((Float, Float, Float, Float), (Float, Float, Float, Float), (Float, Float, Float, Float)), _ colorSpace: WorkingColorSpace
+    ) -> [Float]? {
+        guard let rgbCam = extract3x3From3x4(rgbCam) else { return nil }
+        let srgbToWork = Spectral.matMul3(Spectral.xyzToWorkingMatrix(colorSpace), SpectralTables.srgbToXYZ)
+        return Spectral.matMul3(srgbToWork, rgbCam.map { Float($0) })
+    }
+
+    /// The samples of a floating-point DNG after `unpack`, nil for integer files.
+    private static func floatSamples(of lr: UnsafePointer<libraw_data_t>) -> (samples: UnsafePointer<Float>, channels: Int)? {
+        if let p = lr.pointee.rawdata.float_image { return (UnsafePointer(p), 1) }
+        if let p = lr.pointee.rawdata.float3_image { return (UnsafeRawPointer(p).assumingMemoryBound(to: Float.self), 3) }
+        if let p = lr.pointee.rawdata.float4_image { return (UnsafeRawPointer(p).assumingMemoryBound(to: Float.self), 4) }
+        return nil
+    }
+
+    /// Decodes a 16, 24 or 32-bit floating-point DNG, such as an HDR merge. The file's WhiteLevel becomes 1.0 and values above it
+    /// are kept, so there is nothing for the highlight modes to do. Apart from that, white balance and colours follow LibRaw's
+    /// processing of integer files.
+    private static func decodeFloatDNG(
+        lr: UnsafeMutablePointer<libraw_data_t>,
+        samples: UnsafePointer<Float>,
+        channels: Int,
+        colorSpace: WorkingColorSpace,
+        decodeMode: RawDecodeMode,
+        fullSize: (width: Int, height: Int),
+        metadata: RawImageMetadata
+    ) throws -> DecodedFrame {
+        let colors = Int(lr.pointee.idata.colors)
+        let isMosaic = lr.pointee.idata.filters != 0
+        guard colors == 1 || colors == 3, channels == (isMosaic ? 1 : colors) else {
+            throw RawLoaderError.unsupportedFormat("floating-point DNG with \(colors) colors and \(channels) channels")
+        }
+        let sizes = lr.pointee.sizes
+        let (w, h, flip) = (Int(sizes.width), Int(sizes.height), Int(sizes.flip))
+        let (rawWidth, rawHeight) = (Int(sizes.raw_width), Int(sizes.raw_height))
+        let (top, left) = (Int(sizes.top_margin), Int(sizes.left_margin))
+        guard w > 0, h > 0, top + h <= rawHeight, left + w <= rawWidth else {
+            throw RawLoaderError.unsupportedFormat("floating-point DNG with an active area outside the image")
+        }
+
+        // Black levels as written in the file: LibRaw's own fields round them to integers.
+        let blacks = latent_dng_black_levels(lr)!
+        let commonBlack = lr.pointee.rawdata.color.dng_levels.dng_fblack
+        let (blackRows, blackColumns) = (max(Int(blacks[4]), 1), max(Int(blacks[5]), 1))
+        let blackCount = blackRows * blackColumns * channels
+        guard blackCount <= Int(LIBRAW_CBLACK_SIZE) - 6 else {
+            throw RawLoaderError.unsupportedFormat("floating-point DNG with a \(blackRows)x\(blackColumns) black level pattern")
+        }
+        let black: [Float] = (0..<blackCount).map { commonBlack + blacks[$0 % channels] + blacks[6 + $0] }
+        // WhiteLevel is 1.0 if the file has none.
+        let whiteLevel = lr.pointee.rawdata.color.dng_levels.dng_whitelevel
+        let scale: [Float] = try (0..<channels).map { c in
+            let level = [whiteLevel.0, whiteLevel.1, whiteLevel.2][c]
+            let highestBlack = stride(from: c, to: blackCount, by: channels).map { black[$0] }.max()!
+            let range = Float(level > 0 ? level : max(whiteLevel.0, 1)) - highestBlack
+            guard range > 0 else { throw RawLoaderError.unsupportedFormat("floating-point DNG with black level above white level") }
+            return 1 / range
+        }
+        /// Sensor value with black at 0 and white at 1.
+        func sample(_ row: Int, _ column: Int, _ c: Int) -> Float {
+            let v = samples[((row + top) * rawWidth + column + left) * channels + c]
+            let b = black[((row % blackRows) * blackColumns + column % blackColumns) * channels + c]
+            return v.isFinite ? max((v - b) * scale[c], 0) : 0
+        }
+        // The colour filter pattern repeats within 24 pixels: 2x8 for Bayer, 6x6 for X-Trans.
+        let filter: [Int] = !isMosaic ? [] : (0..<24 * 24).map { i in
+            let c = Int(libraw_COLOR(lr, Int32(i / 24), Int32(i % 24)))
+            return c == 3 ? 1 : c // second green
+        }
+
+        var gain = SIMD3<Float>(repeating: 1)
+        if colors == 3 {
+            let camera = lr.pointee.rawdata.color.cam_mul
+            let daylight = lr.pointee.rawdata.color.pre_mul
+            gain = SIMD3(daylight.0, daylight.1, daylight.2)
+            if decodeMode == .cameraWB && camera.0 > 1e-5 {
+                gain = SIMD3(camera.0, camera.1, camera.2)
+            } else if decodeMode != .physicalAmbient {
+                // Grey world over all 8x8 blocks without a pixel at or above white, like LibRaw.
+                var (sum, count) = (SIMD3<Double>(), SIMD3<Double>())
+                for blockTop in stride(from: 0, to: h, by: 8) {
+                    for blockLeft in stride(from: 0, to: w, by: 8) {
+                        var (blockSum, blockCount, peak) = (SIMD3<Double>(), SIMD3<Double>(), Float(0))
+                        for row in blockTop..<min(blockTop + 8, h) {
+                            for column in blockLeft..<min(blockLeft + 8, w) {
+                                for c in 0..<channels {
+                                    let v = sample(row, column, c)
+                                    let color = isMosaic ? filter[(row % 24) * 24 + column % 24] : c
+                                    blockSum[color] += Double(v)
+                                    blockCount[color] += 1
+                                    peak = max(peak, v)
+                                }
+                            }
+                        }
+                        if peak < 1 {
+                            sum += blockSum
+                            count += blockCount
+                        }
+                    }
+                }
+                if sum.min() > 0 { gain = SIMD3<Float>(count / sum) }
+            }
+            gain = gain.min() > 1e-5 ? gain / gain.min() : SIMD3(repeating: 1)
+        }
+
+        var image: LinearImage
+        if isMosaic {
+            var mosaic = [Float](repeating: 0, count: w * h)
+            for row in 0..<h {
+                for column in 0..<w {
+                    mosaic[row * w + column] = sample(row, column, 0) * gain[filter[(row % 24) * 24 + column % 24]]
+                }
+            }
+            image = try demosaic(mosaic, width: w, height: h, with: lr, colorSpace: colorSpace)
+        } else {
+            let (width, height) = flip & 4 != 0 ? (h, w) : (w, h)
+            let pixels = [Float](unsafeUninitializedCapacity: width * height * 4) { dst, initializedCount in
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let (row, column) = sensorPosition(x: x, y: y, sensorWidth: w, sensorHeight: h, flip: flip)
+                        let i = (y * width + x) * 4
+                        for c in 0..<3 { dst[i + c] = sample(row, column, channels == 3 ? c : 0) * gain[c] }
+                        dst[i + 3] = 1
+                    }
+                }
+                initializedCount = width * height * 4
+            }
+            image = LinearImage(width: width, height: height, colorSpace: colorSpace, pixels: pixels)
+        }
+
+        // One channel has no colour matrix.
+        let matrix = colors == 3 ? cameraToWorkingMatrix(lr.pointee.rawdata.color.rgb_cam, colorSpace) : nil
+        let m = matrix ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        var peak: Float = 0
+        image.pixels.withUnsafeMutableBufferPointer { px in
+            for i in stride(from: 0, to: px.count, by: 4) {
+                let (r, g, b) = (px[i], px[i + 1], px[i + 2])
+                px[i] = max(m[0] * r + m[1] * g + m[2] * b, 0)
+                px[i + 1] = max(m[3] * r + m[4] * g + m[5] * b, 0)
+                px[i + 2] = max(m[6] * r + m[7] * g + m[8] * b, 0)
+                peak = max(peak, px[i], px[i + 1], px[i + 2])
+            }
+        }
+        var metadata = metadata
+        metadata.peakLinearValue = peak
+        if fullSize.width != image.width || fullSize.height != image.height {
+            metadata.fullWidth = fullSize.width
+            metadata.fullHeight = fullSize.height
+        }
+        image.metadata = metadata
+        return DecodedFrame(image: image, whiteBalance: colors == 3 ? SIMD4(gain.x, gain.y, gain.z, gain.y) : nil)
+    }
+
+    /// Has LibRaw demosaic white-balanced values of any size. It only works on 16-bit integers, so it gets their square roots:
+    /// linear steps would be too coarse in the shadows next to a highlight far over 1.0.
+    private static func demosaic(
+        _ mosaic: [Float], width: Int, height: Int, with lr: UnsafeMutablePointer<libraw_data_t>, colorSpace: WorkingColorSpace
+    ) throws -> LinearImage {
+        let peak = max(mosaic.max() ?? 0, 1e-6)
+        var encoded = mosaic.map { UInt16(($0 / peak).squareRoot() * 65535 + 0.5) }
+
+        // `dcraw_process` starts from `rawdata`. The values are ready, so everything but the demosaicing is off.
+        lr.pointee.rawdata.sizes.raw_width = UInt16(width)
+        lr.pointee.rawdata.sizes.raw_height = UInt16(height)
+        lr.pointee.rawdata.sizes.raw_pitch = UInt32(width * MemoryLayout<UInt16>.stride)
+        lr.pointee.rawdata.sizes.top_margin = 0
+        lr.pointee.rawdata.sizes.left_margin = 0
+        latent_clear_black_level(lr)
+        lr.pointee.rawdata.color.maximum = 65535
+        lr.pointee.params.user_mul = (1, 1, 1, 1)
+        lr.pointee.params.use_camera_wb = 0
+        lr.pointee.params.use_auto_wb = 0
+        lr.pointee.params.output_color = 0 // camera colours
+        libraw_set_highlight(lr, 0)
+        try encoded.withUnsafeMutableBufferPointer { buffer in
+            lr.pointee.rawdata.raw_image = buffer.baseAddress
+            defer { lr.pointee.rawdata.raw_image = nil }
+            try check(libraw_dcraw_process(lr), stage: "dcraw_process")
+        }
+
+        var image = try processedImage(of: lr, colorSpace: colorSpace)
+        image.pixels.withUnsafeMutableBufferPointer { px in
+            for i in px.indices where i % 4 != 3 { px[i] *= px[i] * peak }
+        }
+        return image
     }
 
     /// Merges 2 or more exposure-bracketed RAW/HDR files into a single unbounded scene-referred float32 HDR `LinearImage`
@@ -673,7 +863,7 @@ public enum RawLoader {
         return LinearImage(width: w, height: h, colorSpace: cs, pixels: merged, metadata: meta)
     }
 
-    /// Loads an OpenEXR, 32-bit float TIFF, or floating-point HDR DNG into an unbounded scene-linear
+    /// Loads an OpenEXR or 32-bit float TIFF into an unbounded scene-linear
     /// float32 `LinearImage` using native macOS CoreImage + extended-range linear `CGColorSpace`.
     public static func loadFloatHDRImage(
         url: URL,
@@ -686,24 +876,7 @@ public enum RawLoader {
             .toneMapHDRtoSDR: false
         ]
 
-        let ciImage: CIImage
-        let ext = url.pathExtension.lowercased()
-        if ext == "dng", let rawFilter = CIRAWFilter(imageURL: url) {
-            rawFilter.isGamutMappingEnabled = false
-            rawFilter.boostAmount = 0.0
-            rawFilter.boostShadowAmount = 0.0
-            rawFilter.shadowBias = 0.0
-            rawFilter.localToneMapAmount = 0.0
-            if let out = rawFilter.outputImage {
-                ciImage = out
-            } else if let fallback = CIImage(contentsOf: url, options: ciOptions) {
-                ciImage = fallback
-            } else {
-                throw RawLoaderError.unsupportedFormat("CoreImage could not open floating-point DNG at \(url.lastPathComponent)")
-            }
-        } else if let loaded = CIImage(contentsOf: url, options: ciOptions) {
-            ciImage = loaded
-        } else {
+        guard let ciImage = CIImage(contentsOf: url, options: ciOptions) else {
             throw RawLoaderError.unsupportedFormat("CoreImage could not open HDR image at \(url.lastPathComponent)")
         }
 

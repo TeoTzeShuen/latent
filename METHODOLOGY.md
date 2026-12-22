@@ -38,7 +38,7 @@ Film negative stocks preserve 5 to 7+ stops of highlight roll-off above 18% midd
 
 - Standard LibRaw unclip/blend/reconstruct modes (`--highlights unclip|blend|reconstruct`), rescaled by `max(pre_mul) / min(pre_mul)` so midtones stay anchored while linear values extend above 1.0. One-channel (monochrome) RAWs always decode with Clip, since there is no second channel to recover from.
 - A pure-Metal GPU Bayer highlight reconstructor (`--highlights gpu-bayer` in [`BayerHDR.metal`](Sources/FilmSimCore/Shaders/BayerHDR.metal)) that runs a 5×5 Malvar–He–Cutler (2004) gradient-corrected demosaic, spreads valid unclipped chromaticity ratios at 4× downsampling, recovers 1- and 2-channel clipped highlights in opponent-ratio space, and fills 3-channel clipped specular cores with a smooth guided dome.
-- Multi-frame exposure bracket merging (`filmsim-cli merge`), which finds clipped pixels in the sensor data and gives every frame the white balance of the middle exposure, and native float32 OpenEXR / TIFF input for unclipped scene radiance.
+- Multi-frame exposure bracket merging (`filmsim-cli merge`), which finds clipped pixels in the sensor data and gives every frame the white balance of the middle exposure, and native float OpenEXR, TIFF and DNG input for unclipped scene radiance.
 
 By default (`--decode-wb camera`), LibRaw neutralizes camera white balance. Switching to `--decode-wb ambient` preserves the original ambient light chromaticity using the camera's daylight calibration multipliers, so a tungsten-balanced stock (3200 K) shot in daylight (5500 K) shows its physical blue colour shift unless corrected with a filter.
 

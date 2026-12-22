@@ -226,37 +226,14 @@ do {
         let inputPath = parsed.positionals.first
         var synthetic = false
         var outputPath: String?
-        var stockID = FilmStockLibrary.availableStockIDs.contains("liminal_640t")
-            ? "liminal_640t"
-            : (FilmStockLibrary.availableStockIDs.first ?? "liminal_640t")
-        var readout: ReadoutMode = .scanner
-        var ev: Float = 0.0
         var decodeMode: RawDecodeMode = .cameraWB
         var highlightMode: RawHighlightMode = .reconstruct
-        var wbKelvin: Float? = nil
-        var useRawAmbientWB = false
-        var wbDuv: Float? = nil
-        var illuminantPreset: SceneIlluminantPreset = .blackbodyDaylight
-        var opticalFilter: OpticalFilter = .none
-        var viewKelvin: Float? = nil
-        var halation: Float = 1.0
-        var halationModel: HalationModel = .fresnelFFT
-        var chiefRayTilt = false
-        var gauge: FilmGauge = .fullFrame35mm
-        var contrast: Float = 1.0
-        var enableDIR = true
-        var developerExhaustion: Float = 0.0
-        var shutterSeconds: Float? = nil
-        var pushPullStops: Float = 0.0
-        var scannerProfile: ScannerProfile = .statusM
-        var lutInputSpace: CubeLUTInputSpace = .srgb
-        var callierSpecularity: Float = 0.0
-        var enlargerMtfSigmaMm: Float = 0.0
-        var enlargerFlare: Float = 0.0
-        var grainMode: GrainMode = .fast
-        var grainScale: Float = 1.0
-        var microDirStrength: Float = 0.0
-        var seed: UInt32 = 42
+        var options = RenderOptions(
+            stockID: FilmStockLibrary.availableStockIDs.contains("liminal_640t")
+                ? "liminal_640t"
+                : (FilmStockLibrary.availableStockIDs.first ?? "liminal_640t"),
+            grainMode: .fast
+        )
 
         // The recipe is applied first so explicit CLI flags override it, regardless of argument order.
         if let spec = parsed.lastValue(of: "--recipe") {
@@ -268,32 +245,12 @@ do {
             } else {
                 recipe = try AddonLibrary.shared.recipe(id: spec)
             }
-            stockID = recipe.stockID
-            readout = recipe.readout
-            gauge = recipe.gauge
-            ev = recipe.exposureEV
-            wbKelvin = recipe.whiteBalanceKelvin
-            wbDuv = recipe.whiteBalanceDuv
-            if let ip = recipe.illuminantPreset { illuminantPreset = ip }
-            if let f = recipe.opticalFilter { opticalFilter = f }
-            viewKelvin = recipe.viewingKelvin
-            contrast = recipe.scanContrast
-            halation = recipe.halationScale
-            if let hm = recipe.halationModel { halationModel = hm }
-            if let crt = recipe.chiefRayTilt { chiefRayTilt = crt }
-            enableDIR = recipe.enableDIR
-            if let exh = recipe.developerExhaustion { developerExhaustion = exh }
-            shutterSeconds = recipe.shutterSeconds
-            if let pp = recipe.pushPullStops { pushPullStops = pp }
-            if let sp = recipe.scannerProfile { scannerProfile = sp }
-            if let ls = recipe.lutInputSpace { lutInputSpace = ls }
-            if let cal = recipe.callierSpecularity { callierSpecularity = cal }
-            if let emtf = recipe.enlargerMtfSigmaMm { enlargerMtfSigmaMm = emtf }
-            if let efl = recipe.enlargerFlare { enlargerFlare = efl }
-            grainScale = recipe.grainScale
-            if let mdir = recipe.microDirStrength { microDirStrength = mdir }
-            if let s = recipe.seed { seed = s }
+            options = recipe.renderOptions(grainMode: .fast)
         }
+        // A recipe's tint belongs to a temperature in kelvin, so it doesn't count with `--wb auto` or `raw`.
+        let recipeDuv = options.whiteBalanceDuv
+        var explicitDuv: Float? = nil
+        var useRawAmbientWB = false
         var format: ExportFormat = .tiff16
         var colorSpace: WorkingColorSpace = .linearDisplayP3
         var synWidth = 1200
@@ -309,38 +266,38 @@ do {
             case "--synthetic":
                 synthetic = true
             case "--no-dir":
-                enableDIR = false
+                options.enableDIR = false
             case "--chief-ray-tilt":
-                chiefRayTilt = true
+                options.chiefRayTilt = true
             case "-o", "--output":
                 outputPath = v
             case "--stock":
-                stockID = v
+                options.stockID = v
             case "--addons-dir", "--recipe":
                 break // applied above
             case "--readout":
                 guard let r = ReadoutMode(rawValue: v) else {
                     throw CLIError("Invalid --readout (use scanner, print2383, print_ra4, print:<id>, lut:<id>, negative)")
                 }
-                readout = r
+                options.readout = r
             case "--scanner":
                 guard let sp = ScannerProfile(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --scanner (use status_m, apd, adx16, gaussian)")
                 }
-                scannerProfile = sp
+                options.scannerProfile = sp
             case "--lut-space":
                 guard let ls = CubeLUTInputSpace(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --lut-space (use srgb, cineon_log, adx10, linear)")
                 }
-                lutInputSpace = ls
+                options.lutInputSpace = ls
             case "--callier":
-                callierSpecularity = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
+                options.callierSpecularity = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
             case "--enlarger-mtf":
-                enlargerMtfSigmaMm = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
+                options.enlargerMtfSigmaMm = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
             case "--enlarger-flare":
-                enlargerFlare = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
+                options.enlargerFlare = try parseFloat(flag, v, rule: "0...0.05") { (0...0.05).contains($0) }
             case "--ev":
-                ev = try parseFloat(flag, v)
+                options.exposureEV = try parseFloat(flag, v)
             case "--decode-wb":
                 guard let m = RawDecodeMode(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --decode-wb (use camera, auto, ambient)")
@@ -352,51 +309,49 @@ do {
                 }
                 highlightMode = h
             case "--wb":
-                if v.lowercased() == "auto" {
-                    wbKelvin = nil
-                    useRawAmbientWB = false
-                } else if v.lowercased() == "raw" {
-                    wbKelvin = nil
-                    useRawAmbientWB = true
+                useRawAmbientWB = v.lowercased() == "raw"
+                if v.lowercased() == "auto" || useRawAmbientWB {
+                    options.whiteBalanceKelvin = nil
+                    options.whiteBalanceDuv = nil
                 } else {
-                    useRawAmbientWB = false
-                    wbKelvin = try parseFloat(flag, v, rule: "auto, raw, or 1000...25000 K") { (1000...25000).contains($0) }
+                    options.whiteBalanceDuv = recipeDuv
+                    options.whiteBalanceKelvin = try parseFloat(flag, v, rule: "auto, raw, or 1000...25000 K") { (1000...25000).contains($0) }
                 }
             case "--duv":
-                wbDuv = try parseFloat(flag, v, rule: "-0.03...0.03") { abs($0) <= 0.03 }
+                explicitDuv = try parseFloat(flag, v, rule: "-0.03...0.03") { abs($0) <= 0.03 }
             case "--illuminant":
                 guard let ip = SceneIlluminantPreset(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --illuminant (use auto, f2, f7, f11, led_warm, led_cool, led_rgb, hps, metal_halide)")
                 }
-                illuminantPreset = ip
+                options.illuminantPreset = ip
             case "--filter":
                 guard let f = OpticalFilter(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --filter (use none, 85b, 85, 80a, 81ef, 82c)")
                 }
-                opticalFilter = f
+                options.opticalFilter = f
             case "--view-wb":
                 if v.lowercased() == "auto" {
-                    viewKelvin = nil
+                    options.viewingKelvin = nil
                 } else {
-                    viewKelvin = try parseFloat(flag, v, rule: "auto or 1000...25000 K") { (1000...25000).contains($0) }
+                    options.viewingKelvin = try parseFloat(flag, v, rule: "auto or 1000...25000 K") { (1000...25000).contains($0) }
                 }
             case "--halation":
-                halation = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
+                options.halationScale = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
             case "--halation-model":
                 guard let hm = HalationModel(rawValue: v.lowercased()) else {
                     throw CLIError("Invalid --halation-model (use fresnel_fft, gaussian)")
                 }
-                halationModel = hm
+                options.halationModel = hm
             case "--gauge":
                 guard let g = FilmGauge(rawValue: v) else { throw CLIError("Invalid --gauge (use half, 35mm, 120, 4x5)") }
-                gauge = g
+                options.gauge = g
             case "--contrast":
-                contrast = try parseFloat(flag, v, rule: "> 0") { $0 > 0 }
+                options.scanContrast = try parseFloat(flag, v, rule: "> 0") { $0 > 0 }
             case "--exhaustion":
-                developerExhaustion = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
+                options.developerExhaustion = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
             case "--shutter":
                 if v.lowercased() == "auto" {
-                    shutterSeconds = nil
+                    options.shutterSeconds = nil
                 } else if v.contains("/") {
                     let parts = v.split(separator: "/", maxSplits: 1).map(String.init)
                     guard parts.count == 2,
@@ -404,22 +359,22 @@ do {
                           num.isFinite, den.isFinite, num > 0, den > 0 else {
                         throw CLIError("Invalid --shutter fraction '\(v)' (use auto, seconds, or 1/N)")
                     }
-                    shutterSeconds = num / den
+                    options.shutterSeconds = num / den
                 } else {
-                    shutterSeconds = try parseFloat(flag, v, rule: "> 0 and <= 86400") { $0 > 0 && $0 <= 86400 }
+                    options.shutterSeconds = try parseFloat(flag, v, rule: "> 0 and <= 86400") { $0 > 0 && $0 <= 86400 }
                 }
             case "--push-pull":
-                pushPullStops = try parseFloat(flag, v, rule: "-2...3") { (-2.0...3.0).contains($0) }
+                options.pushPullStops = try parseFloat(flag, v, rule: "-2...3") { (-2.0...3.0).contains($0) }
             case "--grain-mode":
                 guard let gm = GrainMode(rawValue: v) else { throw CLIError("Invalid --grain-mode (use none, fast, crystal)") }
-                grainMode = gm
+                options.grainMode = gm
             case "--grain-scale":
-                grainScale = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
+                options.grainScale = try parseFloat(flag, v, rule: ">= 0") { $0 >= 0 }
             case "--micro-dir":
-                microDirStrength = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
+                options.microDirStrength = try parseFloat(flag, v, rule: "0...1") { (0...1).contains($0) }
             case "--seed":
                 guard let sv = UInt32(v) else { throw CLIError("Invalid --seed value '\(v)' (must be 0...\(UInt32.max))") }
-                seed = sv
+                options.seed = sv
             case "--format":
                 guard let f = ExportFormat(rawValue: v) else { throw CLIError("Invalid --format (use tiff16, tiff32, png16)") }
                 format = f
@@ -463,14 +418,11 @@ do {
             exit(1)
         }
 
-        if useRawAmbientWB {
-            if let rawK = inputImage.metadata.asShotKelvin {
-                wbKelvin = rawK
-                if wbDuv == nil {
-                    wbDuv = inputImage.metadata.asShotDuv.map { Spectral.tint(forDuv: $0, kelvin: rawK) }
-                }
-            }
+        if useRawAmbientWB, let rawK = inputImage.metadata.asShotKelvin {
+            options.whiteBalanceKelvin = rawK
+            options.whiteBalanceDuv = inputImage.metadata.asShotDuv.map { Spectral.tint(forDuv: $0, kelvin: rawK) }
         }
+        if let explicitDuv { options.whiteBalanceDuv = explicitDuv }
 
         let ctx = try MetalContext()
         let pipeline = try FilmPipeline(context: ctx)
@@ -478,37 +430,10 @@ do {
         let outputImage: LinearImage
         let metrics: RenderMetrics
         if isMicroscope {
-            let opts = RenderOptions(
-                stockID: stockID,
-                readout: readout,
-                exposureEV: ev,
-                whiteBalanceKelvin: wbKelvin,
-                whiteBalanceDuv: wbDuv,
-                illuminantPreset: illuminantPreset,
-                opticalFilter: opticalFilter,
-                viewingKelvin: viewKelvin,
-                halationScale: halation,
-                halationModel: halationModel,
-                chiefRayTilt: chiefRayTilt,
-                gauge: gauge,
-                enableDIR: enableDIR,
-                developerExhaustion: developerExhaustion,
-                shutterSeconds: shutterSeconds,
-                pushPullStops: pushPullStops,
-                scannerProfile: scannerProfile,
-                lutInputSpace: lutInputSpace,
-                callierSpecularity: callierSpecularity,
-                enlargerMtfSigmaMm: enlargerMtfSigmaMm,
-                enlargerFlare: enlargerFlare,
-                scanContrast: contrast,
-                grainMode: .crystal,
-                grainScale: grainScale,
-                microDirStrength: microDirStrength,
-                seed: seed
-            )
+            options.grainMode = .crystal
             (outputImage, metrics) = try pipeline.renderMicroscope(
                 inputImage,
-                options: opts,
+                options: options,
                 centerNormX: microX,
                 centerNormY: microY,
                 fovMm: fovMm,
@@ -522,54 +447,26 @@ do {
                 fovMm,
                 (fovMm * 1000.0) / Float(microSize),
                 formatCrystalCount(metrics.simulatedCrystals),
-                stockID,
-                readout.rawValue,
+                options.stockID,
+                options.readout.rawValue,
                 metrics.gpuMilliseconds,
                 metrics.grainMilliseconds,
                 outPath
             ))
         } else {
-            if stockID == "passthrough" {
-                (outputImage, metrics) = try pipeline.render(inputImage, exposureEV: ev)
+            if options.stockID == "passthrough" {
+                (outputImage, metrics) = try pipeline.render(inputImage, exposureEV: options.exposureEV)
             } else {
-                let opts = RenderOptions(
-                    stockID: stockID,
-                    readout: readout,
-                    exposureEV: ev,
-                    whiteBalanceKelvin: wbKelvin,
-                    whiteBalanceDuv: wbDuv,
-                    illuminantPreset: illuminantPreset,
-                    opticalFilter: opticalFilter,
-                    viewingKelvin: viewKelvin,
-                    halationScale: halation,
-                    halationModel: halationModel,
-                    chiefRayTilt: chiefRayTilt,
-                    gauge: gauge,
-                    enableDIR: enableDIR,
-                    developerExhaustion: developerExhaustion,
-                    shutterSeconds: shutterSeconds,
-                    pushPullStops: pushPullStops,
-                    scannerProfile: scannerProfile,
-                    lutInputSpace: lutInputSpace,
-                    callierSpecularity: callierSpecularity,
-                    enlargerMtfSigmaMm: enlargerMtfSigmaMm,
-                    enlargerFlare: enlargerFlare,
-                    scanContrast: contrast,
-                    grainMode: grainMode,
-                    grainScale: grainScale,
-                    microDirStrength: microDirStrength,
-                    seed: seed
-                )
-                (outputImage, metrics) = try pipeline.render(inputImage, options: opts)
+                (outputImage, metrics) = try pipeline.render(inputImage, options: options)
             }
             try ImageExporter.export(outputImage, to: URL(fileURLWithPath: outPath), format: format)
             print(String(
                 format: "Rendered %dx%d [stock=%@, readout=%@, grain=%@ (%@ crystals, %d bufs)] in %.2f ms GPU (grain %.2f ms) / %.2f ms total -> %@",
                 metrics.width,
                 metrics.height,
-                stockID,
-                readout.rawValue,
-                grainMode.rawValue,
+                options.stockID,
+                options.readout.rawValue,
+                options.grainMode.rawValue,
                 formatCrystalCount(metrics.simulatedCrystals),
                 metrics.commandBufferCount,
                 metrics.gpuMilliseconds,

@@ -198,7 +198,7 @@ Superseded by `light-table-grid.md` §6: there is no alert, previews build in th
 Measured on two ~42 MP Sony ARWs (5320×7968): release-build decode **0.09 s vs 0.65 s (≈7×)**, decode buffer 170 MB vs 678 MB,
 identical 935×1400 proxies; rendered proxy difference mean 0.1–0.5 / p99 ≤ 4 code values (8-bit), signed bias within ±0.1, metadata
 and highlight headroom identical; renders visually indistinguishable. `RawLoader.load(..., halfSize: Bool = false)` already exists
-(sets LibRaw `half_size = 1`; ignored for float HDR inputs and `.gpuBayer`).
+(sets LibRaw `half_size = 1`; ignored for EXR/TIFF, linear DNG and `.gpuBayer`).
 
 Rules:
 1. **Proxies are decoded half-size**: `RawDecodeQueue.decode(_, proxyMaxEdge:, keepFull: false)` calls
@@ -209,7 +209,7 @@ Rules:
    - HDR bracket merges (`mergeExposureBrackets` has no half-size path, and the merge is expensive — keep its result);
    - Fujifilm `.raf` (X-Trans half-size is untested here);
    - the synthetic HDR chart (cheap, never cached).
-   Float HDR inputs and `.gpuBayer` are already full-size inside `RawLoader`; treat them like any other file (`keepFull: false` is
+   EXR/TIFF, linear DNG and `.gpuBayer` are already full-size inside `RawLoader`; treat them like any other file (`keepFull: false` is
    fine — they get decoded again at Develop).
 3. **True full-res size.** `DecodedFrame.fullWidth/fullHeight` and the payload sizes must be the size the **full** decode would
    produce (they drive `activeFullSize`, the microscope FOV mapping and the Light Table size label). When `halfSize` takes effect,

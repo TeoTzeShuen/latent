@@ -79,19 +79,35 @@ func exportedColoursOpenCorrectlyInAppleSoftware(space: WorkingColorSpace, forma
     }
 }
 
-/// Over 16,384 px on a side the Metal texture can't be created. That may be an error, but must not end the process.
+/// Over 16,384 px on a side Metal ends the process instead of making the texture, so Latent has to refuse the picture first.
 @Test func picturesOverTheMetalSizeLimitDoNotAbort() async {
-    // The largest size that works, so that the known issue below can't hide a broken setup.
     await #expect(processExitsWith: .success) {
-        let image = LinearImage(width: 16_384, height: 8, pixels: [Float](repeating: 0.18, count: 16_384 * 8 * 4))
-        _ = try FilmPipeline(context: makeTestContext(), addons: coreAddons).render(image, options: RenderOptions(halationScale: 0, grainMode: .none))
-    }
-    await withKnownIssue("H10: pictures over 16,384 px abort the process") {
-        await #expect(processExitsWith: .success) {
-            let image = LinearImage(width: 16_400, height: 8, pixels: [Float](repeating: 0.18, count: 16_400 * 8 * 4))
-            let pipeline = try FilmPipeline(context: makeTestContext(), addons: coreAddons)
-            _ = try? pipeline.render(image, options: RenderOptions(halationScale: 0, grainMode: .none))
+        let pipeline = try FilmPipeline(context: makeTestContext(), addons: coreAddons)
+        let options = RenderOptions(halationScale: 0, grainMode: .none)
+        func grey(_ width: Int, _ height: Int) -> LinearImage {
+            LinearImage(width: width, height: height, pixels: [Float](repeating: 0.18, count: width * height * 4))
         }
+        // The largest size works, with halation and grain too.
+        for (width, height) in [(16_384, 8), (8, 16_384)] {
+            #expect(try pipeline.render(grey(width, height), options: options).image.width == width)
+            #expect(try pipeline.render(grey(width, height), options: RenderOptions()).image.height == height)
+        }
+        func message(_ body: () throws -> Void) -> String? {
+            do { try body(); return nil } catch { return error.localizedDescription }
+        }
+        for (width, height) in [(16_385, 8), (8, 16_385), (16_400, 8)] {
+            let expected = "This picture is \(width) × \(height) px. Latent can develop pictures up to 16,384 px on the longest side."
+            #expect(message { _ = try pipeline.render(grey(width, height), options: options) } == expected)
+            #expect(message { _ = try pipeline.render(grey(width, height)) } == expected)
+            #expect(message { _ = try FilmRenderSession(pipeline: pipeline, image: grey(width, height)) } == expected)
+        }
+        #expect(message { _ = try pipeline.renderMicroscope(grey(64, 48), options: options, outputSize: 16_385) }?.contains("16385 × 16385 px") == true)
+        #expect(message {
+            _ = try BayerHDRReconstructor.shared().reconstruct(
+                cfa: [UInt16](repeating: 100, count: 16_386 * 8), width: 16_386, height: 8, bayerPattern: SIMD4(0, 1, 1, 2), maximum: 1000,
+                wbGain: .one, camToWork: [1, 0, 0, 0, 1, 0, 0, 0, 1], flip: 0, colorSpace: .linearSRGB, metadata: RawImageMetadata()
+            )
+        }?.contains("16386 × 8 px") == true)
     }
 }
 
@@ -130,7 +146,7 @@ func exportedColoursOpenCorrectlyInAppleSoftware(space: WorkingColorSpace, forma
 
 // MARK: - Synthetic RAW files
 
-/// Writes minimal uncompressed DNGs with known scene values, so RAW decoding is tested without `samples/`.
+/// Writes minimal DNGs with known scene values, so RAW decoding is tested without `samples/`.
 private struct SyntheticDNG {
     enum Samples { case uint16, float16, float24, float32 }
 
@@ -141,8 +157,15 @@ private struct SyntheticDNG {
     var width: Int
     var height: Int
     var samples = Samples.uint16
-    /// One value per pixel, as recorded by the camera, 1.0 = sensor white: an RGGB mosaic, or brightness if `monochrome`.
+    /// As recorded by the camera, 1.0 = sensor white: an RGGB mosaic, brightness if `monochrome`, or three values per pixel if `linear`.
     var raw: [Float]
+    /// Demosaiced, like the HDR merges of Lightroom.
+    var linear = false
+    /// Deflate with the floating-point predictor. Only for float samples.
+    var compressed = false
+    /// What the file stores for black and white. Black is a fraction of white.
+    var black: Float = 0
+    var whiteLevel: Int
     var monochrome = false
     /// Camera response to the light the photo was taken in.
     var asShotNeutral = sensitivity
@@ -150,15 +173,16 @@ private struct SyntheticDNG {
     /// EXIF orientation.
     var orientation: UInt16 = 1
 
-    /// A camera whose pixels see `scene` (linear sRGB) through an RGGB filter.
-    init(width: Int, height: Int, samples: Samples = .uint16, scene: (Int, Int) -> SIMD3<Float>) {
+    /// A camera whose pixels see `scene` (linear sRGB) through an RGGB filter, or all three colours if `linear`.
+    init(width: Int, height: Int, samples: Samples = .uint16, linear: Bool = false, scene: (Int, Int) -> SIMD3<Float>) {
         self.width = width
         self.height = height
         self.samples = samples
-        raw = (0..<width * height).map { i in
+        self.linear = linear
+        whiteLevel = samples == .uint16 ? 60_000 : 1
+        raw = (0..<width * height).flatMap { i in
             let (x, y) = (i % width, i / width)
-            let channel = (x & 1) + (y & 1)
-            return scene(x, y)[channel] * Self.sensitivity[channel]
+            return (linear ? [0, 1, 2] : [(x & 1) + (y & 1)]).map { scene(x, y)[$0] * Self.sensitivity[$0] }
         }
     }
 
@@ -167,14 +191,15 @@ private struct SyntheticDNG {
         self.width = width
         self.height = height
         monochrome = true
+        whiteLevel = 60_000
         raw = (0..<width * height).map { brightness($0 % width, $0 / width) }
     }
 
     func write(to url: URL) throws {
         var strip = Data()
-        for value in raw {
+        for value in raw.map({ (black + $0 * (1 - black)) * Float(whiteLevel) }) {
             switch samples {
-            case .uint16: strip.append(le: UInt16((min(max(value, 0), 1) * 60_000).rounded()))
+            case .uint16: strip.append(le: UInt16(min(max(value, 0), Float(whiteLevel)).rounded()))
             case .float16: strip.append(le: Float16(value).bitPattern)
             case .float24:
                 // 1 sign, 7 exponent (bias 63) and 16 mantissa bits.
@@ -185,6 +210,8 @@ private struct SyntheticDNG {
             }
         }
         let bits: UInt16 = switch samples { case .uint16, .float16: 16; case .float24: 24; case .float32: 32 }
+        let channels = linear ? 3 : 1
+        if compressed { strip = try Self.deflate(strip, rowLength: width * channels, bytes: Int(bits) / 8, channels: channels) }
 
         var entries: [(tag: UInt16, type: UInt16, count: Int, value: Data)] = []
         func bytes(_ tag: UInt16, _ v: [UInt8]) { entries.append((tag, 1, v.count, Data(v))) }
@@ -197,18 +224,19 @@ private struct SyntheticDNG {
             entries.append((tag, signed ? 10 : 5, v.count, d))
         }
         long(254, 0); long(256, width); long(257, height)
-        short(258, bits); short(259, 1)
-        short(262, monochrome ? 34892 : 32803) // LinearRaw or CFA
+        short(258, bits); short(259, compressed ? 8 : 1)
+        short(262, monochrome || linear ? 34892 : 32803) // LinearRaw or CFA
         text(271, "Test"); text(272, "Synth")
         long(273, 0) // strip offset, filled in below
-        short(274, orientation); short(277, 1); long(278, height); long(279, strip.count); short(284, 1)
+        short(274, orientation); short(277, UInt16(channels)); long(278, height); long(279, strip.count); short(284, 1)
         rational(33434, [exposureTime]); rational(33437, [4]) // exposure time, f-number
         rational(37386, [35]) // focal length
         bytes(50706, [1, 4, 0, 0]); bytes(50707, [1, 4, 0, 0]); text(50708, "Test Synth")
-        rational(50714, [0]); long(50717, samples == .uint16 ? 60_000 : 1) // black and white level
+        rational(50714, [black * Float(whiteLevel)]); long(50717, whiteLevel)
         if samples != .uint16 { short(339, 3) }
+        if compressed { short(317, 3) }
         if !monochrome {
-            short(33421, 2, 2); bytes(33422, [0, 1, 1, 2]); bytes(50710, [0, 1, 2]); short(50711, 1)
+            if !linear { short(33421, 2, 2); bytes(33422, [0, 1, 1, 2]); bytes(50710, [0, 1, 2]); short(50711, 1) }
             let matrix = (0..<9).map { Self.xyzToSRGB[$0] * Self.sensitivity[$0 / 3] }
             rational(50721, signed: true, matrix); short(50778, 21) // XYZ to camera under D65
             rational(50728, [asShotNeutral.x, asShotNeutral.y, asShotNeutral.z])
@@ -234,6 +262,19 @@ private struct SyntheticDNG {
         }
         file.append(le: UInt32(0))
         try (file + extra + strip).write(to: url)
+    }
+
+    /// Adobe's floating-point predictor (each row as differences between bytes, all high bytes first), then a zlib stream.
+    private static func deflate(_ samples: Data, rowLength: Int, bytes: Int, channels: Int) throws -> Data {
+        var predicted = Data(capacity: samples.count)
+        for row in stride(from: 0, to: samples.count, by: rowLength * bytes) {
+            let planes = (0..<bytes).flatMap { b in (0..<rowLength).map { samples[row + $0 * bytes + bytes - 1 - b] } }
+            predicted.append(contentsOf: planes.indices.map { $0 < channels ? planes[$0] : planes[$0] &- planes[$0 - channels] })
+        }
+        var (a, b) = (UInt32(1), UInt32(0)) // Adler-32
+        for byte in predicted { a = (a + UInt32(byte)) % 65521; b = (b + a) % 65521 }
+        let checksum = Swift.withUnsafeBytes(of: (b << 16 | a).bigEndian) { Data($0) }
+        return Data([0x78, 0x9C]) + (try (predicted as NSData).compressed(using: .zlib) as Data) + checksum
     }
 }
 
@@ -316,9 +357,52 @@ func monochromeRawKeepsItsTones(mode: RawHighlightMode) throws {
 private func floatDNGKeepsItsScale(samples: SyntheticDNG.Samples) throws {
     let image = try decode(SyntheticDNG(width: 128, height: 64, samples: samples) { x, _ in SIMD3(repeating: x < 64 ? 0.18 : 8) })
     let (grey, light) = (pixel(image, 32, 32), pixel(image, 96, 32))
-    withKnownIssue("H9: float DNGs are divided by their brightest value") {
-        #expect(maxDiff(grey, SIMD3(repeating: 0.18)) < 0.002, "\(samples): 0.18 grey decodes as \(grey)")
-        #expect(maxDiff(light, SIMD3(repeating: 8)) < 0.08, "\(samples): 8.0 highlight decodes as \(light)")
+    #expect(maxDiff(grey, SIMD3(repeating: 0.18)) < 0.002, "\(samples): 0.18 grey decodes as \(grey)")
+    #expect(maxDiff(light, SIMD3(repeating: 8)) < 0.08, "\(samples): 8.0 highlight decodes as \(light)")
+}
+
+/// All six patches below sensor white, so that an integer DNG can hold them too. Float files may store them at another scale.
+@Test(arguments: [SyntheticDNG.Samples.float16, .float24, .float32], [false, true])
+private func floatDNGDecodesLikeAnIntegerOne(samples: SyntheticDNG.Samples, linear: Bool) throws {
+    let scene = { (x: Int, _: Int) in x < 160 ? scenePatches[x / 32] : SIMD3<Float>(repeating: 0.4) }
+    let integer = SyntheticDNG(width: 192, height: 64, linear: linear, scene: scene)
+    var float = SyntheticDNG(width: 192, height: 64, samples: samples, linear: linear, scene: scene)
+    func compare(_ what: String, orientation: UInt16 = 1, wb: RawDecodeMode = .cameraWB, halfSize: Bool = false) throws {
+        var reference = integer
+        (reference.orientation, float.orientation) = (orientation, orientation)
+        let expected = try decode(reference, wb: wb, halfSize: halfSize)
+        let image = try decode(float, wb: wb, halfSize: halfSize)
+        try #require(image.width == expected.width && image.height == expected.height, "\(what): \(image.width)x\(image.height)")
+        #expect(image.metadata.isFloatHDRSource && image.metadata.fullWidth == expected.metadata.fullWidth, "\(what)")
+        for i in 0..<6 {
+            // The middle of each patch, wherever the orientation puts it.
+            let (along, across) = ((2 * i + 1) * max(image.width, image.height) / 12, min(image.width, image.height) / 2)
+            let (x, y) = image.width > image.height ? (along, across) : (across, along)
+            let (got, want) = (pixel(image, x, y), pixel(expected, x, y))
+            #expect(maxDiff(got, want) < 0.002, "\(what), patch \(i): \(got), integer file: \(want)")
+        }
+    }
+    try compare("plain")
+    for orientation: UInt16 in [3, 6, 8] { try compare("orientation \(orientation)", orientation: orientation) }
+    for wb in [RawDecodeMode.autoWB, .physicalAmbient] { try compare("\(wb)", wb: wb) }
+    try compare("half size", halfSize: true)
+    float.compressed = true
+    try compare("compressed")
+    float.black = 0.05
+    try compare("black level")
+    float.whiteLevel = 4
+    try compare("white level 4")
+}
+
+/// There is nothing to recover, and the shadows must not suffer from a light 15 stops above them.
+@Test(arguments: RawHighlightMode.allCases, [false, true])
+func floatDNGKeepsShadowsNextToABrightLight(mode: RawHighlightMode, linear: Bool) throws {
+    let levels: [Float] = [0.002, 0.18, 64]
+    let dng = SyntheticDNG(width: 192, height: 64, samples: .float32, linear: linear) { x, _ in SIMD3(repeating: levels[x / 64]) }
+    let image = try decode(dng, highlights: mode)
+    for (i, level) in levels.enumerated() {
+        let got = pixel(image, i * 64 + 32, 32)
+        #expect(maxDiff(got / level, SIMD3(repeating: 1)) < 0.005, "\(mode): \(level) decodes as \(got)")
     }
 }
 
@@ -370,12 +454,12 @@ func autoWhiteBalanceIgnoresClippedPixels(mode: RawHighlightMode) throws {
 /// Merges brackets of `scene`, given in linear sRGB at the exposure of the middle frame.
 private func mergeBrackets(
     stops: [Float], space: WorkingColorSpace = .linearDisplayP3, wb: RawDecodeMode = .cameraWB, highlights: RawHighlightMode = .clip,
-    neutrals: [SIMD3<Float>] = [], orientation: UInt16 = 1, scene: (Int, Int) -> SIMD3<Float>
+    neutrals: [SIMD3<Float>] = [], orientation: UInt16 = 1, samples: SyntheticDNG.Samples = .uint16, scene: (Int, Int) -> SIMD3<Float>
 ) throws -> LinearImage {
     var merged: LinearImage?
     try withTempDir { dir in
         let urls = try stops.enumerated().map { i, ev in
-            var dng = SyntheticDNG(width: 256, height: 192) { x, y in scene(x, y) * powf(2, ev) }
+            var dng = SyntheticDNG(width: 256, height: 192, samples: samples) { x, y in scene(x, y) * powf(2, ev) }
             dng.exposureTime = 0.01 * powf(2, ev)
             dng.orientation = orientation
             if !neutrals.isEmpty { dng.asShotNeutral = neutrals[i] }
@@ -408,6 +492,13 @@ func bracketMergeIsNotMisledByAColouredLamp(mode: RawHighlightMode, size: Int) t
     let red = pixel(merged, 80, 60)
     let expected = try convert(redLamp, from: linearSpace(.linearSRGB), to: linearSpace(.linearDisplayP3))
     #expect(maxDiff(red, expected) < 0.03, "\(mode), \(size) px red lamp: \(red), expected \(expected)")
+}
+
+@Test func bracketsOfFloatDNGsMerge() throws {
+    let merged = try mergeBrackets(stops: [-2, 0, 2], samples: .float16, scene: nightScene())
+    let expected = try convert(redLamp, from: linearSpace(.linearSRGB), to: linearSpace(.linearDisplayP3))
+    #expect(maxDiff(pixel(merged, 180, 60), SIMD3(repeating: 3)) < 0.03 && maxDiff(pixel(merged, 80, 60), expected) < 0.03)
+    #expect(maxDiff(pixel(merged, 20, 144), SIMD3(repeating: 0.04)) < 0.0005)
 }
 
 /// In Rec.2020 a clipped sRGB red is only 0.63, so the clipping has to be found in the sensor data.

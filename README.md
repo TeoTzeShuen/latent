@@ -142,7 +142,7 @@ Run `swift run filmsim-cli --help` for the full list.
 | `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation (default: `fast`; the app develops and exports with `crystal`) |
 | `--gauge half\|35mm\|120\|4x5` | Physical film format for optics and grain scaling |
 | `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format |
-| `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags |
+| `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags (`--wb auto` and `--wb raw` also drop the recipe's tint) |
 
 E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render as a projected slide, with no negative inversion. Printed on paper (`print2383`, `print_ra4`), they come out as a negative, because both papers are made for negatives.
 

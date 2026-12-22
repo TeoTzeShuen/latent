@@ -84,9 +84,7 @@ public final class BayerHDRReconstructor: @unchecked Sendable {
         let cfaDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: width, height: height, mipmapped: false)
         cfaDesc.usage = [.shaderRead]
         cfaDesc.storageMode = .shared
-        guard let cfaTex = context.device.makeTexture(descriptor: cfaDesc) else {
-            throw FilmPipelineError.textureAllocationFailed
-        }
+        let cfaTex = try context.makeTexture2D(cfaDesc)
         cfa.withUnsafeBytes { ptr in
             cfaTex.replace(
                 region: MTLRegionMake2D(0, 0, width, height),
@@ -100,10 +98,7 @@ public final class BayerHDRReconstructor: @unchecked Sendable {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: max(1, w), height: max(1, h), mipmapped: false)
             d.usage = [.shaderRead, .shaderWrite]
             d.storageMode = storage
-            guard let t = context.device.makeTexture(descriptor: d) else {
-                throw FilmPipelineError.textureAllocationFailed
-            }
-            return t
+            return try context.makeTexture2D(d)
         }
 
         let demosaicTex = try makeTex(width, height, format: .rgba16Float)

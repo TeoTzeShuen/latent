@@ -280,8 +280,7 @@ extension FilmPipeline {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
         desc.usage = .shaderRead
         desc.storageMode = .shared
-        guard let tex = context.device.makeTexture(descriptor: desc) else { throw FilmPipelineError.textureAllocationFailed }
-        return tex
+        return try context.makeTexture2D(desc)
     }
 
     private func readDensity(_ tex: MTLTexture) throws -> [Float] {

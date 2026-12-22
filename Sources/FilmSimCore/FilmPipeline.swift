@@ -122,6 +122,7 @@ public struct RenderMetrics: Sendable {
 
 public enum FilmPipelineError: Error, LocalizedError {
     case textureAllocationFailed
+    case pictureTooLarge(width: Int, height: Int)
     case bufferAllocationFailed
     case commandBufferFailed(String)
     case cancelled
@@ -130,6 +131,8 @@ public enum FilmPipelineError: Error, LocalizedError {
         switch self {
         case .textureAllocationFailed:
             return "Failed to allocate Metal texture"
+        case let .pictureTooLarge(width, height):
+            return "This picture is \(width) × \(height) px. Latent can develop pictures up to 16,384 px on the longest side."
         case .bufferAllocationFailed:
             return "Failed to allocate Metal buffer"
         case let .commandBufferFailed(msg):
@@ -1565,6 +1568,9 @@ public final class FilmPipeline: @unchecked Sendable {
               let enc = cmdBuf.makeComputeCommandEncoder() else {
             throw FilmPipelineError.commandBufferFailed("Could not create macro command buffer")
         }
+        // Metal ends the process when an encoder is released open, so a throw below has to close it.
+        var encoding = true
+        defer { if encoding { enc.endEncoding() } }
 
         // Pass 1: Spectral Exposure
         var expU = SpectralExposeUniforms(
@@ -1627,11 +1633,12 @@ public final class FilmPipeline: @unchecked Sendable {
         var invHaloGridSize = SIMD4<Float>(0, 0, 0, 0)
         let decay = max(0.0, min(0.95, stock.optics.halationBounceDecay))
         var bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
+        var newPSF: (key: CachedPSFKey, buffer: MTLBuffer)? = nil
         if useHalation {
             let b0: Float = 1.0, b1: Float = decay, b2: Float = decay * decay
             let bSum = b0 + b1 + b2
             if options.halationModel == .fresnelFFT {
-                let (fftOut, invGrid) = try encodeFresnelFFTHalation(
+                let (fftOut, invGrid, encodedPSF) = try encodeFresnelFFTHalation(
                     encoder: enc,
                     baseLightTex: baseLightTex,
                     // One transform carries red and green (or the single B&W layer), a second one blue.
@@ -1643,6 +1650,7 @@ public final class FilmPipeline: @unchecked Sendable {
                     pxPerMm: pxPerMm
                 )
                 haloTex1 = fftOut
+                newPSF = encodedPSF
                 invHaloGridSize = SIMD4<Float>(invGrid.x, invGrid.y, 0.0, 0.0)
                 bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
             } else {
@@ -1937,11 +1945,18 @@ public final class FilmPipeline: @unchecked Sendable {
             dispatch2D(encoder: enc, pso: hdInitialPSO, width: w, height: h)
         }
 
+        encoding = false
         enc.endEncoding()
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
         if let err = cmdBuf.error {
             throw FilmPipelineError.commandBufferFailed(err.localizedDescription)
+        }
+        if let newPSF {
+            psfCacheLock.withLock {
+                cachedPSFKey = newPSF.key
+                cachedPSFBuf = newPSF.buffer
+            }
         }
         return (densityTex, max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0))
     }
@@ -1970,6 +1985,9 @@ public final class FilmPipeline: @unchecked Sendable {
               let enc = cmdBuf.makeComputeCommandEncoder() else {
             throw FilmPipelineError.commandBufferFailed("Could not create readout command buffer")
         }
+        // As in `runMacroDensity`.
+        var encoding = true
+        defer { if encoding { enc.endEncoding() } }
 
         var readU = prepared.readoutUniforms
         readU.scanGamma.w = scanContrast
@@ -2043,6 +2061,7 @@ public final class FilmPipeline: @unchecked Sendable {
             dispatch2D(encoder: enc, pso: readoutPSO, width: width, height: height)
         }
 
+        encoding = false
         enc.endEncoding()
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
@@ -2162,6 +2181,7 @@ public final class FilmPipeline: @unchecked Sendable {
 
     /// Convolves the per-layer base light (`spectral_expose`) with the 2D Fresnel-TIR halation PSF
     /// at quarter-res (or 8x if needed to stay within 2048-pt threadgroup SRAM) via 3-pass pure Metal FFT.
+    /// A PSF that wasn't cached is returned as `newPSF`: it may only be cached once the GPU has finished it.
     private func encodeFresnelFFTHalation(
         encoder: MTLComputeCommandEncoder,
         baseLightTex: MTLTexture,
@@ -2171,7 +2191,7 @@ public final class FilmPipeline: @unchecked Sendable {
         radiusMm: Float,
         decay: Float,
         pxPerMm: Float
-    ) throws -> (texture: MTLTexture, invGridSize: SIMD2<Float>) {
+    ) throws -> (texture: MTLTexture, invGridSize: SIMD2<Float>, newPSF: (key: CachedPSFKey, buffer: MTLBuffer)?) {
         // Always start at quarter-res (4x box downsample).
         var curW = max(1, (width + 3) / 4)
         var curH = max(1, (height + 3) / 4)
@@ -2219,6 +2239,7 @@ public final class FilmPipeline: @unchecked Sendable {
         var psfBuf: MTLBuffer? = psfCacheLock.withLock {
             cachedPSFKey == psfKey ? cachedPSFBuf : nil
         }
+        var newPSF: (key: CachedPSFKey, buffer: MTLBuffer)? = nil
 
         var fftU = FFTUniforms(
             imgW: UInt32(curW),
@@ -2240,13 +2261,13 @@ public final class FilmPipeline: @unchecked Sendable {
                 lutLength: 512
             )
             fftU.psfNorm = psfNorm
-            guard let newPSF = context.device.makeBuffer(length: complexBytes, options: .storageModePrivate) else {
+            guard let buffer = context.device.makeBuffer(length: complexBytes, options: .storageModePrivate) else {
                 throw FilmPipelineError.bufferAllocationFailed
             }
             let tgRow = min(256, max(1, fftW / 2))
             let tgCol = min(256, max(1, fftH / 2))
             encoder.setComputePipelineState(fftPSFRowsPSO)
-            encoder.setBuffer(newPSF, offset: 0, index: 0)
+            encoder.setBuffer(buffer, offset: 0, index: 0)
             encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
             psfLUT.withUnsafeBytes { ptr in
                 encoder.setBytes(ptr.baseAddress!, length: ptr.count, index: 2)
@@ -2254,15 +2275,12 @@ public final class FilmPipeline: @unchecked Sendable {
             encoder.dispatchThreadgroups(MTLSize(width: fftH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
 
             encoder.setComputePipelineState(fftPSFColsPSO)
-            encoder.setBuffer(newPSF, offset: 0, index: 0)
+            encoder.setBuffer(buffer, offset: 0, index: 0)
             encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
             encoder.dispatchThreadgroups(MTLSize(width: fftW, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgCol, height: 1, depth: 1))
 
-            psfBuf = newPSF
-            psfCacheLock.withLock {
-                cachedPSFKey = psfKey
-                cachedPSFBuf = newPSF
-            }
+            psfBuf = buffer
+            newPSF = (psfKey, buffer)
         }
 
         guard let imgBuf = context.device.makeBuffer(length: complexBytes * pairs, options: .storageModePrivate) else {
@@ -2297,7 +2315,11 @@ public final class FilmPipeline: @unchecked Sendable {
         encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
         encoder.dispatchThreadgroups(MTLSize(width: curH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
 
-        return (haloOut, SIMD2<Float>(1.0 / (Float(curW) * haloScale), 1.0 / (Float(curH) * haloScale)))
+        return (
+            haloOut,
+            SIMD2<Float>(1.0 / (Float(curW) * haloScale), 1.0 / (Float(curH) * haloScale)),
+            newPSF
+        )
     }
 
     static let log2Of10 = Float(log2(10.0))
@@ -2529,10 +2551,7 @@ public final class FilmPipeline: @unchecked Sendable {
         )
         desc.usage = usage
         desc.storageMode = storage
-        guard let tex = context.device.makeTexture(descriptor: desc) else {
-            throw FilmPipelineError.textureAllocationFailed
-        }
-        return tex
+        return try context.makeTexture2D(desc)
     }
 
     private func makeBuffer<T>(_ array: [T]) throws -> MTLBuffer {

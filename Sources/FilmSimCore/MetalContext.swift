@@ -140,6 +140,20 @@ public final class MetalContext: @unchecked Sendable {
         )
     }
 
+    /// Longest side of a 2D texture. Metal ends the process when asked for a larger one.
+    static let maxTextureSide = 16_384
+
+    /// Every 2D texture whose size depends on the picture is made here, so that one that is too large becomes an error.
+    func makeTexture2D(_ desc: MTLTextureDescriptor) throws -> MTLTexture {
+        guard max(desc.width, desc.height) <= Self.maxTextureSide else {
+            throw FilmPipelineError.pictureTooLarge(width: desc.width, height: desc.height)
+        }
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw FilmPipelineError.textureAllocationFailed
+        }
+        return tex
+    }
+
     /// Atomically persists any newly added pipeline binaries to `cacheURL`.
     public func flushBinaryArchive() {
         archiveLock.lock()
