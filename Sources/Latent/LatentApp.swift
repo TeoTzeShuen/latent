@@ -211,7 +211,8 @@ struct LatentApp: App {
                 Button(model.isCropping ? "Done Cropping" : "Crop & Tilt") {
                     model.isCropping ? model.endCropSession(apply: true) : model.beginCrop()
                 }
-                .disabled(!model.isCropping && !model.canCrop)
+                // Not while the horizon line is showing: like the panel's Done, it would drop the line.
+                .disabled(model.isCropping ? model.cropSession?.mode == .horizon : !model.canCrop)
 
                 Divider()
 

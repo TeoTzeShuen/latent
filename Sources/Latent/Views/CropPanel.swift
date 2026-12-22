@@ -211,7 +211,10 @@ struct CropPanel: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button("Reset") { session.reset() }
+            Button("Reset") {
+                NumberField.endTyping(commit: false)
+                session.reset()
+            }
                 .disabled(!editing || session.editor.isAtFullFrame)
                 .help("Full frame, 0°, Original")
             Button("Cancel") { model.endCropSession(apply: false) }
@@ -259,8 +262,21 @@ struct NumberField: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// Ends typing in whichever of these fields has it, keeping or dropping what was typed. Clicking a button doesn't: buttons
+    /// don't take the keyboard focus. The window needn't be the key one (quitting, or a menu command from another window).
+    static func endTyping(commit: Bool) {
+        for window in NSApp.windows {
+            guard let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
+                  let coordinator = (editor.delegate as? NSTextField)?.delegate as? Coordinator else { continue }
+            coordinator.cancelled = !commit
+            window.makeFirstResponder(nil)
+            coordinator.cancelled = false
+        }
+    }
+
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: text)
+        context.coordinator.shown = text
         field.delegate = context.coordinator
         field.alignment = alignment
         field.controlSize = .small
@@ -275,20 +291,28 @@ struct NumberField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
         // Don't replace what is being typed.
-        if field.currentEditor() == nil, field.stringValue != text { field.stringValue = text }
+        if field.currentEditor() == nil { context.coordinator.show(text, in: field) }
         field.setAccessibilityLabel(label)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: NumberField?
-        private var cancelled = false
+        fileprivate var cancelled = false
+        /// The value put into the field, to tell whether anything else was typed.
+        fileprivate var shown = ""
+
+        fileprivate func show(_ text: String, in field: NSTextField) {
+            shown = text
+            if field.stringValue != text { field.stringValue = text }
+        }
 
         func controlTextDidEndEditing(_ notification: Notification) {
             guard let field = notification.object as? NSTextField, let parent else { return }
-            if cancelled {
+            // Left as it was: committing would set the value again, rounded to what the field shows.
+            if cancelled || field.stringValue == shown {
                 cancelled = false
-                field.stringValue = parent.text
+                show(parent.text, in: field)
                 return
             }
             let entered = field.stringValue
@@ -296,7 +320,7 @@ struct NumberField: NSViewRepresentable {
             // Refused or rounded: show what the crop actually has.
             DispatchQueue.main.async { [weak field] in
                 guard let field, field.currentEditor() == nil else { return }
-                field.stringValue = self.parent?.text ?? entered
+                self.show(self.parent?.text ?? entered, in: field)
             }
         }
 

@@ -38,6 +38,7 @@ struct Microscope3DExtractUniforms {
     float  dSpanCh;
     float  isReversal;
     uint   grainHabit;   // 0 = tabular, 1 = cubic, 2 = octahedral
+    float  keepFraction; // Share of the crystals written as instances; below 1 only when they would not all fit
 };
 
 struct Microscope3DRayGridUniforms {
@@ -106,6 +107,8 @@ kernel void m3d_extract_crystals(
 
     for (uint k = 0u; k < nSites; ++k) {
         uint crng = pcgHash(rng ^ (k * 0x9e3779b9u));
+        // Its own hash, so which crystals are left out has nothing to do with their development, size or position.
+        float uKeep = float(pcgHash(crng ^ 0x5bd1e995u) >> 8u) * (1.0f / 16777216.0f);
         float uDev = float(crng >> 8u) * (1.0f / 16777216.0f);
         float jx = rand01(crng);
         float jy = rand01(crng);
@@ -154,6 +157,7 @@ kernel void m3d_extract_crystals(
         if (isDev != 0u) {
             atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);
         }
+        if (uKeep >= u.keepFraction) continue;
 
         float zNorm = clamp(log(max(uSize, 1e-4f) / max(1.0f - uSize, 1e-4f)) * 0.55f, -2.8f, 2.8f);
         float areaMult = exp(u.sizeSpread * zNorm - 0.5f * u.sizeSpread * u.sizeSpread);

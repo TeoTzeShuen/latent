@@ -934,7 +934,9 @@ final class Microscope3DNSView: NSView {
                 labelCacheKey = geometryKey
             }
         } else {
+            // The next data may get the address of the old one, which the keys identify it by.
             labelCacheKey = nil
+            rayCacheKey = nil
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             leaderShapeLayer.path = nil

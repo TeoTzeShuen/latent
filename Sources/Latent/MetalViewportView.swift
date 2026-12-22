@@ -265,7 +265,6 @@ final class MetalCanvasNSView: NSView {
         guard let ctx = metalContext,
               let pso = renderPSO,
               let ml = metalLayer,
-              let tex = afterTexture,
               bounds.width > 1,
               bounds.height > 1 else {
             return
@@ -286,12 +285,20 @@ final class MetalCanvasNSView: NSView {
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
             return
         }
+        // Without a photo only the background is drawn; skipping the frame would leave the last photo on screen.
+        if let tex = afterTexture { encode(tex, size: drawable.texture, pso: pso, into: enc) }
+        enc.endEncoding()
 
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
+    private func encode(_ tex: MTLTexture, size target: MTLTexture, pso: MTLRenderPipelineState, into enc: MTLRenderCommandEncoder) {
         let picture = pictureSize(of: tex)
         let layout = layout(imageSize: picture)
         let shader = layout.shaderTransform
         var uniforms = DisplayBlitUniforms(
-            viewportSize: SIMD2<Float>(Float(drawable.texture.width), Float(drawable.texture.height)),
+            viewportSize: SIMD2<Float>(Float(target.width), Float(target.height)),
             imageSize: SIMD2<Float>(Float(picture.width), Float(picture.height)),
             pan: shader.pan,
             zoom: shader.zoom,
@@ -312,10 +319,6 @@ final class MetalCanvasNSView: NSView {
         enc.setFragmentTexture(beforeTexture ?? tex, index: 1)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<DisplayBlitUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        enc.endEncoding()
-
-        cmdBuf.present(drawable)
-        cmdBuf.commit()
     }
 
     // MARK: - Coordinate Mapping

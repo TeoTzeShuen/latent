@@ -241,6 +241,7 @@ actor RenderWorker {
 
     func removeCachedProxies(frameID: UUID) {
         proxyCache.removeAll { $0.frameID == frameID }
+        if tableStrip?.source.frameID == frameID { tableStrip = nil }
     }
 
     /// How the active frame was decoded, so a later full decode reproduces it.
@@ -757,6 +758,8 @@ final class DarkroomViewModel {
     private var pendingMicroscope3DExtract: Bool = false
     private var microscope3DWindowController: Microscope3DWindowController?
     private var activeCancelFlag: AtomicCancelFlag?
+    /// What the running develop was started with; nil during an export, which keeps the settings it was started with.
+    private var runningDevelopOptions: RenderOptions?
     private var activeJobToken: UUID?
 
     private static func storedProxyCacheCapacity() -> Int {
@@ -870,7 +873,9 @@ final class DarkroomViewModel {
     }
 
     private func saveCatalog(wait: Bool) {
-        commitPendingHistory()
+        // Only on quit: a periodic save in the middle of a slider drag must not split it into several history steps.
+        // An edit saved ahead of its history is put right by `restoreCatalog`.
+        if wait { commitPendingHistory() }
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
         let persisted: [CatalogFrame] = frames.compactMap { frame in
@@ -1000,9 +1005,8 @@ final class DarkroomViewModel {
             statusNotice = notice
             return
         }
-        let cropOnly = changesOnlyCrop(to: edit)
         // A crop moves no film setting: whatever is on screen, including a full-resolution develop, stays.
-        if !cropOnly { cancelDevelop() }
+        let cropOnly = changesOnlyCrop(to: edit)
         let oldDecode = decodeMode
         let oldHighlight = highlightMode
         statusNotice = nil
@@ -1117,7 +1121,6 @@ final class DarkroomViewModel {
     private func restoreHistoryEdit(_ edit: CatalogFrameEdit, notice: String) {
         guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
         let cropOnly = changesOnlyCrop(to: edit)
-        if !cropOnly { cancelDevelop() }
         let oldDecode = decodeMode
         let oldHighlight = highlightMode
         frames[idx].edit = edit
@@ -1678,9 +1681,17 @@ final class DarkroomViewModel {
         loadGeneration &+= 1
         pendingLoadFrameID = nil
         isLoadingFrame = false
+        clearDisplayedPhoto()
+        showingFullRes = false
+    }
+
+    /// Nothing to show: the photo was closed or its file is missing.
+    private func clearDisplayedPhoto() {
         displayedAfterTexture = nil
         displayedBeforeTexture = nil
-        showingFullRes = false
+        microscopeTexture = nil
+        microscopeMetrics = nil
+        microscope3DData = nil
     }
 
     func loadSyntheticChart() {
@@ -1705,7 +1716,10 @@ final class DarkroomViewModel {
         illuminantPreset = .blackbodyDaylight
         useNativeWB = false
         manualKelvin = min(max(cct, 2400.0), 10000.0)
-        manualDuv = min(max(activeMetadata.asShotDuv ?? 0.0, -0.015), 0.015)
+        // Measured from the Planckian locus; the Tint setting counts from the light at this Kelvin.
+        manualDuv = activeMetadata.asShotDuv.map {
+            Spectral.tint(forDuv: min(max($0, -0.015), 0.015), kelvin: manualKelvin)
+        } ?? 0.0
         suppressParameterRender = false
         pendingExplicitHistoryLabel = "As-Shot White Balance"
         onParameterChanged()
@@ -1754,8 +1768,7 @@ final class DarkroomViewModel {
             pendingLoadFrameID = nil
             isLoadingFrame = false
             isDecodingRaw = false
-            displayedAfterTexture = nil
-            displayedBeforeTexture = nil
+            clearDisplayedPhoto()
             errorMessage = "File not found: \(frames[idx].sourceURL?.path ?? frames[idx].name)"
             return
         }
@@ -1863,8 +1876,7 @@ final class DarkroomViewModel {
                 if let i = self.frames.firstIndex(where: { $0.id == frameID }), self.frames[i].fileRef != nil {
                     if self.frames[i].resolveFileRefs() { self.scheduleCatalogSave() }
                     if self.frames[i].isOffline {
-                        self.displayedAfterTexture = nil
-                        self.displayedBeforeTexture = nil
+                        self.clearDisplayedPhoto()
                         self.errorMessage = "File not found: \(self.frames[i].sourceURL?.path ?? self.frames[i].name)"
                         continue
                     }
@@ -1940,6 +1952,8 @@ final class DarkroomViewModel {
         if let worker {
             locateInvalidationTask = Task { await worker.removeCachedProxies(frameID: frameID) }
         }
+        stripRenderedFor = stripRenderedFor.filter { $0.value.source.frameID != frameID }
+        scheduleStripRender()
 
         if library.tab == .darkroom, !frames[i].isOffline, frameID == activeFrameID || !isLoadingFrame {
             selectFrame(frameID)
@@ -2035,6 +2049,7 @@ final class DarkroomViewModel {
         if !suppressEditCapture {
             captureActiveFrameEdit()
         }
+        if let running = runningDevelopOptions, !isCurrentDevelop(running) { cancelDevelop() }
         showingFullRes = false
         statusNotice = nil
         scheduleProxyRender()
@@ -2296,8 +2311,10 @@ final class DarkroomViewModel {
         statusNotice = nil
 
         let opts = currentDevelopOptions
+        runningDevelopOptions = opts
 
         Task {
+            defer { runningDevelopOptions = nil }
             do {
                 try await ensureFullImage(
                     worker: worker, frameID: frameID, options: opts,
@@ -2315,6 +2332,8 @@ final class DarkroomViewModel {
                         }
                     }
                 )
+                // The last stage can't be interrupted, so a cancelled develop may still come back.
+                guard !cancelFlag.isCancelled, self.isCurrentDevelop(opts) else { throw FilmPipelineError.cancelled }
                 guard self.activeJobToken == jobToken else { return }
                 self.isDeveloping = false
                 self.activeCancelFlag = nil
@@ -2338,6 +2357,7 @@ final class DarkroomViewModel {
                 self.activeCancelFlag = nil
                 self.activeJobToken = nil
                 self.statusNotice = "Development cancelled"
+                self.scheduleProxyRender()
             } catch {
                 guard self.activeJobToken == jobToken else { return }
                 self.isDeveloping = false
@@ -2368,6 +2388,13 @@ final class DarkroomViewModel {
         guard !cancelFlag.isCancelled, activeFrameID == frameID else { throw FilmPipelineError.cancelled }
         developBannerText = restoreBanner
         developProgress = 0.0
+    }
+
+    /// Whether a develop started with `options` still shows the current settings. The grain switch only concerns the preview.
+    private func isCurrentDevelop(_ options: RenderOptions) -> Bool {
+        var current = currentDevelopOptions
+        current.grainMode = options.grainMode
+        return current == options
     }
 
     func cancelDevelop() {
@@ -2540,7 +2567,7 @@ final class DarkroomViewModel {
     }
     /// Rendered strip thumbnails by `FilmStripItem.id`; a stale image stays until its replacement arrives.
     var stripThumbnails: [String: NSImage] = [:]
-    private var stripRenderedFor: [String: (frameID: UUID, options: RenderOptions, crop: FrameCrop?)] = [:]
+    private var stripRenderedFor: [String: (source: ProxyCacheKey, options: RenderOptions, crop: FrameCrop?)] = [:]
     private var visibleStripItems: Set<String> = []
     private var stripRenderTask: Task<Void, Never>?
 
@@ -2654,11 +2681,13 @@ final class DarkroomViewModel {
             tableSource = await smallCopy(of: frameID)
             guard tableSource != nil else { return }
         }
+        // Taken now: if the RAW settings change during the pass, its pictures don't count as rendered with the new ones.
+        let source = tableSource?.key ?? ProxyCacheKey(frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode)
         let stripCrop = onTable ? library.frame(frameID)?.edit?.crop : crop
         for item in filmStripItems where visibleStripItems.contains(item.id) {
             guard !Task.isCancelled, stripFrameID == frameID, (library.tab == .lightTable) == onTable else { return }
             let opts = stripOptions(for: item)
-            if let done = stripRenderedFor[item.id], done.frameID == frameID, done.options == opts, done.crop == stripCrop { continue }
+            if let done = stripRenderedFor[item.id], done.source == source, done.options == opts, done.crop == stripCrop { continue }
             do {
                 let data: Data?
                 if let tableSource {
@@ -2671,7 +2700,7 @@ final class DarkroomViewModel {
                 guard let data else { return }
                 guard !Task.isCancelled, stripFrameID == frameID else { return }
                 stripThumbnails[item.id] = NSImage(data: data)
-                stripRenderedFor[item.id] = (frameID, opts, stripCrop)
+                stripRenderedFor[item.id] = (source, opts, stripCrop)
             } catch {
                 continue
             }

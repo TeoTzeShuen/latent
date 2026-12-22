@@ -25,7 +25,7 @@ func printUsage() {
       --decode-wb <camera|auto|ambient> RAW decode WB mode (default: camera; ambient preserves real light color)
       --highlights <clip|unclip|blend|reconstruct|gpu-bayer> RAW highlight headroom mode (default: clip)
       --wb <auto|raw|kelvin>           Scene illuminant Kelvin, e.g. 3200, 5500, raw, auto (default: auto)
-      --duv <float>                    Scene illuminant CIE 1960 Δuv tint in -0.03...0.03 (+ green, - magenta)
+      --duv <float>                    Tint of the --wb light as a CIE 1960 Δuv offset in -0.03...0.03 (+ green, - magenta)
       --illuminant <auto|f2|f7|f11|led_warm|led_cool|led_rgb|hps|metal_halide>
                                        Measured CIE 15 scene illuminant SPD preset (default: auto)
       --filter <none|85b|85|80a|81ef|82c> Physical on-lens color-conversion filter (default: none)
@@ -466,7 +466,7 @@ do {
             if let rawK = inputImage.metadata.asShotKelvin {
                 wbKelvin = rawK
                 if wbDuv == nil {
-                    wbDuv = inputImage.metadata.asShotDuv
+                    wbDuv = inputImage.metadata.asShotDuv.map { Spectral.tint(forDuv: $0, kelvin: rawK) }
                 }
             }
         }

@@ -123,6 +123,8 @@ final class CropSession {
     @discardableResult
     func setCustomRatio(_ a: Double, _ b: Double) -> Bool {
         guard CropRatio.fixed(a, b).isValid else { return false }
+        // Choosing a ratio again would put back its largest box and undo a resize by hand.
+        guard editor.crop.ratio != .fixed(a, b) else { return true }
         customRatio = (a, b)
         customChosen = true
         editor.selectRatio(.fixed(a, b), asWritten: true)

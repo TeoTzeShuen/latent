@@ -51,6 +51,8 @@ extension DarkroomViewModel {
     /// leaves the edit and its history untouched. Safe to call with no session.
     func endCropSession(apply: Bool) {
         guard let session = cropSession else { return }
+        // A number still being typed belongs to the draft, so it has to arrive while the session is live.
+        NumberField.endTyping(commit: apply)
         cropSession = nil
         if !apply { announce("Crop cancelled") }
         guard apply, session.editor.hasChanges, session.frameID == activeFrameID else { return }

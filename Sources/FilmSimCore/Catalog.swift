@@ -282,25 +282,17 @@ public struct CatalogStore: Sendable {
     public func load() -> CatalogLoadResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: catalogURL.path) else {
-            return loadLegacy()
-        }
-        let decoder = Self.makeDecoder()
-
-        if let data = try? Data(contentsOf: catalogURL) {
-            if let version = (try? decoder.decode(SchemaProbe.self, from: data))?.schemaVersion,
-               version > LatentCatalog.currentSchemaVersion {
-                let warning = "This catalog was saved by a newer version of Latent. Changes made here won't be saved."
-                var result = CatalogLoadResult(catalog: .empty, warning: warning, isReadOnly: true)
-                if let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
-                    result = Self.validated(catalog, warnings: [warning])
-                    result.isReadOnly = true
-                }
+            // Moved aside as damaged by a launch that never got to save, or deleted by hand. On a first run there is no backup.
+            if let data = try? Data(contentsOf: backupURL),
+               let result = Self.decoded(data, warnings: ["The catalog file was missing and has been restored from backup."]) {
                 return result
             }
-            if let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
-                try? data.write(to: backupURL, options: .atomic)
-                return Self.validated(catalog, warnings: [])
-            }
+            return loadLegacy()
+        }
+
+        if let data = try? Data(contentsOf: catalogURL), let result = Self.decoded(data, warnings: []) {
+            if !result.isReadOnly { try? data.write(to: backupURL, options: .atomic) }
+            return result
         }
 
         // catalog.json is unreadable or corrupt: move it aside so a later save can't overwrite it.
@@ -312,11 +304,8 @@ public struct CatalogStore: Sendable {
         }
 
         if let data = try? Data(contentsOf: backupURL),
-           let catalog = try? decoder.decode(LatentCatalog.self, from: data) {
-            return Self.validated(
-                catalog,
-                warnings: ["The catalog was damaged and has been restored from backup. \(asideNote)"]
-            )
+           let result = Self.decoded(data, warnings: ["The catalog was damaged and has been restored from backup. \(asideNote)"]) {
+            return result
         }
         let legacy = loadLegacy()
         if !legacy.catalog.frames.isEmpty {
@@ -332,6 +321,20 @@ public struct CatalogStore: Sendable {
     }
 
     private struct SchemaProbe: Decodable { let schemaVersion: Int }
+
+    /// The catalog in `data` (the main file or its backup); nil if it can't be read. One from a newer Latent is read-only.
+    private static func decoded(_ data: Data, warnings: [String]) -> CatalogLoadResult? {
+        let decoder = makeDecoder()
+        let catalog = try? decoder.decode(LatentCatalog.self, from: data)
+        if let version = (try? decoder.decode(SchemaProbe.self, from: data))?.schemaVersion,
+           version > LatentCatalog.currentSchemaVersion {
+            let warning = "This catalog was saved by a newer version of Latent. Changes made here won't be saved."
+            var result = validated(catalog ?? .empty, warnings: warnings + [warning])
+            result.isReadOnly = true
+            return result
+        }
+        return catalog.map { validated($0, warnings: warnings) }
+    }
 
     /// Reads a schema 1 catalog without touching its files.
     private func loadLegacy() -> CatalogLoadResult {

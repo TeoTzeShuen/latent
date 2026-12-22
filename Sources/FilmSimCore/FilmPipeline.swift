@@ -14,7 +14,8 @@ public struct RenderOptions: Sendable, Equatable {
     public var exposureEV: Float
     /// Scene illuminant Kelvin; `nil` matches the film stock's native `balancedKelvin` (or D65 when input was decoded in `.physicalAmbient`).
     public var whiteBalanceKelvin: Float?
-    /// Scene illuminant CIE 1960 Δuv tint offset (+ greenish, - magenta); `nil` uses the canonical Planckian/D-series locus.
+    /// Tint of the scene illuminant as a CIE 1960 Δuv offset (+ greenish, - magenta) from the untinted light at that Kelvin;
+    /// `nil` or 0 is that light itself. A measured Δuv is relative to the Planckian locus: see `Spectral.tint(forDuv:kelvin:)`.
     public var whiteBalanceDuv: Float?
     /// Measured CIE 15 scene illuminant SPD preset (`.blackbodyDaylight` uses Kelvin/Δuv).
     public var illuminantPreset: SceneIlluminantPreset
@@ -267,7 +268,7 @@ private struct MicroscopeUniforms {
     var seed: UInt32
     var tileOriginY: UInt32
     var tileHeight: UInt32
-    var pad0: UInt32 = 0
+    var grainOff: UInt32
     var pad1: UInt32 = 0
     var originXUm: Float
     var originYUm: Float
@@ -384,6 +385,8 @@ public final class FilmPipeline: @unchecked Sendable {
     private let enlargerExposePSO: MTLComputePipelineState
     private let readoutPrintIrradPSO: MTLComputePipelineState
     private let crystalTiledPSO: MTLComputePipelineState
+    private let crystalTiledMicroDirPSO: MTLComputePipelineState
+    private let crystalTiledMicroDirFastPSO: MTLComputePipelineState
     private let crystalMicroscopePSO: MTLComputePipelineState
     let microscope3DExtractPSO: MTLComputePipelineState
     let microscope3DRayGridPSO: MTLComputePipelineState
@@ -421,6 +424,8 @@ public final class FilmPipeline: @unchecked Sendable {
         self.enlargerExposePSO = try context.makeComputePipeline(functionName: "enlarger_expose_paper", serialize: false)
         self.readoutPrintIrradPSO = try context.makeComputePipeline(functionName: "readout_print_from_irradiance", serialize: false)
         self.crystalTiledPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop", serialize: false)
+        self.crystalTiledMicroDirPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop_micro_dir", serialize: false)
+        self.crystalTiledMicroDirFastPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop_micro_dir_fast", serialize: false)
         self.crystalMicroscopePSO = try context.makeComputePipeline(functionName: "crystal_microscope", serialize: false)
         self.microscope3DExtractPSO = try context.makeComputePipeline(functionName: "m3d_extract_crystals", serialize: false)
         self.microscope3DRayGridPSO = try context.makeComputePipeline(functionName: "m3d_sample_ray_grid", serialize: false)
@@ -770,24 +775,60 @@ public final class FilmPipeline: @unchecked Sendable {
         return outTex
     }
 
-    /// `cropped` for a developed image on the CPU (export): uploads it, crops on the GPU and reads it back.
+    /// `cropped` for a developed image on the CPU (export). A tilted crop is resampled on the GPU; without tilt the pixels are
+    /// copied here, because a full-size upload and readback would take over a gigabyte for nothing.
     public func cropped(_ image: LinearImage, crop: FrameCrop?) throws -> LinearImage {
         guard let crop, !crop.isNoOp else { return image }
-        let source = try uploadInputTexture(from: image)
-        let tex = try cropped(source, crop: crop)
-        if tex === source { return image }
+        let mapping = crop.mapping(sourceWidth: Double(image.width), sourceHeight: Double(image.height))
+        if mapping.isAxisAligned { return Self.copied(image, mapping: mapping) }
+        // The pool lets go of the uploaded photo before the result is read back.
+        let tex = try autoreleasepool { try cropped(try uploadInputTexture(from: image), crop: crop) }
         return LinearImage(
             width: tex.width, height: tex.height, colorSpace: image.colorSpace,
             pixels: readback(tex, width: tex.width, height: tex.height), metadata: image.metadata
         )
     }
 
-    static func shouldRunGrain(prepared: PreparedStock, options: RenderOptions) -> Bool {
-        guard options.grainMode != .none,
-              options.grainScale.isFinite,
-              options.grainScale > 1e-4 else {
-            return false
+    /// The CPU counterpart of `crop_copy` in `CropResample.metal`: the same pixels, bit for bit.
+    private static func copied(_ image: LinearImage, mapping: CropMapping) -> LinearImage {
+        let region = mapping.copyRegion
+        let (w, h) = mapping.outputSize
+        let turns = mapping.quarterTurns
+        if turns == 0, w == image.width, h == image.height { return image }
+        let pixels = image.pixels.withUnsafeBufferPointer { srcBuf in
+            [Float](unsafeUninitializedCapacity: w * h * 4) { dstBuf, count in
+                // Each row of the result is written by one task only.
+                nonisolated(unsafe) let src = UnsafeRawPointer(srcBuf.baseAddress!)
+                nonisolated(unsafe) let dst = UnsafeMutableRawPointer(dstBuf.baseAddress!)
+                let pixelBytes = 4 * MemoryLayout<Float>.size
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    // Source pixel of the row's first pixel, and the step to the next one.
+                    let first: (x: Int, y: Int), step: Int
+                    switch turns {
+                    case 0: (first, step) = ((0, y), 1)
+                    case 1: (first, step) = ((y, region.height - 1), -image.width)
+                    case 2: (first, step) = ((region.width - 1, region.height - 1 - y), -1)
+                    default: (first, step) = ((region.width - 1 - y, 0), image.width)
+                    }
+                    let start = (region.y + first.y) * image.width + region.x + first.x
+                    for x in 0..<w {
+                        let pixel = src.loadUnaligned(fromByteOffset: (start + x * step) * pixelBytes, as: SIMD4<Float>.self)
+                        dst.storeBytes(of: pixel, toByteOffset: (y * w + x) * pixelBytes, as: SIMD4<Float>.self)
+                    }
+                }
+                count = w * h * 4
+            }
         }
+        return LinearImage(width: w, height: h, colorSpace: image.colorSpace, pixels: pixels, metadata: image.metadata)
+    }
+
+    static func shouldRunGrain(prepared: PreparedStock, options: RenderOptions) -> Bool {
+        options.grainMode != .none && hasGrain(prepared: prepared, options: options)
+    }
+
+    /// False when the Grain Scale is 0 or the stock has no crystals.
+    private static func hasGrain(prepared: PreparedStock, options: RenderOptions) -> Bool {
+        guard options.grainScale.isFinite, options.grainScale > 1e-4 else { return false }
         return prepared.stock.grain.crystalsPerSqUm.reduce(0, +) > 0
     }
 
@@ -986,7 +1027,8 @@ public final class FilmPipeline: @unchecked Sendable {
                     channelRadiusScale: SIMD4<Float>(gp.channelRadiusScale.x, gp.channelRadiusScale.y, gp.channelRadiusScale.z, isRevFlag)
                 )
 
-                enc.setComputePipelineState(crystalTiledPSO)
+                let microDirPSO = isFast ? crystalTiledMicroDirFastPSO : crystalTiledMicroDirPSO
+                enc.setComputePipelineState(!gp.isBW && microDir > 1e-4 ? microDirPSO : crystalTiledPSO)
                 enc.setTexture(macroDensityTex, index: 0)
                 enc.setTexture(grainTex, index: 1)
                 enc.setBytes(&gu, length: MemoryLayout<GrainUniforms>.stride, index: 0)
@@ -1037,6 +1079,8 @@ public final class FilmPipeline: @unchecked Sendable {
             filmHeight: filmHeight,
             isFast: false
         )
+        // Grain Scale 0 is "no grain", as in the normal render, and not the smallest scale, whose crystals take seconds to draw.
+        let grainOff = !FilmPipeline.hasGrain(prepared: prepared, options: options)
         let fovUm = max(0.05, fovMm.isFinite ? fovMm : 0.4) * 1000.0
         let microPitchUm = fovUm / Float(outputSize)
         let (originXUm, originYUm) = gp.patchOrigin(centerNormX: centerNormX, centerNormY: centerNormY, fovUm: fovUm)
@@ -1062,7 +1106,7 @@ public final class FilmPipeline: @unchecked Sendable {
         }
         let testsPerRow = max(testsPerPixel * Double(outputSize), 1.0)
         let microBudget = 2.0e9
-        let bandRows = max(16, min(outputSize, Int(microBudget / testsPerRow)))
+        let bandRows = grainOff ? outputSize : max(16, min(outputSize, Int(microBudget / testsPerRow)))
 
         var totalMicroMs = 0.0
         var cmdCount = 0
@@ -1081,6 +1125,7 @@ public final class FilmPipeline: @unchecked Sendable {
                 seed: options.seed,
                 tileOriginY: UInt32(yOrigin),
                 tileHeight: UInt32(sliceH),
+                grainOff: grainOff ? 1 : 0,
                 originXUm: originXUm,
                 originYUm: originYUm,
                 pitchUm: microPitchUm,
@@ -1115,7 +1160,7 @@ public final class FilmPipeline: @unchecked Sendable {
             yOrigin += sliceH
         }
 
-        let crystalsInPatch = gp.expectedCrystals(areaSqUm: Double(fovUm) * Double(fovUm))
+        let crystalsInPatch = grainOff ? 0 : gp.expectedCrystals(areaSqUm: Double(fovUm) * Double(fovUm))
         return (microDensityTex, totalMicroMs, crystalsInPatch, cmdCount)
     }
 
@@ -1435,7 +1480,7 @@ public final class FilmPipeline: @unchecked Sendable {
         var sceneIlluminant = Spectral.illuminantSpectrum(
             preset: options.illuminantPreset,
             kelvin: sceneKelvin,
-            duv: options.whiteBalanceDuv
+            tint: options.whiteBalanceDuv
         )
         if options.opticalFilter != .none {
             let filterTrans = Spectral.opticalFilterTransmittance(options.opticalFilter)

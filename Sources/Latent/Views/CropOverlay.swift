@@ -15,6 +15,7 @@ final class CropOverlayView: NSView {
     private var degrees = 0.0
     private var isRotating = false
     private var animating = false
+    private var isPlacingLine = false
 
     private enum Drag {
         case resize(x: Int, y: Int, from: SIMD2<Double>)
@@ -94,13 +95,7 @@ final class CropOverlayView: NSView {
         self.animating = animating
         self.insets = insets
         refresh()
-        // Tilt to Horizon starts with a level line across the photo; it needs the canvas to know where.
-        if mode == .horizon, horizon == nil, bounds.width > 1 {
-            let line = HorizonLine(map: screenMap)
-            DispatchQueue.main.async { [weak session] in
-                if session?.mode == .horizon, session?.horizon == nil { session?.horizon = line }
-            }
-        }
+        placeLineIfNeeded()
         setAccessibilityLabel(mode == .horizon
             ? "Tilt to Horizon line. Drag the rings onto the horizon."
             : "Crop box, \(CropSession.summary(of: editor.result))")
@@ -110,6 +105,20 @@ final class CropOverlayView: NSView {
     override func layout() {
         super.layout()
         refresh()
+        placeLineIfNeeded()
+    }
+
+    /// Tilt to Horizon starts with a level line across the photo; it needs the canvas to know where. A new overlay is updated
+    /// before it has a size, so layout asks too. Placed a moment later, because the session can't change during a view update.
+    private func placeLineIfNeeded() {
+        guard mode == .horizon, horizon == nil, bounds.width > 1, bounds.height > 1, !isPlacingLine else { return }
+        isPlacingLine = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            isPlacingLine = false
+            guard let session, session.mode == .horizon, session.horizon == nil else { return }
+            session.horizon = HorizonLine(map: screenMap)
+        }
     }
 
     private var screenMap: CropScreenMap {

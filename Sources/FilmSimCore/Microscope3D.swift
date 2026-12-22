@@ -644,6 +644,7 @@ private struct Microscope3DExtractUniforms {
     var dSpanCh: Float
     var isReversal: Float = 0.0
     var grainHabit: UInt32
+    var keepFraction: Float
 }
 
 private struct Microscope3DRayGridUniforms {
@@ -691,6 +692,10 @@ extension FilmPipeline {
         let expectedTotal = gp.expectedCrystalsDouble(areaSqUm: Double(clampedFovUm * clampedFovUm))
         let cappedEstimate = expectedTotal.isFinite ? min(expectedTotal * 1.35 + 512.0, Double(clampedMax)) : Double(clampedMax)
         let allocCapacity = min(clampedMax, max(2048, Int(cappedEstimate)))
+        // More crystals than fit: leave out the same share of every layer, instead of filling the buffer layer by layer until
+        // the last ones get nothing. Aims 3 sigma below the capacity, because the real count varies around the expected one.
+        let capacity = Double(allocCapacity)
+        let keepFraction = expectedTotal > capacity ? Float((capacity - 3.0 * capacity.squareRoot()) / expectedTotal) : 1.0
 
         guard let instBuf = context.device.makeBuffer(
             length: allocCapacity * MemoryLayout<Crystal3DInstance>.stride,
@@ -758,7 +763,8 @@ extension FilmPipeline {
                     sizeSpread: grain.sizeSpread,
                     dSpanCh: dSpanCh,
                     isReversal: (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0,
-                    grainHabit: prepared.stock.resolvedGrainHabit.gpuCode
+                    grainHabit: prepared.stock.resolvedGrainHabit.gpuCode,
+                    keepFraction: keepFraction
                 )
                 enc.setBytes(&u, length: MemoryLayout<Microscope3DExtractUniforms>.stride, index: 0)
 
@@ -803,7 +809,7 @@ extension FilmPipeline {
         let developedWritten = min(Int(statsPtr[4]), written)
         let totalInPatch = UInt64(statsPtr[1])
         let developedInPatch = UInt64(statsPtr[2])
-        let wasCapped = (statsPtr[3] != 0) || (totalInPatch > UInt64(allocCapacity))
+        let wasCapped = keepFraction < 1.0 || (statsPtr[3] != 0) || (totalInPatch > UInt64(allocCapacity))
 
         let rayPtr = rayBuf.contents().bindMemory(to: SIMD4<Float>.self, capacity: rayGridRes * rayGridRes)
         let raySamples = Array(UnsafeBufferPointer(start: rayPtr, count: rayGridRes * rayGridRes))

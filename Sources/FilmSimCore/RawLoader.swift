@@ -367,24 +367,27 @@ public enum RawLoader {
             }
         }
 
-        // Estimate each bracket's linear luminance mean (midtone brightness) to identify the middle reference bracket.
+        // Order the brackets by exposure to find the middle one, the reference. Clipped pixels count as 1.0 instead of being left
+        // out: more exposure can then only raise the mean. Without them a mostly clipped bracket is judged by its shadows alone
+        // and passes for the darkest.
         let pixelCount = w * h
         let strideStep = max(1, pixelCount / 16384)
-        func midtoneEstimate(_ img: LinearImage) -> Double {
+        func exposureLevel(_ img: LinearImage) -> Double {
             var sum = 0.0
             var cnt = 0.0
             for p in stride(from: 0, to: pixelCount, by: strideStep) {
                 let idx = p * 4
                 let y = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
-                if y.isFinite && y > 1e-4 && y < 0.85 {
-                    sum += y
+                if y.isFinite {
+                    sum += min(max(y, 0.0), 1.0)
                     cnt += 1.0
                 }
             }
             return cnt > 0 ? (sum / cnt) : 0.18
         }
 
-        let sortedIndices = images.indices.sorted { midtoneEstimate(images[$0]) < midtoneEstimate(images[$1]) }
+        let levels = images.map(exposureLevel)
+        let sortedIndices = images.indices.sorted { levels[$0] < levels[$1] }
         let ordered = sortedIndices.map { images[$0] }
         let refIdx = ordered.count / 2 // middle exposure as 1.0x reference anchor
         let refImg = ordered[refIdx]
@@ -428,8 +431,8 @@ public enum RawLoader {
             } else if let pr = photoR {
                 relExposures[i] = pr
             } else {
-                // Fallback for completely non-overlapping extreme brackets without EXIF: ratio of midtone estimates.
-                relExposures[i] = max(midtoneEstimate(ordered[i]) / max(midtoneEstimate(refImg), 1e-6), 1e-4)
+                // Fallback for completely non-overlapping extreme brackets without EXIF: ratio of mean levels.
+                relExposures[i] = max(levels[sortedIndices[i]] / max(levels[sortedIndices[refIdx]], 1e-6), 1e-4)
             }
         }
 

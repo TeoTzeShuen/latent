@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 public enum SpectralError: Error, LocalizedError {
     case missingResource(String)
@@ -174,16 +175,56 @@ public enum Spectral {
             return base
         }
         let targetDuv = max(-0.03, min(0.03, Double(rawDuv)))
+        let (origin, normal) = planckianNormal(kelvin: kelvin)
+        return spectrum(base, movedTo: origin + targetDuv * normal)
+    }
+
+    /// The illuminant at `kelvin` with the Tint setting applied: moved by `tint` (CIE 1960 Δuv, + greenish, - magenta) from its own
+    /// chromaticity. Daylight lies about 0.003 above the Planckian locus, so measuring a tint from the locus would make the
+    /// smallest green tint a step towards magenta.
+    public static func illuminantSpectrum(kelvin: Float, tint: Float?) -> [Float] {
+        let base = illuminantSpectrum(kelvin: kelvin)
+        guard let tint, tint.isFinite, tint != 0 else { return base }
+        // A little past 0.03, so that every measured Δuv up to 0.03 still has its tint.
+        let offset = max(-0.035, min(0.035, Double(tint)))
+        return spectrum(base, movedTo: chromaticityUV(base) + offset * planckianNormal(kelvin: kelvin).normal)
+    }
+
+    /// The Tint setting that gives a light measured at `duv` from the Planckian locus (a RAW file's as-shot Δuv).
+    public static func tint(forDuv duv: Float, kelvin: Float) -> Float {
+        let (origin, normal) = planckianNormal(kelvin: kelvin)
+        let baseDuv = simd_dot(chromaticityUV(illuminantSpectrum(kelvin: kelvin)) - origin, normal)
+        return Float(max(-0.03, min(0.03, Double(duv))) - baseDuv)
+    }
+
+    /// CIE 1960 `(u, v)` of a spectrum.
+    private static func chromaticityUV(_ spectrum: [Float]) -> SIMD2<Double> {
+        var x = 0.0, y = 0.0, z = 0.0
+        for i in 0..<bandCount {
+            let l = Double(spectrum[i])
+            x += l * Double(SpectralTables.cieX[i])
+            y += l * Double(SpectralTables.cieY[i])
+            z += l * Double(SpectralTables.cieZ[i])
+        }
+        let d = max(x + 15.0 * y + 3.0 * z, 1e-30)
+        return SIMD2(4.0 * x / d, 6.0 * y / d)
+    }
+
+    /// The Planckian locus at `kelvin` in CIE 1960 `(u, v)`, and the unit normal pointing to its green side.
+    private static func planckianNormal(kelvin: Float) -> (origin: SIMD2<Double>, normal: SIMD2<Double>) {
         let t = max(1500.0, min(25000.0, Double(kelvin)))
         let (uP, vP) = planckianChromaticityUV(kelvin: t)
         let (uP2, vP2) = planckianChromaticityUV(kelvin: t * 1.001)
         let tu = uP2 - uP
         let tv = vP2 - vP
         let tLen = max(hypot(tu, tv), 1e-12)
-        let nu = tv / tLen
-        let nv = -tu / tLen
-        let uTgt = uP + targetDuv * nu
-        let vTgt = vP + targetDuv * nv
+        return (SIMD2(uP, vP), SIMD2(tv / tLen, -tu / tLen))
+    }
+
+    /// `base` changed smoothly so that its chromaticity becomes `target` (CIE 1960 `(u, v)`); `base` itself if that is impossible.
+    private static func spectrum(_ base: [Float], movedTo target: SIMD2<Double>) -> [Float] {
+        let uTgt = target.x
+        let vTgt = target.y
         let denomXY = 2.0 * uTgt - 8.0 * vTgt + 4.0
         guard denomXY > 1e-6 && vTgt > 1e-6 else { return base }
         let xTgt = (3.0 * uTgt) / denomXY
@@ -236,15 +277,15 @@ public enum Spectral {
     }
 
     /// Returns a normalized 81-band scene illuminant SPD for either a measured CIE 15 lamp preset
-    /// or the continuous Planckian/CIE D-series `(kelvin, duv)` model.
+    /// or the continuous Planckian/CIE D-series `(kelvin, tint)` model.
     public static func illuminantSpectrum(
         preset: SceneIlluminantPreset,
         kelvin: Float,
-        duv: Float? = nil
+        tint: Float? = nil
     ) -> [Float] {
         switch preset {
         case .blackbodyDaylight:
-            return illuminantSpectrum(kelvin: kelvin, duv: duv)
+            return illuminantSpectrum(kelvin: kelvin, tint: tint)
         case .cieF2: return SpectralTables.cieF2
         case .cieF7: return SpectralTables.cieF7
         case .cieF11: return SpectralTables.cieF11

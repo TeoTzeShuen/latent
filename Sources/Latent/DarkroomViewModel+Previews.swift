@@ -56,6 +56,8 @@ extension DarkroomViewModel {
     }
 
     func generateMissingPreviews() {
+        // Asked for by hand: also try the photos that couldn't be read before.
+        previewFailures.removeAll()
         requestPreviews(frames.map(\.id))
         if previewTask == nil { library.show("All previews are up to date.") }
     }

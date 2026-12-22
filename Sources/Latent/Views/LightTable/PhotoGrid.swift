@@ -394,8 +394,8 @@ final class GridCollectionView: NSCollectionView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // Arrow keys work right away.
-        window?.makeFirstResponder(self)
+        // Arrow keys work right away. Not while a search is being typed: the grid comes back as soon as something matches.
+        if !(window?.firstResponder is NSText) { window?.makeFirstResponder(self) }
     }
 
     /// Like Finder's icon view: the click that brings the window forward also selects.

@@ -98,6 +98,7 @@ public struct DarkroomRecipe: Codable, Sendable, Equatable, Identifiable {
     public var gauge: FilmGauge
     public var exposureEV: Float
     public var whiteBalanceKelvin: Float?
+    /// Tint, measured from the untinted light at `whiteBalanceKelvin` (see `RenderOptions.whiteBalanceDuv`).
     public var whiteBalanceDuv: Float?
     public var illuminantPreset: SceneIlluminantPreset?
     public var opticalFilter: OpticalFilter?
@@ -690,12 +691,19 @@ public final class AddonLibrary: @unchecked Sendable {
     }
 
     private func copyReplacing(from src: URL, to dst: URL, fm: FileManager) throws {
-        if src.standardizedFileURL == dst.standardizedFileURL {
+        // Links resolved: the add-ons folder may have been reached through one, and then the two paths differ for one file.
+        let src = src.resolvingSymlinksInPath().standardizedFileURL
+        if src == dst.resolvingSymlinksInPath().standardizedFileURL {
             return
         }
+        // Copied next to the destination first, so a copy that fails leaves the installed file alone.
+        let temp = dst.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: temp) }
+        try fm.copyItem(at: src, to: temp)
         if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
+            _ = try fm.replaceItemAt(dst, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: dst)
         }
-        try fm.copyItem(at: src, to: dst)
     }
 }

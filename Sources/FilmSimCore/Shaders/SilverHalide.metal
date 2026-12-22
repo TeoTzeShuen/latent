@@ -38,7 +38,7 @@ struct MicroscopeUniforms {
     uint seed;
     uint tileOriginY;
     uint tileHeight;
-    uint pad0;
+    uint grainOff;     // 1 = show the macro density as it is, without crystals
     uint pad1;
     float originXUm;   // Physical film origin of microscope viewport (um)
     float originYUm;
@@ -75,8 +75,12 @@ inline float couplerComp(float m, float C, float eta) {
 // ---------------------------------------------------------------------------
 // 1. Threadgroup-Cooperative Silver Halide Crystal & Dye-Cloud Kernel
 //    (Powers both `--grain-mode crystal` [full 14.7B crystals] and `--grain-mode fast`)
-//    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile.
+//    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile (up to 17 KB with Micro-DIR).
+//    BORDER = 0 is the plain kernel. Micro-DIR mixes each sub-pixel with its neighbours, so its variants also develop a border
+//    of the tiles around each tile (the crystals are the same ones, they come from the hash); without it the smoothing stops at
+//    the tile edge and leaves a 16 px grid. BORDER is 1 sub-pixel for the 3x3 mean, and 2 more for the fast mode's own dye-cloud filter.
 // ---------------------------------------------------------------------------
+template <int BORDER>
 kernel void crystal_tiled_develop(
     texture2d<float, access::sample> macroDensityTex [[texture(0)]],
     texture2d<float, access::write> outDensityTex [[texture(1)]],
@@ -86,10 +90,13 @@ kernel void crystal_tiled_develop(
     uint2 tid [[thread_position_in_threadgroup]],
     uint lid [[thread_index_in_threadgroup]]
 ) {
-    // 16x16 pixels -> 32x32 sub-pixel transmittance grid (2x2 sub-pixels per output pixel) = 12 KB SRAM.
-    threadgroup atomic_uint tgSubDemand[1024];
-    threadgroup float tgChanDensity[1024];
-    threadgroup float tgFastScratch[1024];
+    // 16x16 pixels -> 32x32 sub-pixel transmittance grid (2x2 sub-pixels per output pixel), plus the border on each side.
+    constexpr int grid = 32 + 2 * BORDER;
+    constexpr int gridMax = grid - 1;
+    constexpr uint gridCells = uint(grid * grid);
+    threadgroup atomic_uint tgSubDemand[gridCells];
+    threadgroup float tgChanDensity[gridCells];
+    threadgroup float tgFastScratch[gridCells];
 
     constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     const uint tileX0 = u.tileOriginX + tgid.x * 16u;
@@ -111,6 +118,9 @@ kernel void crystal_tiled_develop(
     const float tileMaxXUm = tileMinXUm + 16.0f * pitchUm;
     const float tileMaxYUm = tileMinYUm + 16.0f * pitchUm;
 
+    const float gridMinXUm = tileMinXUm - float(BORDER) * subPitchUm;
+    const float gridMinYUm = tileMinYUm - float(BORDER) * subPitchUm;
+
     const uint channels = (u.isBW != 0u) ? 1u : 3u;
     float3 finalDensity = float3(0.0f);
     const float sigmaSize = u.sizeSpread;
@@ -118,12 +128,8 @@ kernel void crystal_tiled_develop(
     const float maxRadiusScale = sqrt(exp(2.8f * sigmaSize - 0.5f * sigmaSize * sigmaSize));
 
     for (uint ch = 0u; ch < channels; ++ch) {
-        // Clear 32x32 channel density accumulator (4 sub-pixels per thread).
-        uint b00 = (tid.y * 2u) * 32u + (tid.x * 2u);
-        tgChanDensity[b00] = 0.0f;
-        tgChanDensity[b00 + 1u] = 0.0f;
-        tgChanDensity[b00 + 32u] = 0.0f;
-        tgChanDensity[b00 + 33u] = 0.0f;
+        // Clear the channel density accumulator. The threads share out the grid's sub-pixels, here and below.
+        for (uint i = lid; i < gridCells; i += 256u) tgChanDensity[i] = 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float dSpanCh = max(u.dSpan[ch], 0.1f);
@@ -131,11 +137,8 @@ kernel void crystal_tiled_develop(
         float chRScale = max(u.channelRadiusScale[ch], 0.1f);
 
         for (uint s = 0u; s < 3u; ++s) {
-            // Clear 32x32 sublayer demand grid.
-            atomic_store_explicit(&tgSubDemand[b00], 0u, memory_order_relaxed);
-            atomic_store_explicit(&tgSubDemand[b00 + 1u], 0u, memory_order_relaxed);
-            atomic_store_explicit(&tgSubDemand[b00 + 32u], 0u, memory_order_relaxed);
-            atomic_store_explicit(&tgSubDemand[b00 + 33u], 0u, memory_order_relaxed);
+            // Clear the sublayer demand grid.
+            for (uint i = lid; i < gridCells; i += 256u) atomic_store_explicit(&tgSubDemand[i], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             float wSub = u.subWeights[s];
@@ -153,7 +156,7 @@ kernel void crystal_tiled_develop(
 
             // Cutoff radius including log-normal polymorphism (z <= 2.8) so large clouds aren't clipped at tile borders.
             float rCut = ((u.isBW != 0u) ? (1.5f * radiusUm) : (2.6f * radiusUm)) * maxRadiusScale;
-            float padUm = max(rCut, subPitchUm);
+            float padUm = max(rCut, subPitchUm) + float(BORDER) * subPitchUm;
 
             int cx0 = int(floor((tileMinXUm - padUm) / cellUm));
             int cx1 = int(floor((tileMaxXUm + padUm) / cellUm));
@@ -218,25 +221,25 @@ kernel void crystal_tiled_develop(
                     float cellMinY = float(cy) * cellUm;
                     float cellMaxY = cellMinY + cellUm;
 
-                    int sx0 = max(0, int(floor((cellMinX - tileMinXUm) * invSubPitchUm)));
-                    int sx1 = min(31, int(floor((cellMaxX - tileMinXUm) * invSubPitchUm)));
-                    int sy0 = max(0, int(floor((cellMinY - tileMinYUm) * invSubPitchUm)));
-                    int sy1 = min(31, int(floor((cellMaxY - tileMinYUm) * invSubPitchUm)));
+                    int sx0 = max(0, int(floor((cellMinX - gridMinXUm) * invSubPitchUm)));
+                    int sx1 = min(gridMax, int(floor((cellMaxX - gridMinXUm) * invSubPitchUm)));
+                    int sy0 = max(0, int(floor((cellMinY - gridMinYUm) * invSubPitchUm)));
+                    int sy1 = min(gridMax, int(floor((cellMaxY - gridMinYUm) * invSubPitchUm)));
 
                     for (int sy = sy0; sy <= sy1; ++sy) {
-                        float binMinY = tileMinYUm + float(sy) * subPitchUm;
+                        float binMinY = gridMinYUm + float(sy) * subPitchUm;
                         float binMaxY = binMinY + subPitchUm;
                         float ovY = max(0.0f, min(cellMaxY, binMaxY) - max(cellMinY, binMinY));
                         if (ovY <= 0.0f) continue;
                         for (int sx = sx0; sx <= sx1; ++sx) {
-                            float binMinX = tileMinXUm + float(sx) * subPitchUm;
+                            float binMinX = gridMinXUm + float(sx) * subPitchUm;
                             float binMaxX = binMinX + subPitchUm;
                             float ovX = max(0.0f, min(cellMaxX, binMaxX) - max(cellMinX, binMinX));
                             if (ovX <= 0.0f) continue;
                             float fracOfBin = (ovX * ovY) * invSubArea;
                             uint addFixed = uint(densityInCell * fracOfBin * FIXED_SCALE + 0.5f);
                             if (addFixed > 0u) {
-                                atomic_fetch_add_explicit(&tgSubDemand[sy * 32 + sx], addFixed, memory_order_relaxed);
+                                atomic_fetch_add_explicit(&tgSubDemand[sy * grid + sx], addFixed, memory_order_relaxed);
                             }
                         }
                     }
@@ -261,8 +264,8 @@ kernel void crystal_tiled_develop(
 
                         float gx = (float(cx) + jx) * cellUm;
                         float gy = (float(cy) + jy) * cellUm;
-                        float fx = (gx - tileMinXUm) * invSubPitchUm - 0.5f;
-                        float fy = (gy - tileMinYUm) * invSubPitchUm - 0.5f;
+                        float fx = (gx - gridMinXUm) * invSubPitchUm - 0.5f;
+                        float fy = (gy - gridMinYUm) * invSubPitchUm - 0.5f;
 
                         if (subPitchUm >= rCrystal * 1.4f) {
                             // Sub-pixel wider than crystal: exact mass-conserving 2x2 bilinear footprint!
@@ -273,17 +276,17 @@ kernel void crystal_tiled_develop(
                             float wx0 = 1.0f - wx1;
                             float wy0 = 1.0f - wy1;
 
-                            if (ix >= 0 && ix < 32 && iy >= 0 && iy < 32) {
-                                atomic_fetch_add_explicit(&tgSubDemand[iy * 32 + ix], uint(mass * wx0 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
+                            if (ix >= 0 && ix < grid && iy >= 0 && iy < grid) {
+                                atomic_fetch_add_explicit(&tgSubDemand[iy * grid + ix], uint(mass * wx0 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
                             }
-                            if (ix + 1 >= 0 && ix + 1 < 32 && iy >= 0 && iy < 32) {
-                                atomic_fetch_add_explicit(&tgSubDemand[iy * 32 + (ix + 1)], uint(mass * wx1 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
+                            if (ix + 1 >= 0 && ix + 1 < grid && iy >= 0 && iy < grid) {
+                                atomic_fetch_add_explicit(&tgSubDemand[iy * grid + (ix + 1)], uint(mass * wx1 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
                             }
-                            if (ix >= 0 && ix < 32 && iy + 1 >= 0 && iy + 1 < 32) {
-                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * 32 + ix], uint(mass * wx0 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
+                            if (ix >= 0 && ix < grid && iy + 1 >= 0 && iy + 1 < grid) {
+                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * grid + ix], uint(mass * wx0 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
                             }
-                            if (ix + 1 >= 0 && ix + 1 < 32 && iy + 1 >= 0 && iy + 1 < 32) {
-                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * 32 + (ix + 1)], uint(mass * wx1 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
+                            if (ix + 1 >= 0 && ix + 1 < grid && iy + 1 >= 0 && iy + 1 < grid) {
+                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * grid + (ix + 1)], uint(mass * wx1 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
                             }
                         } else {
                             // High-res / fine pitch: explicit radial Jarvis dye cloud or Nutting silver disk!
@@ -309,9 +312,9 @@ kernel void crystal_tiled_develop(
                             float normMass = mass / wSum;
 
                             // Deposit pass: the normalization above spans the whole footprint, but only the
-                            // part inside the 32x32 grid is written.
-                            int sy0 = max(cySub - radSub, 0), sy1 = min(cySub + radSub, 31);
-                            int sx0 = max(cxSub - radSub, 0), sx1 = min(cxSub + radSub, 31);
+                            // part inside the grid is written.
+                            int sy0 = max(cySub - radSub, 0), sy1 = min(cySub + radSub, gridMax);
+                            int sx0 = max(cxSub - radSub, 0), sx1 = min(cxSub + radSub, gridMax);
                             for (int sy = sy0; sy <= sy1; ++sy) {
                                 for (int sx = sx0; sx <= sx1; ++sx) {
                                     float distUm = length(float2(float(sx) - fx, float(sy) - fy)) * subPitchUm;
@@ -321,7 +324,7 @@ kernel void crystal_tiled_develop(
                                             : exp(-distUm / max(rCrystal, 0.05f));
                                         uint addFixed = uint(normMass * wt * FIXED_SCALE + 0.5f);
                                         if (addFixed > 0u) {
-                                            atomic_fetch_add_explicit(&tgSubDemand[sy * 32 + sx], addFixed, memory_order_relaxed);
+                                            atomic_fetch_add_explicit(&tgSubDemand[sy * grid + sx], addFixed, memory_order_relaxed);
                                         }
                                     }
                                 }
@@ -335,11 +338,10 @@ kernel void crystal_tiled_develop(
 
             // In-SRAM 3x3 / 5x5 Jarvis exponential dye-cloud filter in fastMode (~0.05 ms)
             // aligns fast-mode Wiener NPS spatial correlation with crystal-by-crystal mode.
-            uint idxs[4] = { b00, b00 + 1u, b00 + 32u, b00 + 33u };
             bool applyJarvisFast = (u.fastMode != 0u) && (radiusUm > 0.25f * subPitchUm);
             if (applyJarvisFast) {
-                for (int m = 0; m < 4; ++m) {
-                    tgFastScratch[idxs[m]] = float(atomic_load_explicit(&tgSubDemand[idxs[m]], memory_order_relaxed)) * INV_FIXED_SCALE;
+                for (uint i = lid; i < gridCells; i += 256u) {
+                    tgFastScratch[i] = float(atomic_load_explicit(&tgSubDemand[i], memory_order_relaxed)) * INV_FIXED_SCALE;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -354,19 +356,19 @@ kernel void crystal_tiled_develop(
                 float w22 = (rad == 2) ? ((u.isBW != 0u) ? smoothstep(1.35f, 0.55f, 2.82842712f * s) : exp(-2.82842712f * s)) : 0.0f;
                 float invWSum = 1.0f / max(w0 + 4.0f * w1 + 4.0f * wD + 4.0f * w2 + 8.0f * w21 + 4.0f * w22, 1e-6f);
 
-                for (int m = 0; m < 4; ++m) {
-                    int sx = int(idxs[m] & 31u);
-                    int sy = int(idxs[m] >> 5u);
-                    int xm1 = max(sx - 1, 0), xp1 = min(sx + 1, 31);
-                    int ym1 = max(sy - 1, 0), yp1 = min(sy + 1, 31);
-                    int r0 = sy * 32, rm1 = ym1 * 32, rp1 = yp1 * 32;
+                for (uint i = lid; i < gridCells; i += 256u) {
+                    int sx = int(i) % grid;
+                    int sy = int(i) / grid;
+                    int xm1 = max(sx - 1, 0), xp1 = min(sx + 1, gridMax);
+                    int ym1 = max(sy - 1, 0), yp1 = min(sy + 1, gridMax);
+                    int r0 = sy * grid, rm1 = ym1 * grid, rp1 = yp1 * grid;
                     float acc = w0 * tgFastScratch[r0 + sx]
                         + w1 * (tgFastScratch[r0 + xm1] + tgFastScratch[r0 + xp1] + tgFastScratch[rm1 + sx] + tgFastScratch[rp1 + sx])
                         + wD * (tgFastScratch[rm1 + xm1] + tgFastScratch[rm1 + xp1] + tgFastScratch[rp1 + xm1] + tgFastScratch[rp1 + xp1]);
                     if (rad == 2) {
-                        int xm2 = max(sx - 2, 0), xp2 = min(sx + 2, 31);
-                        int ym2 = max(sy - 2, 0), yp2 = min(sy + 2, 31);
-                        int rm2 = ym2 * 32, rp2 = yp2 * 32;
+                        int xm2 = max(sx - 2, 0), xp2 = min(sx + 2, gridMax);
+                        int ym2 = max(sy - 2, 0), yp2 = min(sy + 2, gridMax);
+                        int rm2 = ym2 * grid, rp2 = yp2 * grid;
                         acc += w2 * (tgFastScratch[r0 + xm2] + tgFastScratch[r0 + xp2] + tgFastScratch[rm2 + sx] + tgFastScratch[rp2 + sx])
                             + w21 * (tgFastScratch[rm1 + xm2] + tgFastScratch[rm1 + xp2] + tgFastScratch[rp1 + xm2] + tgFastScratch[rp1 + xp2]
                                    + tgFastScratch[rm2 + xm1] + tgFastScratch[rm2 + xp1] + tgFastScratch[rp2 + xm1] + tgFastScratch[rp2 + xp1])
@@ -374,41 +376,42 @@ kernel void crystal_tiled_develop(
                     }
                     float demand = acc * invWSum;
                     float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
-                    tgChanDensity[idxs[m]] += dSub;
+                    tgChanDensity[i] += dSub;
                 }
             } else {
                 // Apply Jarvis finite coupler-pool saturation per sub-pixel and accumulate into channel density.
-                for (int m = 0; m < 4; ++m) {
-                    float demand = float(atomic_load_explicit(&tgSubDemand[idxs[m]], memory_order_relaxed)) * INV_FIXED_SCALE;
+                for (uint i = lid; i < gridCells; i += 256u) {
+                    float demand = float(atomic_load_explicit(&tgSubDemand[i], memory_order_relaxed)) * INV_FIXED_SCALE;
                     float dSub = (Cpool > 1e-5f) ? (Cpool * (1.0f - exp(-demand / Cpool))) : demand;
-                    tgChanDensity[idxs[m]] += dSub;
+                    tgChanDensity[i] += dSub;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        uint b00 = uint((int(tid.y) * 2 + BORDER) * grid + int(tid.x) * 2 + BORDER);
+        uint idxs[4] = { b00, b00 + 1u, b00 + uint(grid), b00 + uint(grid) + 1u };
+
         // Optional post-grain micro-DIR grain suppression (Jarvis 1997): smooths only the high-frequency
         // grain residual (dSub - dMacro) in SRAM while keeping underlying macro image edges razor-sharp.
-        float microDir = (u.isBW == 0u) ? u.channelCrystalScale.w : 0.0f;
-        if (microDir > 1e-4f) {
+        if (BORDER > 0) {
+            for (uint i = lid; i < gridCells; i += 256u) {
+                // The macro density at the centre of the output pixel this sub-pixel belongs to.
+                float2 subPx = float2(float(int(i) % grid - BORDER), float(int(i) / grid - BORDER));
+                float2 pxPos = float2(float(tileX0), float(tileY0)) + floor(subPx * 0.5f) + 0.5f;
+                float dMacroPx = max(macroDensityTex.sample(linSampler, pxPos / float2(float(u.width), float(u.height)))[ch], 0.0f);
+                tgFastScratch[i] = tgChanDensity[i] - dMacroPx;
+            }
             float2 pxUV = float2((float(px) + 0.5f) / float(u.width), (float(py) + 0.5f) / float(u.height));
             float dMacroPx = max(macroDensityTex.sample(linSampler, pxUV)[ch], 0.0f);
-            uint idxs[4] = { b00, b00 + 1u, b00 + 32u, b00 + 33u };
-            for (int m = 0; m < 4; ++m) {
-                tgFastScratch[idxs[m]] = tgChanDensity[idxs[m]] - dMacroPx;
-            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float blend = clamp(microDir * 0.65f, 0.0f, 0.75f);
+            float blend = clamp(u.channelCrystalScale.w * 0.65f, 0.0f, 0.75f);
             for (int m = 0; m < 4; ++m) {
-                int sx = int(idxs[m] & 31u);
-                int sy = int(idxs[m] >> 5u);
                 float gSum = 0.0f;
                 for (int dy = -1; dy <= 1; ++dy) {
-                    int ny = clamp(sy + dy, 0, 31);
                     for (int dx = -1; dx <= 1; ++dx) {
-                        int nx = clamp(sx + dx, 0, 31);
-                        gSum += tgFastScratch[ny * 32 + nx];
+                        gSum += tgFastScratch[int(idxs[m]) + dy * grid + dx];
                     }
                 }
                 float gMean = gSum * (1.0f / 9.0f);
@@ -420,10 +423,12 @@ kernel void crystal_tiled_develop(
 
         // Physical scanner/enlarger transmittance averaging across the 2x2 sub-pixels:
         // D_eff = -log10(mean(10^-D_sub))
-        float d00 = tgChanDensity[b00];
-        float d10 = tgChanDensity[b00 + 1u];
-        float d01 = tgChanDensity[b00 + 32u];
-        float d11 = tgChanDensity[b00 + 33u];
+        float d00 = tgChanDensity[idxs[0]];
+        float d10 = tgChanDensity[idxs[1]];
+        float d01 = tgChanDensity[idxs[2]];
+        float d11 = tgChanDensity[idxs[3]];
+        // The next channel's clearing is shared out differently from this read.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float Tmean = 0.25f * (
             exp(-2.302585093f * d00) +
@@ -442,6 +447,13 @@ kernel void crystal_tiled_develop(
         }
     }
 }
+
+template [[host_name("crystal_tiled_develop")]]
+kernel decltype(crystal_tiled_develop<0>) crystal_tiled_develop<0>;
+template [[host_name("crystal_tiled_develop_micro_dir")]]
+kernel decltype(crystal_tiled_develop<1>) crystal_tiled_develop<1>;
+template [[host_name("crystal_tiled_develop_micro_dir_fast")]]
+kernel decltype(crystal_tiled_develop<3>) crystal_tiled_develop<3>;
 
 // ---------------------------------------------------------------------------
 // 2. Physical Grain Microscope Kernel (200x - 2000x physical um-scale crop!)
@@ -466,6 +478,12 @@ kernel void crystal_microscope(
     constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float invFilmW = 1.0f / max(u.filmWidthUm, 1.0f);
     float invFilmH = 1.0f / max(u.filmHeightUm, 1.0f);
+
+    if (u.grainOff != 0u) {
+        float3 d = max(macroDensityTex.sample(linSampler, float2(xUm * invFilmW, yUm * invFilmH)).rgb, 0.0f);
+        outDensityTex.write((u.isBW != 0u) ? float4(d.r, 0.0f, 0.0f, 1.0f) : float4(d, 1.0f), uint2(gid.x, py));
+        return;
+    }
 
     uint channels = (u.isBW != 0u) ? 1u : 3u;
     float3 finalD = float3(0.0f);
