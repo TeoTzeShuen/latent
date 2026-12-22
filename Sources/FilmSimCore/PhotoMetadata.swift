@@ -13,6 +13,9 @@ public struct PhotoMarks: Sendable, Equatable {
     }
 
     public var isEmpty: Bool { flag == nil && rating == 0 }
+
+    /// nil for a number no rating can be: not a number, infinite or beyond `Int`.
+    static func whole(_ value: Double) -> Int? { Int(exactly: value.rounded(.towardZero)) }
 }
 
 /// Reads capture details and XMP marks from a photo without decoding it. Never writes.
@@ -54,7 +57,7 @@ public enum PhotoMetadata {
     private static func marks(_ xmp: CGImageMetadata) -> PhotoMarks {
         func number(_ path: String) -> Int? {
             (CGImageMetadataCopyStringValueWithPath(xmp, nil, path as CFString) as String?)
-                .flatMap(Double.init).map { Int($0) }
+                .flatMap(Double.init).flatMap(PhotoMarks.whole)
         }
         let rating = number("xmp:Rating") ?? 0
         let pick = number("xmpDM:pick") ?? 0

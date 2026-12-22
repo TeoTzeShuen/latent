@@ -9,6 +9,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
             drainPendingOpenURLs()
         }
     }
+    var onShouldTerminate: (() -> NSApplication.TerminateReply)?
     var onWillTerminate: (() -> Void)?
     private var pendingOpenURLs: [URL] = []
 
@@ -32,6 +33,10 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             pendingOpenURLs.append(contentsOf: urls)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        onShouldTerminate?() ?? .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -69,6 +74,7 @@ struct LatentApp: App {
                     appDelegate.onOpenURLs = { urls in
                         model.importFiles(urls: urls, fromFinder: true)
                     }
+                    appDelegate.onShouldTerminate = { model.shouldTerminate() }
                     appDelegate.onWillTerminate = {
                         model.saveCatalogNow()
                     }
@@ -157,13 +163,13 @@ struct LatentApp: App {
                     model.developFullResolution()
                 }
                 .keyboardShortcut("d", modifiers: .command)
-                .disabled(model.library.tab != .darkroom || model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
+                .disabled(model.library.tab != .darkroom || !model.canDevelop)
 
                 Button("Export Image…") {
                     model.presentExportPanel()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.library.tab != .darkroom || model.isDeveloping || model.isLoadingFrame || model.activeFrameID == nil)
+                .disabled(model.library.tab != .darkroom || !model.canDevelop)
             }
 
             CommandGroup(replacing: .undoRedo) {

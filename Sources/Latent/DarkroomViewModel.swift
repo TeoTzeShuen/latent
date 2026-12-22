@@ -252,7 +252,7 @@ actor RenderWorker {
     /// True when Develop / Export of the active frame must first decode the full-resolution image: there is none,
     /// and no developed image for these options that an export could reuse.
     func needsFullImage(frameID: UUID, options: RenderOptions) -> Bool {
-        guard activeFrameID == frameID, fullImage == nil else { return false }
+        guard activeFrameID == frameID, fullImage == nil, fullSession == nil else { return false }
         return developedCache.cachedImage(
             frameID: frameID,
             options: options,
@@ -264,6 +264,42 @@ actor RenderWorker {
     func setFullImage(_ image: LinearImage, frameID: UUID) {
         guard activeFrameID == frameID else { return }
         fullImage = image
+    }
+
+    /// The active frame could not be loaded: nothing may be rendered from the frame before it, or from its own old settings.
+    func unload() {
+        activeFrameID = nil
+        activeSource = nil
+        fullImage = nil
+        proxySession = nil
+        fullSession = nil
+        activeProxy = nil
+        stripSession = nil
+        developedCache.clear()
+    }
+
+    /// What an export can reuse if `source` is still the loaded frame: the developed image, or else the full-resolution
+    /// session or decode. The caller keeps them alive, so it no longer matters which frame is loaded afterwards.
+    func exportInput(
+        frameID: UUID, source: FrameSource, options: RenderOptions
+    ) -> (developed: LinearImage?, session: FilmRenderSession?, full: LinearImage?) {
+        guard activeFrameID == frameID, activeSource == source else { return (nil, nil, nil) }
+        if let developed = developedCache.cachedImage(
+            frameID: frameID, options: options, addonsRevision: pipeline.addons.revision
+        ) { return (developed, nil, nil) }
+        return (nil, fullSession, fullImage)
+    }
+
+    /// Keeps an export's session and developed image for the next Develop or Export, if `source` is still the loaded frame.
+    func keepExport(
+        frameID: UUID, source: FrameSource, session: FilmRenderSession,
+        developed: LinearImage, options: RenderOptions, addonsRevision: UInt64
+    ) {
+        guard activeFrameID == frameID, activeSource == source else { return }
+        fullSession = session
+        // The session has its own copy.
+        fullImage = nil
+        developedCache.store(image: developed, frameID: frameID, options: options, addonsRevision: addonsRevision)
     }
 
     /// Session of the Light Table's film strip (the focused photo, which needn't be the active frame).
@@ -402,14 +438,13 @@ actor RenderWorker {
         cancelFlag: AtomicCancelFlag,
         onProgress: @escaping @Sendable (Float) -> Void
     ) throws -> FullDevelopPayload {
-        guard activeFrameID == frameID, let img = fullImage else {
-            throw FilmPipelineError.cancelled
-        }
+        guard activeFrameID == frameID else { throw FilmPipelineError.cancelled }
         let addonsRev = pipeline.addons.revision
         let session: FilmRenderSession
         if let existing = fullSession {
             session = existing
         } else {
+            guard let img = fullImage else { throw FilmPipelineError.cancelled }
             let created = try FilmRenderSession(pipeline: pipeline, image: img)
             self.fullSession = created
             session = created
@@ -433,40 +468,6 @@ actor RenderWorker {
             beforeTex: SendableTexture(texture: session.beforeDisplayTexture),
             metrics: metrics
         )
-    }
-
-    func exportImage(
-        frameID: UUID,
-        to url: URL,
-        format: ExportFormat,
-        options: RenderOptions,
-        crop: FrameCrop?,
-        cancelFlag: AtomicCancelFlag,
-        onProgress: @escaping @Sendable (Float) -> Void
-    ) throws -> RenderMetrics? {
-        // The cache keeps the whole developed frame; the crop is cut out of it here, so changing only the crop and exporting
-        // again needs no new develop.
-        if let cached = developedCache.cachedImage(
-            frameID: frameID,
-            options: options,
-            addonsRevision: pipeline.addons.revision
-        ) {
-            onProgress(1.0)
-            try ImageExporter.export(try pipeline.cropped(cached, crop: crop), to: url, format: format)
-            return nil
-        }
-
-        let payload = try developFullRes(
-            frameID: frameID,
-            options: options,
-            cancelFlag: cancelFlag,
-            onProgress: onProgress
-        )
-        guard let img = developedCache.image else {
-            throw FilmPipelineError.cancelled
-        }
-        try ImageExporter.export(try pipeline.cropped(img, crop: crop), to: url, format: format)
-        return payload.metrics
     }
 }
 
@@ -589,10 +590,17 @@ final class DarkroomViewModel {
     var cutawayInspectorVisible: Bool = true
     var isRenderingMicroscope3D: Bool = false
 
-    // Develop / Export progress state
+    // Develop progress state
     var isDeveloping: Bool = false
     var developProgress: Float = 0.0
     var developBannerText: String = ""
+
+    // Export state (DarkroomViewModel+Export.swift)
+    var exportJob: ExportJob?
+    /// How the last export ended, shown in both tabs. A failure stays until it is dismissed.
+    var exportNotice: String?
+    var exportFailed = false
+    var quitAfterExport: QuitAfterExport?
 
     // Proxy cache & batch preview generation
     static let proxyCacheCapacityKey = "proxyCacheCapacity"
@@ -619,13 +627,19 @@ final class DarkroomViewModel {
     // Darkroom parameters
     var stockID: String = "liminal_640t" {
         didSet {
+            if !suppressParameterRender { missingStockID = nil }
             if useNativeWB, let s = activeStock {
                 manualKelvin = s.balancedKelvin
             }
             onParameterChanged()
         }
     }
-    var readout: ReadoutMode = .scanner { didSet { onParameterChanged() } }
+    var readout: ReadoutMode = .scanner {
+        didSet {
+            if !suppressParameterRender { missingReadout = nil }
+            onParameterChanged()
+        }
+    }
     var gauge: FilmGauge = .fullFrame35mm { didSet { onParameterChanged() } }
     var exposureEV: Float = 0.0 { didSet { onParameterChanged() } }
     var decodeMode: RawDecodeMode = .cameraWB {
@@ -727,14 +741,20 @@ final class DarkroomViewModel {
     private var isApplyingFrameEdit: Bool = false
     /// True while edits are changed by add-on fallback coercion, which is not a user edit.
     private var suppressEditCapture: Bool = false
-    /// True when the active frame's stored edit references add-ons that are not installed (live values were coerced).
-    private var activeEditHasMissingAddons: Bool = false
+    /// The open photo's saved film and readout when their add-on isn't installed: `stockID` and `readout` are stand-ins then,
+    /// and the photo's edit keeps these until the user chooses another.
+    private var missingStockID: String?
+    private var missingReadout: ReadoutMode?
     let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
     let gridSources = GridSourceStore(directory: DarkroomViewModel.gridSourceDirectory())
     /// Encodes and writes the catalog off the main thread, one save at a time.
     private let catalogSaveQueue = DispatchQueue(label: "app.latent.catalog-save", qos: .utility)
-    /// The catalog on disk belongs to a newer Latent: never write it.
+    /// The catalog on disk belongs to a newer Latent or is in use by another running copy: never write it.
     private var catalogIsReadOnly = false
+    /// Why changes aren't being saved, for as long as that is so. Shown in both tabs.
+    private(set) var unsavedReason: String?
+    /// False when the catalog wasn't loaded completely: its photos' thumbnails and copies are kept.
+    private(set) var canPrunePhotoFiles = false
     private var catalogSaveTask: Task<Void, Never>?
     private var thumbnailTask: Task<Void, Never>?
     /// Coalesces a burst of edits (a slider drag) into one history step: fires 0.5 s after the last change.
@@ -758,7 +778,7 @@ final class DarkroomViewModel {
     private var pendingMicroscope3DExtract: Bool = false
     private var microscope3DWindowController: Microscope3DWindowController?
     private var activeCancelFlag: AtomicCancelFlag?
-    /// What the running develop was started with; nil during an export, which keeps the settings it was started with.
+    /// What the running develop was started with.
     private var runningDevelopOptions: RenderOptions?
     private var activeJobToken: UUID?
 
@@ -791,8 +811,9 @@ final class DarkroomViewModel {
     // MARK: - Catalog
 
     private func restoreCatalog() {
-        let result = catalogStore.load()
+        let result = catalogStore.reserve() ? catalogStore.load() : catalogStore.loadReadOnly()
         catalogIsReadOnly = result.isReadOnly
+        canPrunePhotoFiles = catalogStore.canPrune(after: result)
         var refreshedAny = false
         for entry in result.catalog.frames {
             var frame = RollFrame(
@@ -823,10 +844,12 @@ final class DarkroomViewModel {
             }
             frames.append(frame)
         }
-        thumbnails.scan(keeping: Set(frames.map(\.id)))
+        thumbnails.scan(keeping: canPrunePhotoFiles ? Set(frames.map(\.id)) : nil, readOnly: result.isReadOnly)
         library.rolls = result.catalog.rolls
         restoredActiveFrameID = result.catalog.activeFrameID
-        if let warning = result.warning {
+        if result.isReadOnly {
+            unsavedReason = result.warning
+        } else if let warning = result.warning {
             catalogLoadWarning = warning
         }
         if refreshedAny {
@@ -906,9 +929,10 @@ final class DarkroomViewModel {
         catalogSaveQueue.async { [weak self] in
             do {
                 try store.save(catalog)
+                Task { @MainActor in self?.unsavedReason = nil }
             } catch {
-                let message = "Could not save catalog: \(error.localizedDescription)"
-                Task { @MainActor in self?.errorMessage = message }
+                let message = "Changes are not being saved: \(error.localizedDescription)"
+                Task { @MainActor in self?.unsavedReason = message }
             }
         }
         if wait { catalogSaveQueue.sync {} }
@@ -916,7 +940,6 @@ final class DarkroomViewModel {
 
     private func captureActiveFrameEdit(label: String? = nil) {
         guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
-        activeEditHasMissingAddons = false
         let explicitLabel = label ?? pendingExplicitHistoryLabel
         pendingExplicitHistoryLabel = nil
         // Earlier unrelated edits become their own step before this change lands in `edit`.
@@ -925,7 +948,6 @@ final class DarkroomViewModel {
         }
         ensureHistory(at: idx)
         let newEdit = currentFrameEdit()
-        if frames[idx].edit != newEdit { library.frameEditedInDarkroom(id) }
         frames[idx].edit = newEdit
         if let explicitLabel {
             if frames[idx].history?.record(newEdit, label: explicitLabel) == true {
@@ -1012,7 +1034,7 @@ final class DarkroomViewModel {
         statusNotice = nil
         applyFrameEdit(edit)
         let addonNotice = statusNotice
-        // Records one step from the live (possibly add-on-coerced) values.
+        // Records one step from the live values.
         captureActiveFrameEdit(label: label)
         let modesChanged = oldDecode != decodeMode || oldHighlight != highlightMode
         if cropOnly {
@@ -1145,8 +1167,11 @@ final class DarkroomViewModel {
     }
 
     func currentFrameEdit() -> CatalogFrameEdit {
-        CatalogFrameEdit(
-            settings: captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil),
+        var settings = captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil)
+        settings.stockID = missingStockID ?? stockID
+        settings.readout = missingReadout ?? readout
+        return CatalogFrameEdit(
+            settings: settings,
             decodeMode: decodeMode,
             highlightMode: highlightMode,
             crop: crop
@@ -1175,9 +1200,8 @@ final class DarkroomViewModel {
         crop = edit.crop
         assignParameters(from: edit.settings)
         let missing = missingAddonDescriptions(for: edit.settings)
-        activeEditHasMissingAddons = !missing.isEmpty
         if coerceMissingAddons() {
-            warningNotice = "Frame uses \(missing.joined(separator: " and ")), which \(missing.count == 1 ? "is" : "are") not installed — showing fallback settings. Saved settings are kept until you edit this frame."
+            warningNotice = "Frame uses \(missing.joined(separator: " and ")), which \(missing.count == 1 ? "is" : "are") not installed — showing a stand-in. The photo keeps its saved look until you choose another film or readout."
         }
         suppressParameterRender = wasSuppressed
     }
@@ -1210,15 +1234,14 @@ final class DarkroomViewModel {
         startLibrarySweep()
         self.addonWarnings = AddonLibrary.shared.loadWarnings
 
+        let missingBefore = missingAddonCount
         suppressParameterRender = true
-        if coerceMissingAddons() {
-            activeEditHasMissingAddons = true
-        }
+        let coerced = coerceMissingAddons()
         suppressParameterRender = false
 
-        // The user just installed what the active frame's saved edit was missing: restore that edit.
-        if activeEditHasMissingAddons, let edit = activeFrame?.edit,
-           missingAddonDescriptions(for: edit.settings).isEmpty {
+        // An add-on of the open photo's look was removed, or one it was missing is back: show the saved look as well as possible.
+        let edit = currentFrameEdit()
+        if activeFrameID != nil, coerced || missingAddonDescriptions(for: edit.settings).count < missingBefore {
             applyFrameEdit(edit)
         }
 
@@ -1229,11 +1252,15 @@ final class DarkroomViewModel {
         }
     }
 
+    /// How many add-ons of the open photo's look are replaced by a stand-in.
+    private var missingAddonCount: Int { (missingStockID == nil ? 0 : 1) + (missingReadout == nil ? 0 : 1) }
+
     /// Falls back to an installed stock / scanner readout when the current ones are no longer installed.
     /// Returns true if anything was changed. Callers are responsible for suppressing parameter renders.
     private func coerceMissingAddons() -> Bool {
         var changed = false
         if !stocks.contains(where: { $0.id == stockID }), let fallback = stocks.first {
+            missingStockID = missingStockID ?? stockID
             stockID = fallback.id
             if useNativeWB {
                 manualKelvin = fallback.balancedKelvin
@@ -1243,11 +1270,13 @@ final class DarkroomViewModel {
         switch readout {
         case let .print(paperID):
             if !loadedPapers.contains(where: { $0.profile.id == paperID }) {
+                missingReadout = missingReadout ?? readout
                 readout = .scanner
                 changed = true
             }
         case let .lut(lutID):
             if !loadedLUTs.contains(where: { $0.lut.id == lutID }) {
+                missingReadout = missingReadout ?? readout
                 readout = .scanner
                 changed = true
             }
@@ -1273,7 +1302,9 @@ final class DarkroomViewModel {
         }
     }
 
-    func importAddons(urls: [URL]) {
+    /// One film, paper, LUT or recipe imported on its own is applied to the open photo; a pack or folder only installs.
+    /// `mayApply` is false when the files were found next to something else that was added.
+    func importAddons(urls: [URL], mayApply: Bool = true) {
         let expanded = AddonLibrary.expandAddonFiles(from: urls)
         guard !expanded.isEmpty else {
             warningNotice = "No supported add-on files found (.latentstock, .latentpaper, .cube, .latentrecipe)."
@@ -1289,24 +1320,30 @@ final class DarkroomViewModel {
         var stockToSelect: String?
         var readoutToSelect: ReadoutMode?
         var recipeToApply: DarkroomRecipe?
+        var outcomes: [AddonImportOutcome] = []
+        var replacesOpenLook = false
 
         for url in expanded {
             do {
                 // One registry reload for the whole batch happens in reloadAddons() below.
-                let imported = try AddonLibrary.shared.importAddon(from: url, reloadAfter: false)
+                let (imported, outcome) = try AddonLibrary.shared.importAddonWithOutcome(from: url, reloadAfter: false)
+                outcomes.append(outcome)
                 switch imported {
                 case let .stock(profile, _):
                     stockCount += 1
                     lastSingleDescription = "Stock '\(profile.name)'"
                     stockToSelect = profile.id
+                    if stockID == profile.id { replacesOpenLook = true }
                 case let .paper(profile, _):
                     paperCount += 1
                     lastSingleDescription = "Paper '\(profile.name)'"
                     readoutToSelect = .print(paperID: profile.id)
+                    if readout == readoutToSelect { replacesOpenLook = true }
                 case let .lut(lut, _):
                     lutCount += 1
                     lastSingleDescription = "LUT '\(lut.title)'"
                     readoutToSelect = .lut(id: lut.id)
+                    if readout == readoutToSelect { replacesOpenLook = true }
                 case let .recipe(recipe, _):
                     recipeCount += 1
                     lastSingleDescription = "Recipe '\(recipe.name)'"
@@ -1319,27 +1356,19 @@ final class DarkroomViewModel {
             }
         }
 
+        let missingBefore = missingAddonCount
         reloadAddons(triggerRender: false)
+        let repaired = missingAddonCount < missingBefore
 
-        if library.tab == .lightTable {
-            // Nothing is open for editing; the new films are in the strip.
-        } else if let recipe = recipeToApply, expanded.count == 1 {
-            applyRecipe(recipe)
-        } else {
-            suppressParameterRender = true
-            if let sid = stockToSelect {
-                stockID = sid
-                if useNativeWB, let s = activeStock {
-                    manualKelvin = s.balancedKelvin
-                }
-            }
-            if let r = readoutToSelect {
-                readout = r
-            }
-            suppressParameterRender = false
-            if activeFrameID != nil && (stockToSelect != nil || readoutToSelect != nil) {
-                onParameterChanged()
-            }
+        // On the Light Table nothing is open for editing; the new films are in the strip.
+        if mayApply, urls.count == 1, expanded == urls, !repaired, library.tab == .darkroom {
+            if let recipe = recipeToApply { applyRecipe(recipe) }
+            if let sid = stockToSelect { stockID = sid }
+            if let r = readoutToSelect { readout = r }
+        } else if repaired || replacesOpenLook {
+            suppressEditCapture = true
+            onParameterChanged()
+            suppressEditCapture = false
         }
 
         if let err = firstError {
@@ -1347,15 +1376,29 @@ final class DarkroomViewModel {
         }
         let total = stockCount + paperCount + lutCount + recipeCount
         if total == 1, let desc = lastSingleDescription {
-            statusNotice = "Imported \(desc)."
+            switch outcomes.first {
+            case .replaced: statusNotice = "Replaced \(desc)."
+            case .unchanged: statusNotice = "\(desc) is already installed."
+            case .renamed: statusNotice = "Imported \(desc) next to a different LUT with the same file name."
+            default: statusNotice = "Imported \(desc)."
+            }
         } else if total > 1 {
             var parts: [String] = []
             if stockCount > 0 { parts.append("\(stockCount) stock(s)") }
             if paperCount > 0 { parts.append("\(paperCount) paper(s)") }
             if lutCount > 0 { parts.append("\(lutCount) LUT(s)") }
             if recipeCount > 0 { parts.append("\(recipeCount) recipe(s)") }
-            statusNotice = "Imported \(parts.joined(separator: ", "))."
+            let counts: [(AddonImportOutcome, String)] = [
+                (.replaced, "replaced"), (.unchanged, "already installed"), (.renamed, "next to a different LUT with the same file name"),
+            ]
+            let notes = counts.compactMap { outcome, text -> String? in
+                let n = outcomes.count { $0 == outcome }
+                return n == 0 ? nil : "\(n) \(text)"
+            }
+            statusNotice = "Imported \(parts.joined(separator: ", "))\(notes.isEmpty ? "" : " (\(notes.joined(separator: ", ")))")."
         }
+        // The Light Table doesn't show `statusNotice`.
+        if total > 0, library.tab == .lightTable, let notice = statusNotice { library.show(notice) }
     }
 
     func openAddonsFolder() {
@@ -1398,6 +1441,8 @@ final class DarkroomViewModel {
     /// Assigns every darkroom parameter from `recipe`. The caller suppresses parameter renders.
     /// `stockID` must be assigned before the white-balance fields (its didSet resets `manualKelvin`).
     private func assignParameters(from recipe: DarkroomRecipe) {
+        missingStockID = nil
+        missingReadout = nil
         stockID = recipe.stockID
         readout = recipe.readout
         gauge = recipe.gauge
@@ -1459,13 +1504,17 @@ final class DarkroomViewModel {
         }
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        saveRecipe(to: url)
+    }
+
+    func saveRecipe(to url: URL) {
         let stem = url.deletingPathExtension().lastPathComponent
         let hasIDCharacters = stem.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
         let recipeID = hasIDCharacters ? CubeLUT.sanitizeID(stem) : "custom_recipe"
         let recipe = captureRecipe(
             id: recipeID,
             name: stem.isEmpty ? "Custom Recipe" : stem,
-            author: NSFullUserName()
+            author: nil
         )
 
         do {
@@ -1685,8 +1734,12 @@ final class DarkroomViewModel {
         showingFullRes = false
     }
 
-    /// Nothing to show: the photo was closed or its file is missing.
+    /// Nothing to show: the photo was closed, or its file is missing or can't be read.
     private func clearDisplayedPhoto() {
+        activeFullSize = (0, 0)
+        activeProxySize = (0, 0)
+        activeMetadata = RawImageMetadata()
+        lastMetrics = nil
         displayedAfterTexture = nil
         displayedBeforeTexture = nil
         microscopeTexture = nil
@@ -1769,6 +1822,7 @@ final class DarkroomViewModel {
             isLoadingFrame = false
             isDecodingRaw = false
             clearDisplayedPhoto()
+            clearFilmStrip()
             errorMessage = "File not found: \(frames[idx].sourceURL?.path ?? frames[idx].name)"
             return
         }
@@ -1868,15 +1922,17 @@ final class DarkroomViewModel {
                 }
                 self.scheduleStripRender(delay: 0.15)
             } catch {
+                await worker.unload()
                 guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
                     continue
                 }
                 self.isLoadingFrame = false
+                self.clearDisplayedPhoto()
+                if self.library.tab == .darkroom { self.clearFilmStrip() }
                 // The file may have disappeared while the app was running: show it as offline, not a LibRaw error.
                 if let i = self.frames.firstIndex(where: { $0.id == frameID }), self.frames[i].fileRef != nil {
                     if self.frames[i].resolveFileRefs() { self.scheduleCatalogSave() }
                     if self.frames[i].isOffline {
-                        self.clearDisplayedPhoto()
                         self.errorMessage = "File not found: \(self.frames[i].sourceURL?.path ?? self.frames[i].name)"
                         continue
                     }
@@ -2298,7 +2354,7 @@ final class DarkroomViewModel {
     // MARK: - Full-Resolution Crystal Develop & Export
 
     func developFullResolution() {
-        guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        guard canDevelop, let worker, let frameID = activeFrameID else { return }
         endCropSession(apply: true)
         let cancelFlag = AtomicCancelFlag()
         let jobToken = UUID()
@@ -2368,7 +2424,7 @@ final class DarkroomViewModel {
         }
     }
 
-    /// Develop / Export need the full-resolution decode, which half-size proxy loads don't keep: decode it now
+    /// Develop needs the full-resolution decode, which half-size proxy loads don't keep: decode it now
     /// (off the render worker, with its own banner) and hand it to the worker. Throws `.cancelled` if the user
     /// cancelled or the frame changed meanwhile, discarding the decode.
     private func ensureFullImage(
@@ -2426,7 +2482,7 @@ final class DarkroomViewModel {
     }
 
     func presentExportPanel() {
-        guard let worker, let frameID = activeFrameID, !isDeveloping, !isLoadingFrame else { return }
+        guard canDevelop, let frameID = activeFrameID else { return }
         endCropSession(apply: true)
         let panel = NSSavePanel()
         panel.title = "Export Developed Image"
@@ -2463,7 +2519,7 @@ final class DarkroomViewModel {
             panel.runModal()
         }
         guard response == .OK, let outURL = panel.url else { return }
-        guard !isDeveloping, !isLoadingFrame, activeFrameID == frameID else { return }
+        guard activeFrameID == frameID else { return }
 
         let format: ExportFormat
         switch formatPopup.indexOfSelectedItem {
@@ -2475,58 +2531,7 @@ final class DarkroomViewModel {
             format = .tiff16
         }
 
-        let cancelFlag = AtomicCancelFlag()
-        let jobToken = UUID()
-        activeCancelFlag = cancelFlag
-        activeJobToken = jobToken
-        isDeveloping = true
-        developProgress = 0.0
-        developBannerText = "Exporting \(format.rawValue.uppercased())…"
-        errorMessage = nil
-
-        let opts = currentDevelopOptions
-        let crop = self.crop
-
-        Task {
-            do {
-                try await ensureFullImage(
-                    worker: worker, frameID: frameID, options: opts,
-                    cancelFlag: cancelFlag, restoreBanner: self.developBannerText
-                )
-                _ = try await worker.exportImage(
-                    frameID: frameID,
-                    to: outURL,
-                    format: format,
-                    options: opts,
-                    crop: crop,
-                    cancelFlag: cancelFlag,
-                    onProgress: { progress in
-                        Task { @MainActor in
-                            if self.activeJobToken == jobToken {
-                                self.developProgress = progress
-                            }
-                        }
-                    }
-                )
-                guard self.activeJobToken == jobToken else { return }
-                self.isDeveloping = false
-                self.activeCancelFlag = nil
-                self.activeJobToken = nil
-                self.statusNotice = "Exported \(outURL.lastPathComponent)"
-            } catch FilmPipelineError.cancelled {
-                guard self.activeJobToken == jobToken else { return }
-                self.isDeveloping = false
-                self.activeCancelFlag = nil
-                self.activeJobToken = nil
-                self.statusNotice = "Export cancelled"
-            } catch {
-                guard self.activeJobToken == jobToken else { return }
-                self.isDeveloping = false
-                self.activeCancelFlag = nil
-                self.activeJobToken = nil
-                self.errorMessage = "Export failed: \(error.localizedDescription)"
-            }
-        }
+        startExport(to: outURL, format: format)
     }
 
     // MARK: - Histogram
@@ -2672,6 +2677,12 @@ final class DarkroomViewModel {
         return batchRenderOptions(for: frame.edit ?? defaultFrameEdit()) ?? currentPreviewOptions
     }
 
+    /// The strip has no picture of the photo it is for; it must not keep the previous photo's.
+    private func clearFilmStrip() {
+        stripThumbnails.removeAll()
+        stripRenderedFor.removeAll()
+    }
+
     private func runStripRender() async {
         guard let worker, let frameID = stripFrameID else { return }
         let onTable = library.tab == .lightTable
@@ -2679,7 +2690,10 @@ final class DarkroomViewModel {
         var tableSource: (key: ProxyCacheKey, image: LinearImage)?
         if onTable {
             tableSource = await smallCopy(of: frameID)
-            guard tableSource != nil else { return }
+            guard tableSource != nil else {
+                if !Task.isCancelled, stripFrameID == frameID { clearFilmStrip() }
+                return
+            }
         }
         // Taken now: if the RAW settings change during the pass, its pictures don't count as rendered with the new ones.
         let source = tableSource?.key ?? ProxyCacheKey(frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode)

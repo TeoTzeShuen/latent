@@ -114,10 +114,10 @@ public struct GridSourceStore: Sendable {
     }
 
     /// Deletes copies of photos no longer in the catalog, then the oldest ones until the rest fit in `maxBytes`.
-    public func trim(keeping frameIDs: Set<UUID>, maxBytes: Int) {
+    public func trim(keeping frameIDs: Set<UUID>?, maxBytes: Int) {
         var total = 0
         for file in files().sorted(by: { $0.date > $1.date }) {
-            let known = UUID(uuidString: String(file.url.lastPathComponent.prefix(36))).map(frameIDs.contains) ?? false
+            let known = frameIDs.map { ids in UUID(uuidString: String(file.url.lastPathComponent.prefix(36))).map(ids.contains) ?? false } ?? true
             total += file.size
             if !known || total > maxBytes {
                 try? FileManager.default.removeItem(at: file.url)

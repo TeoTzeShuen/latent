@@ -68,7 +68,7 @@ struct DarkroomToolbar: ToolbarContent {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
             .help("Export TIFF / PNG (⇧⌘E)")
-            .disabled(model.isLoadingFrame || model.isDeveloping || model.activeFrameID == nil)
+            .disabled(!model.canDevelop)
         }
 
         ToolbarItem(placement: .primaryAction) {
@@ -179,17 +179,13 @@ struct DarkroomToolbar: ToolbarContent {
             } label: {
                 Label("Develop", systemImage: "sparkles")
                     .labelStyle(.titleAndIcon)
-                    .foregroundStyle(canDevelop ? AnyShapeStyle(.black.opacity(0.85)) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(model.canDevelop ? AnyShapeStyle(.black.opacity(0.85)) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.glassProminent)
             .tint(DarkroomTheme.amber)
-            .help("Develop the full-resolution crystal render (⌘D)")
-            .disabled(!canDevelop)
+            .help(model.exportJob == nil ? "Develop the full-resolution crystal render (⌘D)" : "Available when the export is done")
+            .disabled(!model.canDevelop)
         }
-    }
-
-    private var canDevelop: Bool {
-        !model.isLoadingFrame && model.activeFrameID != nil
     }
 
     // MARK: - Bindings onto model actions

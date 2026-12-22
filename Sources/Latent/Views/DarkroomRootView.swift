@@ -144,6 +144,7 @@ struct DarkroomRootView: View {
                     .allowsHitTesting(false)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { UnsavedNotice(model: model) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if model.effectiveShowFilmStrip {
                 FilmStripView(model: model)
@@ -268,5 +269,25 @@ private final class DroppedURLCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+}
+
+/// Why changes aren't being saved. Has its own strip above the photos, so that it can stay without covering anything; each tab
+/// reserves it inside its inspector, which doesn't pass a safe area on.
+struct UnsavedNotice: View {
+    let model: DarkroomViewModel
+
+    var body: some View {
+        if let reason = model.unsavedReason {
+            Label {
+                Text(reason).lineLimit(3)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(DarkroomTheme.amber)
+            }
+            .font(.system(size: 11.5))
+            .floatingCapsule()
+            .padding(.vertical, 6)
+            .padding(.horizontal, 16)
+        }
     }
 }

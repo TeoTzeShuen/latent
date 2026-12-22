@@ -20,6 +20,9 @@ final class ThumbnailStore {
     private let store: CatalogStore
     private let cache = NSCache<NSUUID, Box>()
     private var onDisk: Set<UUID> = []
+    /// Thumbnails made while the catalog is read-only. They show edits that aren't saved, so they stay out of its folder.
+    private var unsavedStore: CatalogStore?
+    private var unsaved: Set<UUID> = []
     private var loading: Set<UUID> = []
     /// For the grid, which redraws single cells itself.
     var onChange: ((UUID) -> Void)?
@@ -29,9 +32,10 @@ final class ThumbnailStore {
         cache.totalCostLimit = 400 << 20
     }
 
-    /// Finds the saved thumbnails and deletes those of photos that are no longer in the catalog.
-    func scan(keeping frameIDs: Set<UUID>) {
-        store.prunePreviews(keeping: frameIDs)
+    /// Finds the saved thumbnails and deletes those of photos that are no longer in the catalog (nil: deletes none).
+    func scan(keeping frameIDs: Set<UUID>?, readOnly: Bool) {
+        if readOnly { unsavedStore = (try? ScratchFolder.make("LatentThumbnails")).map(CatalogStore.init) }
+        if let frameIDs { store.prunePreviews(keeping: frameIDs) }
         let files = (try? FileManager.default.contentsOfDirectory(atPath: store.previewsDirectory.path)) ?? []
         onDisk = Set(files.compactMap { UUID(uuidString: ($0 as NSString).deletingPathExtension) })
     }
@@ -50,7 +54,7 @@ final class ThumbnailStore {
     func load(_ id: UUID) -> CGImage? {
         if let box = cache.object(forKey: id as NSUUID) { return box.image }
         guard onDisk.contains(id), loading.insert(id).inserted else { return nil }
-        let url = store.previewURL(for: id)
+        let url = (unsaved.contains(id) ? unsavedStore ?? store : store).previewURL(for: id)
         Task {
             let image = await Task.detached(priority: .userInitiated) { Self.decode(try? Data(contentsOf: url)) }.value
             loading.remove(id)
@@ -62,7 +66,8 @@ final class ThumbnailStore {
     }
 
     func save(_ data: Data, for id: UUID) throws {
-        try store.savePreview(data, for: id)
+        try (unsavedStore ?? store).savePreview(data, for: id)
+        if unsavedStore != nil { unsaved.insert(id) }
         onDisk.insert(id)
         if let image = Self.decode(data) { insert(image, id) }
     }

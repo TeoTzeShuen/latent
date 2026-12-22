@@ -75,6 +75,7 @@ arrow keys staying inside the selection. A bar below has reject, pick, stars and
 - `\` shows the photo without the film look.
 - `Z` zooms in to check focus, using the half-size decode without film look. It takes as long as a decode (0.2–0.9 s) the first time.
 - After a flag or star the loupe moves to the next photo (Settings ▸ "Advance after rating", on by default). It never advances side by side.
+  When a filter hides a compared photo, the focus stays among the others; when none is left, the loupe closes with nothing selected.
 
 **Empty catalog.** A drop zone. The HDR test chart no longer loads by itself.
 
@@ -96,8 +97,8 @@ photo in the loupe.
 - With several photos selected, Darkroom opens the focused one.
 
 **Undo.** In the Light Table ⌘Z undoes the last Light Table action as one step, however many photos it touched: flags, stars, looks, roll
-changes, removals. The undo list lasts until quit. An entry is dropped if one of its photos is then edited in the Darkroom, so undo can't
-overwrite newer work. Look changes also add one normal step to each photo's own history. The Darkroom's ⌘Z is unchanged.
+changes, removals. The undo list lasts until quit. A photo whose look was changed afterwards in the Darkroom or its sidebar is left alone, and
+the message says so, so undo can't overwrite newer work. Look changes also add one normal step to each photo's own history. The Darkroom's ⌘Z is unchanged.
 
 **Removing.** ⌫ in a roll removes from the roll. In All Photos, folders and Last Import it removes from the catalog, after a confirmation that
 gives the count and says the files stay on disk. "Remove Rejected Photos…" in the "…" menu does the same for all rejects in view.
@@ -176,7 +177,9 @@ changes, and an export tab can take the grid's selection as its input.
 L0–L5 are built. Decided with the user: the tab names, double-click opens the Darkroom, and Lightroom flags and ratings are imported.
 
 **Lightroom import.** Lightroom Classic keeps flags only in its `.lrcat` catalog, so `LightroomCatalog.swift` finds catalogs through Spotlight
-and reads flags and stars by file path (SQLite, read-only and immutable, so it also works while Lightroom is open). A photo in several
+and reads flags and stars by file path (SQLite, read-only). While Lightroom is open, its latest changes are only in `<catalog>-wal`, so
+Latent then copies both files to a temporary folder, reads the copy and deletes it. Within an APFS volume the copy is instant and takes no
+space; from another volume the whole catalog is copied, if there is room. Lightroom's own files are never locked or written. A photo in several
 catalogs takes the most recently changed one. XMP (embedded or sidecar) is used where no catalog has marks. When added photos have any, one dialog
 offers to import them and to build previews, with "Remember my choice"; Settings has Ask / Always / Never. Marks only fill in where Latent has
 none. "Read Lightroom Flags and Ratings" does the same for photos already added.

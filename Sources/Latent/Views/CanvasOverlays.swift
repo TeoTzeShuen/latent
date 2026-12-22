@@ -31,7 +31,7 @@ struct CanvasProgressCapsules: View {
             }
 
             if let batch = model.batchProgress {
-                progressCapsule(
+                ProgressCapsule(
                     text: "Generating previews \(batch.done) of \(batch.total)",
                     fraction: Double(batch.done) / Double(max(batch.total, 1)),
                     showPercent: false,
@@ -40,8 +40,10 @@ struct CanvasProgressCapsules: View {
                 )
             }
 
+            ExportCapsule(model: model)
+
             if model.isDeveloping {
-                progressCapsule(
+                ProgressCapsule(
                     text: model.developBannerText,
                     fraction: Double(model.developProgress),
                     showPercent: true,
@@ -73,14 +75,51 @@ struct CanvasProgressCapsules: View {
         .animation(.easeInOut(duration: 0.2), value: model.isDeveloping)
         .animation(.easeInOut(duration: 0.2), value: model.warningNotice)
     }
+}
 
-    private func progressCapsule(
-        text: String,
-        fraction: Double,
-        showPercent: Bool,
-        cancelHelp: String,
-        cancel: @escaping () -> Void
-    ) -> some View {
+/// The running export with its progress and Cancel, then how it ended. In both tabs.
+struct ExportCapsule: View {
+    @Bindable var model: DarkroomViewModel
+
+    var body: some View {
+        if let job = model.exportJob {
+            ProgressCapsule(
+                text: "Exporting \(job.fileName)…",
+                fraction: Double(job.progress),
+                showPercent: true,
+                cancelHelp: "Cancel export",
+                cancel: model.cancelExport
+            )
+            .font(.system(size: 11.5))
+        } else if let notice = model.exportNotice {
+            HStack(spacing: 8) {
+                Text(notice)
+                    .lineLimit(3)
+                Button {
+                    model.exportNotice = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(DarkroomTheme.secondaryText)
+                }
+                .buttonStyle(.borderless)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
+            }
+            .font(.system(size: 11.5))
+            .floatingCapsule()
+            .frame(maxWidth: 560)
+        }
+    }
+}
+
+private struct ProgressCapsule: View {
+    let text: String
+    let fraction: Double
+    let showPercent: Bool
+    let cancelHelp: String
+    let cancel: () -> Void
+
+    var body: some View {
         HStack(spacing: 10) {
             Text(text)
                 .lineLimit(1)

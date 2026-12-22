@@ -528,6 +528,51 @@ public struct FilmStockProfile: Codable, Sendable {
         }
     }
 
+    /// Upper limits for values that size a blur, a buffer or a loop; far above any real film, so that a bad file is refused instead of
+    /// crashing or stalling the renderer.
+    enum Limit {
+        static let blurSigmaMm: Float = 0.5
+        static let halationRadiusMm: Float = 20
+        /// Of all layers together. Rendering time grows with it: Portra 400 has 50.
+        static let crystalsPerSqUm: Float = 1000
+        static let cloudRadiusUm: Float = 10
+        static let sizeSpread: Float = 0.6
+        /// Crystals per µm² times the square of their radius: how many clouds lie over each point.
+        static let cloudOverlap: Float = 100
+        static let curveKnots = 4096
+        static let pushPullCurves = 64
+    }
+
+    private func checkLimits() throws {
+        func check(_ name: String, _ values: [Float]?, _ limit: Float, _ unit: String) throws {
+            guard (values ?? []).allSatisfy({ $0 <= limit }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' \(name) must be at most \(limit.formatted())\(unit).")
+            }
+        }
+        try check("mtfCoreSigmaMm", [optics.mtfCoreSigmaMm], Limit.blurSigmaMm, " mm")
+        try check("mtfCoreSigmaMmRGB", optics.mtfCoreSigmaMmRGB, Limit.blurSigmaMm, " mm")
+        try check("mtfFlareSigmaMmRGB", optics.mtfFlareSigmaMmRGB, Limit.blurSigmaMm, " mm")
+        try check("halationRadiusMm", [optics.halationRadiusMm], Limit.halationRadiusMm, " mm")
+        try check("diffusionSigmaMm", [dirCouplers.diffusionSigmaMm], Limit.blurSigmaMm, " mm")
+        try check("intraDiffusionSigmaMm", dirCouplers.intraDiffusionSigmaMm.map { [$0] }, Limit.blurSigmaMm, " mm")
+        try check("grain.cloudRadiusUm", grain.cloudRadiusUm, Limit.cloudRadiusUm, " µm")
+        try check("grain.sizeSpread", [grain.sizeSpread], Limit.sizeSpread, "")
+        let one = SIMD3<Float>(1, 1, 1)
+        let (count, radius) = kind == .bwNegative ? (one, one) : (grain.resolvedChannelCrystalScale, grain.resolvedChannelRadiusScale)
+        let total = grain.crystalsPerSqUm.reduce(0, +) * (kind == .bwNegative ? 1 : count.sum())
+        guard total <= Limit.crystalsPerSqUm else {
+            throw AddonError.invalidProfile("Stock '\(id)' grain.crystalsPerSqUm must add up to at most \(Limit.crystalsPerSqUm.formatted()) per µm² over all layers.")
+        }
+        let channelOverlap = (count * radius * radius).max()
+        let overlap = zip(grain.crystalsPerSqUm, grain.cloudRadiusUm).map { $0 * $1 * $1 * channelOverlap }
+        guard overlap.allSatisfy({ $0 <= Limit.cloudOverlap }) else {
+            throw AddonError.invalidProfile("Stock '\(id)' has too many crystals for their size: grain.crystalsPerSqUm × cloudRadiusUm² must be at most \(Limit.cloudOverlap.formatted()).")
+        }
+        guard (pushPullCurves ?? []).count <= Limit.pushPullCurves else {
+            throw AddonError.invalidProfile("Stock '\(id)' pushPullCurves must have at most \(Limit.pushPullCurves) curves.")
+        }
+    }
+
     public func validate() throws {
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AddonError.invalidProfile("Stock 'id' must not be empty.")
@@ -631,6 +676,7 @@ public struct FilmStockProfile: Codable, Sendable {
                 throw AddonError.invalidProfile("Stock '\(id)' grain.channelRadiusScale must have 3 values in (0, 8].")
             }
         }
+        try checkLimits()
         if let r = reciprocity {
             guard r.onsetSeconds.isFinite && r.onsetSeconds > 0,
                   r.lowIntensityExponents.count == 3 && r.lowIntensityExponents.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 2.0 }) else {
@@ -665,6 +711,9 @@ public struct FilmStockProfile: Codable, Sendable {
             let ys = density[ch]
             guard xs.count >= 2 && xs.count == ys.count else {
                 throw AddonError.invalidProfile("Profile '\(id)' hdLogE[\(ch)] and hdDensity[\(ch)] must have matching length >= 2.")
+            }
+            guard xs.count <= Limit.curveKnots else {
+                throw AddonError.invalidProfile("Profile '\(id)' hdLogE[\(ch)] and hdDensity[\(ch)] must have at most \(Limit.curveKnots) knots.")
             }
             guard xs.allSatisfy({ $0.isFinite }) && ys.allSatisfy({ $0.isFinite }) else {
                 throw AddonError.invalidProfile("Profile '\(id)' H&D knots[\(ch)] must be finite.")

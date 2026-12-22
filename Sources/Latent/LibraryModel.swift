@@ -66,6 +66,8 @@ final class LibraryModel {
 
     private(set) var selection: Set<UUID> = []
     private(set) var focusID: UUID?
+    /// More than one photo was chosen together. Stays true while a filter thins them out, unlike `selection.count > 1`.
+    @ObservationIgnored private var choseSeveral = false
 
     var rolls: [CatalogRoll] = []
 
@@ -106,11 +108,16 @@ final class LibraryModel {
             self.sections = sections
             ids = sections.flatMap(\.ids)
             let shown = Set(ids)
+            let hadSelection = !selection.isEmpty
             selection.formIntersection(shown)
-            // The focused photo left the list (rejected under a filter, removed): the one that took its place is next.
-            // With nothing listed it is kept, for when the search or filter is cleared.
+            // None of the photos chosen together is left: back to the grid with nothing selected, so the next key can't mark
+            // a photo that wasn't one of them.
+            if choseSeveral, hadSelection, selection.isEmpty { isLoupeOpen = false }
+            // The focused photo left the list (rejected under a filter, removed): next is another selected one, else the one
+            // that took its place. With nothing listed it is kept, for when the search or filter is cleared.
             if !ids.isEmpty, focusID.map({ !shown.contains($0) }) ?? true {
-                focus(ids[min(oldPosition, ids.count - 1)])
+                let position = min(oldPosition, ids.count - 1)
+                focus(ids[position...].first(where: selection.contains) ?? ids.last(where: selection.contains) ?? ids[position])
             } else if focusID.map({ indexByID[$0] == nil }) ?? false {
                 focus(nil)
             }
@@ -184,6 +191,7 @@ final class LibraryModel {
 
     func select(_ ids: Set<UUID>, focus id: UUID?) {
         if selection != ids { selection = ids }
+        choseSeveral = ids.count > 1
         focus(id)
     }
 
@@ -296,7 +304,7 @@ final class LibraryModel {
     // MARK: - Undo
 
     private struct Marks { var flag: PhotoFlag?; var rating: Int }
-    private struct Look { var edit: CatalogFrameEdit?; var history: EditHistory? }
+    private struct Look: Equatable { var edit: CatalogFrameEdit?; var history: EditHistory? }
     private enum Change {
         case marks(before: [UUID: Marks], after: [UUID: Marks])
         case look(before: [UUID: Look], after: [UUID: Look])
@@ -319,29 +327,30 @@ final class LibraryModel {
 
     func undo() {
         guard let step = undoSteps.popLast() else { return }
-        apply(step.change, forward: false)
-        redoSteps.append(step)
-        show("Undid: \(step.label)")
+        let (done, skipped) = apply(step.change, forward: false)
+        if let done { redoSteps.append(Step(label: step.label, change: done)) }
+        show([done == nil ? nil : "Undid: \(step.label)", leftAlone(skipped)].compactMap { $0 }.joined(separator: ". "))
     }
 
     func redo() {
         guard let step = redoSteps.popLast() else { return }
-        apply(step.change, forward: true)
-        undoSteps.append(step)
-        show(step.label, canUndo: true)
+        let (done, skipped) = apply(step.change, forward: true)
+        if let done { undoSteps.append(Step(label: step.label, change: done)) }
+        show([done == nil ? nil : step.label, leftAlone(skipped)].compactMap { $0 }.joined(separator: ". "), canUndo: done != nil)
     }
 
-    /// Restoring an older look would overwrite the Darkroom's newer edit, so those steps go.
-    func frameEditedInDarkroom(_ id: UUID) {
-        func touches(_ step: Step) -> Bool {
-            if case let .look(before, _) = step.change { return before[id] != nil }
-            return false
-        }
-        if undoSteps.contains(where: touches) { undoSteps.removeAll(where: touches) }
-        if redoSteps.contains(where: touches) { redoSteps.removeAll(where: touches) }
+    private func leftAlone(_ ids: [UUID]) -> String? {
+        if ids.isEmpty { return nil }
+        if ids.count == 1 { return "\(frame(ids[0])?.name ?? "1 photo") has newer changes and was left alone" }
+        return "\(ids.count) photos have newer changes and were left alone"
     }
 
-    private func apply(_ change: Change, forward: Bool) {
+    /// Returns what was changed (nil if nothing), for the opposite direction, and the photos left alone because their look was
+    /// changed after this step, in the Darkroom or from its sidebar: the older look would overwrite the newer one and its history.
+    private func apply(_ change: Change, forward: Bool) -> (done: Change?, skipped: [UUID]) {
+        var done: Change? = change
+        var skipped: [UUID] = []
+        model.commitPendingHistory()
         switch change {
         case let .marks(before, after):
             for (id, marks) in forward ? after : before {
@@ -350,7 +359,14 @@ final class LibraryModel {
                 model.frames[i].rating = marks.rating
             }
         case let .look(before, after):
-            let looks = forward ? after : before
+            let expected = forward ? before : after
+            skipped = expected.compactMap { id, look in
+                frame(id).flatMap { Look(edit: $0.edit, history: $0.history) == look ? nil : id }
+            }
+            let looks = (forward ? after : before).filter { !skipped.contains($0.key) }
+            done = looks.isEmpty ? nil : .look(
+                before: before.filter { looks[$0.key] != nil }, after: after.filter { looks[$0.key] != nil }
+            )
             if let active = model.activeFrameID, looks[active] != nil { model.releaseActiveFrame() }
             for (id, look) in looks {
                 guard let i = index(of: id) else { continue }
@@ -362,7 +378,10 @@ final class LibraryModel {
             rolls = forward ? after : before
         case let .removal(frames, rollsBefore):
             if forward {
-                delete(Set(frames.map(\.1.id)))
+                // As they are now: they may have been edited since the undo brought them back.
+                let gone = Set(frames.map(\.1.id))
+                done = .removal(frames: model.frames.enumerated().filter { gone.contains($1.id) }.map { ($0, $1) }, rollsBefore: rolls)
+                delete(gone)
             } else {
                 for (i, frame) in frames { model.frames.insert(frame, at: min(i, model.frames.count)) }
                 rolls = rollsBefore
@@ -370,6 +389,7 @@ final class LibraryModel {
         }
         refresh()
         model.scheduleCatalogSave()
+        return (done, skipped)
     }
 
     // MARK: - Flags and stars
@@ -385,9 +405,9 @@ final class LibraryModel {
     private func mark(_ label: String, _ change: (inout RollFrame) -> Void) {
         let ids = targets
         guard !ids.isEmpty else { return }
-        // Side by side, the photos stay put.
+        // Side by side, the photos stay put, also when only one of them is left.
         let next: UUID? = {
-            guard isLoupeOpen, advanceAfterRating, loupeIDs.count == 1, let id = focusID,
+            guard isLoupeOpen, advanceAfterRating, loupeIDs.count == 1, !choseSeveral || selection.count > 1, let id = focusID,
                   let i = loupeRange.firstIndex(of: id), i + 1 < loupeRange.count else { return nil }
             return loupeRange[i + 1]
         }()

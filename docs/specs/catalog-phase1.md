@@ -32,6 +32,9 @@ the image exactly — **do not persist developed images or `isDeveloped`.**
   - `catalog.corrupt-<yyyyMMdd-HHmmss>.json` — a catalog that failed to decode, moved aside (never deleted, never overwritten).
 - Encoding: `JSONEncoder` with `[.prettyPrinted, .sortedKeys]`, `dateEncodingStrategy = .iso8601`; matching decoder.
 - Writes are atomic (`Data.write(to:options: .atomic)`), creating the directory if needed.
+- One running copy of Latent at a time writes (since 2026-12-22): it holds a `flock` on the folder, which ends with the process. Another
+  copy on the same Mac opens the catalog read-only and says so. Nothing guards against two Macs that share the folder.
+- Thumbnails of photos that aren't in the catalog are deleted only after a complete load, and never while a `catalog.corrupt-*.json` is there.
 
 ## 3. Core model — new file `Sources/FilmSimCore/Catalog.swift`
 

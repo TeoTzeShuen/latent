@@ -59,6 +59,8 @@ Latent ships cleanly with **1 original built-in film stock** (`liminal_640t`, a 
 - Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and choose **Reload Add-ons** from the toolbar's **…** menu.
 - Right-click any stock in the film strip below the photo and choose **Export as `.latentstock` Template…** to create your own custom stock.
 
+Importing a stock, paper or recipe again replaces the installed one with the same `id`. A different LUT whose file name is taken is kept next to the first one, as `name_2`.
+
 ### Generating Additional MIT Packs
 
 [scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into validated drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy):

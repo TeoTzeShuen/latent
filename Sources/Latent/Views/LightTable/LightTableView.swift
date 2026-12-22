@@ -10,6 +10,7 @@ struct LightTableView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) { UnsavedNotice(model: model) }
             .background(Color(nsColor: PhotoCellView.canvasColor))
             .overlay(alignment: .bottom) {
                 VStack(spacing: 2) {
@@ -74,6 +75,7 @@ struct LightTableView: View {
 
     @ViewBuilder
     private var messages: some View {
+        ExportCapsule(model: model)
         if let warning = model.warningNotice {
             capsule(warning, dismiss: { model.warningNotice = nil })
         }

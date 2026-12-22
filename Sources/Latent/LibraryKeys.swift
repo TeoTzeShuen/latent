@@ -13,7 +13,22 @@ enum LibraryKeys {
         }
     }
 
+    /// ⌘Z (⇧⌘Z) while text is being typed, in any window, belongs to the typing: the Edit menu's Undo is about photos.
+    /// Returns false when no text is being edited.
+    static func undoTyping(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard modifiers == .command || modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "z",
+              let text = event.window?.firstResponder as? NSText, text.isEditable else { return false }
+        if modifiers.contains(.shift) {
+            if text.undoManager?.canRedo == true { text.undoManager?.redo() }
+        } else if text.undoManager?.canUndo == true {
+            text.undoManager?.undo()
+        }
+        return true
+    }
+
     private static func handle(_ event: NSEvent, _ model: DarkroomViewModel) -> Bool {
+        if undoTyping(event) { return true }
         guard let window = event.window, window.identifier?.rawValue.hasPrefix("main") == true,
               window.attachedSheet == nil, NSApp.modalWindow == nil,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }

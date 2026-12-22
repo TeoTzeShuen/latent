@@ -63,6 +63,17 @@ public enum ImportedAddon: Sendable {
     case recipe(DarkroomRecipe, URL)
 }
 
+/// What importing an add-on did to the Add-ons folder.
+public enum AddonImportOutcome: Sendable {
+    case added
+    /// Took the place of an add-on with the same id.
+    case replaced
+    /// The same file was already installed.
+    case unchanged
+    /// Kept under another id, because a different LUT has its file name.
+    case renamed
+}
+
 public enum AddonError: Error, LocalizedError {
     case unrecognizedFormat(String)
     case invalidProfile(String)
@@ -452,6 +463,9 @@ public final class AddonLibrary: @unchecked Sendable {
                 let data = try Data(contentsOf: url)
                 let stock = try decoder.decode(FilmStockProfile.self, from: data)
                 try stock.validate()
+                if let other = newStocks[stock.id]?.source.fileURL {
+                    newWarnings.append(Self.sameIDWarning(stock.id, url, other, .stock))
+                }
                 if newStocks[stock.id] == nil {
                     stockOrder.append(stock.id)
                 }
@@ -468,6 +482,9 @@ public final class AddonLibrary: @unchecked Sendable {
                 let data = try Data(contentsOf: url)
                 let paper = try decoder.decode(PrintPaperProfile.self, from: data)
                 try paper.validate()
+                if let other = newPapers[paper.id]?.source.fileURL {
+                    newWarnings.append(Self.sameIDWarning(paper.id, url, other, .paper))
+                }
                 if newPapers[paper.id] == nil {
                     paperOrder.append(paper.id)
                 }
@@ -482,6 +499,9 @@ public final class AddonLibrary: @unchecked Sendable {
         for url in listFiles(in: userLUTsDir, extensions: ["cube"], fm: fm) {
             do {
                 let lut = try CubeLUT.load(from: url)
+                if let other = newLUTs[lut.id]?.source.fileURL {
+                    newWarnings.append(Self.sameIDWarning(lut.id, url, other, .lut))
+                }
                 if newLUTs[lut.id] == nil {
                     lutOrder.append(lut.id)
                 }
@@ -498,6 +518,9 @@ public final class AddonLibrary: @unchecked Sendable {
                 let data = try Data(contentsOf: url)
                 let recipe = try decoder.decode(DarkroomRecipe.self, from: data)
                 try recipe.validate()
+                if let other = newRecipes[recipe.id]?.source.fileURL {
+                    newWarnings.append(Self.sameIDWarning(recipe.id, url, other, .recipe))
+                }
                 if newRecipes[recipe.id] == nil {
                     recipeOrder.append(recipe.id)
                 }
@@ -519,6 +542,14 @@ public final class AddonLibrary: @unchecked Sendable {
             warnings = newWarnings
             revisionCounter &+= 1
         }
+    }
+
+    /// The file that comes last by name is the one that is used.
+    private static func sameIDWarning(_ id: String, _ used: URL, _ ignored: URL, _ kind: AddonKind) -> AddonLoadWarning {
+        AddonLoadWarning(
+            fileName: used.lastPathComponent, kind: kind,
+            message: "Has the same id ('\(id)') as \(ignored.lastPathComponent), which is ignored."
+        )
     }
 
     // MARK: - Import / Save / Delete / Export Template
@@ -557,45 +588,78 @@ public final class AddonLibrary: @unchecked Sendable {
     /// `reloadAfter: false` and call `reload()` once at the end instead of once per file.
     @discardableResult
     public func importAddon(from sourceURL: URL, reloadAfter: Bool = true) throws -> ImportedAddon {
+        try importAddonWithOutcome(from: sourceURL, reloadAfter: reloadAfter).addon
+    }
+
+    /// A stock, paper or recipe replaces the installed one with the same id: it is a new version of it. A LUT has no id but its file
+    /// name, so a different LUT with a name that is taken gets a new id instead, and photos that use the first keep their look.
+    public func importAddonWithOutcome(
+        from sourceURL: URL, reloadAfter: Bool = true
+    ) throws -> (addon: ImportedAddon, outcome: AddonImportOutcome) {
         try ensureDirectoriesExist()
         let ext = sourceURL.pathExtension.lowercased()
         let fm = FileManager.default
 
         if ext == "cube" {
-            let lut = try CubeLUT.load(from: sourceURL)
-            let dest = lutsDirectory.appendingPathComponent("\(lut.id).cube")
+            let name = CubeLUT.sanitizeID(sourceURL.deletingPathExtension().lastPathComponent)
+            var id = name
+            var n = 1
+            while let installed = installedLUT(id: id) {
+                if fm.contentsEqual(atPath: installed.path, andPath: sourceURL.resolvingSymlinksInPath().path) {
+                    if reloadAfter { reload() }
+                    return (.lut(try CubeLUT.load(from: sourceURL, id: id), installed), .unchanged)
+                }
+                n += 1
+                id = "\(name)_\(n)"
+            }
+            let lut = try CubeLUT.load(from: sourceURL, id: id)
+            let dest = lutsDirectory.appendingPathComponent("\(id).cube")
             try copyReplacing(from: sourceURL, to: dest, fm: fm)
             if reloadAfter { reload() }
-            return .lut(lut, dest)
+            return (.lut(lut, dest), n == 1 ? .added : .renamed)
         }
 
         let data = try Data(contentsOf: sourceURL)
         let decoder = JSONDecoder()
 
-        switch ext {
-        case "latentstock":
+        func install(id: String, in directory: URL, ext: String, over loaded: AddonSource?) throws -> (URL, AddonImportOutcome) {
+            let dest = file(forID: id, in: directory, ext: ext, loadedFrom: loaded?.fileURL)
+            let exists = fm.fileExists(atPath: dest.path)
+            let same = exists ? try Data(contentsOf: dest) == data : false
+            if !same { try copyReplacing(from: sourceURL, to: dest, fm: fm) }
+            if reloadAfter { reload() }
+            return (dest, same ? .unchanged : exists || loaded != nil ? .replaced : .added)
+        }
+        func installStock() throws -> (addon: ImportedAddon, outcome: AddonImportOutcome) {
             let stock = try decoder.decode(FilmStockProfile.self, from: data)
             try stock.validate()
-            let dest = stocksDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(stock.id)).latentstock")
-            try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            if reloadAfter { reload() }
-            return .stock(stock, dest)
-
-        case "latentpaper":
+            let (dest, outcome) = try install(id: stock.id, in: stocksDirectory, ext: "latentstock", over: loadedStock(id: stock.id)?.source)
+            return (.stock(stock, dest), outcome)
+        }
+        func installPaper() throws -> (addon: ImportedAddon, outcome: AddonImportOutcome) {
             let paper = try decoder.decode(PrintPaperProfile.self, from: data)
             try paper.validate()
-            let dest = papersDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(paper.id)).latentpaper")
-            try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            if reloadAfter { reload() }
-            return .paper(paper, dest)
-
-        case "latentrecipe":
+            let loaded = lock.withLock { papersByID[paper.id] }?.source
+            let (dest, outcome) = try install(id: paper.id, in: papersDirectory, ext: "latentpaper", over: loaded)
+            return (.paper(paper, dest), outcome)
+        }
+        func installRecipe() throws -> (addon: ImportedAddon, outcome: AddonImportOutcome) {
             let recipe = try decoder.decode(DarkroomRecipe.self, from: data)
             try recipe.validate()
-            let dest = recipesDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(recipe.id)).latentrecipe")
-            try copyReplacing(from: sourceURL, to: dest, fm: fm)
-            if reloadAfter { reload() }
-            return .recipe(recipe, dest)
+            let loaded = lock.withLock { recipesByID[recipe.id] }?.source
+            let (dest, outcome) = try install(id: recipe.id, in: recipesDirectory, ext: "latentrecipe", over: loaded)
+            return (.recipe(recipe, dest), outcome)
+        }
+
+        switch ext {
+        case "latentstock":
+            return try installStock()
+
+        case "latentpaper":
+            return try installPaper()
+
+        case "latentrecipe":
+            return try installRecipe()
 
         case "json":
             // Sniff top-level JSON keys so users can import raw .json profiles directly.
@@ -603,26 +667,11 @@ public final class AddonLibrary: @unchecked Sendable {
                 throw AddonError.unrecognizedFormat("'\(sourceURL.lastPathComponent)' is not a valid JSON object.")
             }
             if obj["grain"] != nil && obj["hdLogE"] != nil {
-                let stock = try decoder.decode(FilmStockProfile.self, from: data)
-                try stock.validate()
-                let dest = stocksDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(stock.id)).latentstock")
-                try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                if reloadAfter { reload() }
-                return .stock(stock, dest)
+                return try installStock()
             } else if obj["enlargerKelvin"] != nil && obj["hdLogE"] != nil {
-                let paper = try decoder.decode(PrintPaperProfile.self, from: data)
-                try paper.validate()
-                let dest = papersDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(paper.id)).latentpaper")
-                try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                if reloadAfter { reload() }
-                return .paper(paper, dest)
+                return try installPaper()
             } else if obj["stockID"] != nil && obj["readout"] != nil {
-                let recipe = try decoder.decode(DarkroomRecipe.self, from: data)
-                try recipe.validate()
-                let dest = recipesDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(recipe.id)).latentrecipe")
-                try copyReplacing(from: sourceURL, to: dest, fm: fm)
-                if reloadAfter { reload() }
-                return .recipe(recipe, dest)
+                return try installRecipe()
             } else {
                 throw AddonError.unrecognizedFormat(
                     "JSON '\(sourceURL.lastPathComponent)' did not match a Film Stock, Print Paper, or Darkroom Recipe schema."
@@ -634,6 +683,28 @@ public final class AddonLibrary: @unchecked Sendable {
         }
     }
 
+    private func installedLUT(id: String) -> URL? {
+        let candidates = [lock.withLock { lutsByID[id] }?.source.fileURL, lutsDirectory.appendingPathComponent("\(id).cube")]
+        return candidates.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// The file for the add-on `id`: the one it is already in, else a free name. Different ids can clean up to the same name.
+    private func file(forID id: String, in directory: URL, ext: String, loadedFrom loaded: URL?) -> URL {
+        struct Identified: Decodable { let id: String }
+        func holds(_ url: URL) -> Bool {
+            (try? JSONDecoder().decode(Identified.self, from: Data(contentsOf: url)))?.id == id
+        }
+        if let loaded, holds(loaded) { return loaded }
+        let name = CubeLUT.sanitizeID(id)
+        var url = directory.appendingPathComponent("\(name).\(ext)")
+        var n = 1
+        while FileManager.default.fileExists(atPath: url.path), !holds(url) {
+            n += 1
+            url = directory.appendingPathComponent("\(name)_\(n).\(ext)")
+        }
+        return url
+    }
+
     @discardableResult
     public func saveRecipe(_ recipe: DarkroomRecipe) throws -> URL {
         try recipe.validate()
@@ -641,7 +712,8 @@ public final class AddonLibrary: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(recipe)
-        let dest = recipesDirectory.appendingPathComponent("\(CubeLUT.sanitizeID(recipe.id)).latentrecipe")
+        let loaded = lock.withLock { recipesByID[recipe.id] }?.source.fileURL
+        let dest = file(forID: recipe.id, in: recipesDirectory, ext: "latentrecipe", loadedFrom: loaded)
         try data.write(to: dest, options: .atomic)
         reload()
         return dest
@@ -652,7 +724,6 @@ public final class AddonLibrary: @unchecked Sendable {
         profile.schemaVersion = 1
         profile.id = "\(profile.id)_custom"
         profile.name = "\(profile.name) (Custom)"
-        profile.author = profile.author ?? NSFullUserName()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(profile)

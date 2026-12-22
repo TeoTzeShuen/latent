@@ -38,7 +38,7 @@ extension DarkroomViewModel {
         }
         Task {
             let found = await Task.detached(priority: .userInitiated) { Self.sortImport(urls) }.value
-            if !found.addons.isEmpty { importAddons(urls: found.addons) }
+            if !found.addons.isEmpty { importAddons(urls: found.addons, mayApply: found.addons == urls) }
             if !found.photos.isEmpty {
                 addPhotos(found.photos, fromFinder: fromFinder)
             } else if found.addons.isEmpty {
@@ -121,16 +121,17 @@ extension DarkroomViewModel {
 
     // MARK: - Reading files in the background
 
-    /// Fills in bookmarks and capture details. Returns the flags and stars found in the files' XMP.
-    private func readFiles(_ ids: [UUID]) async -> [UUID: PhotoMarks] {
+    /// Fills in bookmarks and capture details; photos whose file is unavailable keep what they have. Returns the flags and stars found in the files' XMP.
+    func readFiles(_ ids: [UUID]) async -> [UUID: PhotoMarks] {
         var marks: [UUID: PhotoMarks] = [:]
         for start in stride(from: 0, to: ids.count, by: 16) {
             let jobs = ids[start..<min(start + 16, ids.count)].compactMap { id in
                 library.frame(id).flatMap { frame in frame.fileRef.map { (id, $0) } }
             }
             let results = await Task.detached(priority: .utility) {
-                jobs.map { id, ref in
+                jobs.compactMap { id, ref -> (UUID, CatalogFileRef, CatalogFileRef, PhotoMetadata.Result)? in
                     let url = URL(fileURLWithPath: ref.path)
+                    guard FileManager.default.isReadableFile(atPath: ref.path) else { return nil }
                     return (id, ref, ref.bookmark == nil ? CatalogFileRef(url: url) : ref, PhotoMetadata.read(url))
                 }
             }.value
@@ -181,7 +182,7 @@ extension DarkroomViewModel {
         _ = await readFiles(frames.filter { $0.capture == nil && $0.fileRef != nil && !$0.isOffline }.map(\.id))
         guard !Task.isCancelled else { return }
         let store = gridSources
-        let known = Set(frames.map(\.id))
+        let known = canPrunePhotoFiles ? Set(frames.map(\.id)) : nil
         await Task.detached(priority: .background) { store.trim(keeping: known, maxBytes: 2 << 30) }.value
         guard !Task.isCancelled else { return }
         if library.buildPreviewsOnImport, !previewsPaused { requestPreviews(frames.map(\.id)) }

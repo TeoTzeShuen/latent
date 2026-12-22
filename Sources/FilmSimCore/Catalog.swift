@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Per-frame edit state. `settings` reuses DarkroomRecipe (validation + forward-compatible optional fields).
 public struct CatalogFrameEdit: Codable, Sendable, Equatable {
@@ -279,6 +280,45 @@ public struct CatalogStore: Sendable {
         return decoder
     }
 
+    // MARK: - One copy of Latent at a time
+
+    private static let heldLocks = Mutex<[String: Int32]>([:])
+
+    /// Reserves the catalog for this process until it ends, however it ends. False: another running copy of Latent has it.
+    /// The lock is on the folder itself (`flock`), so there is no file that could be left behind or synced to another Mac, and
+    /// it says nothing about other Macs. `patience`: a copy that is just quitting still has to write its last save.
+    public func reserve(patience: TimeInterval = 3) -> Bool {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let key = directory.resolvingSymlinksInPath().path
+        return Self.heldLocks.withLock { held in
+            if held[key] != nil { return true }
+            let fd = open(key, O_RDONLY | O_CLOEXEC)
+            // Without a folder or on a disk that has no locks, work as if alone; saving reports its own errors.
+            guard fd >= 0 else { return true }
+            let end = Date().addingTimeInterval(patience)
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EINTR else { break }
+                guard Date() < end else {
+                    close(fd)
+                    return false
+                }
+                usleep(50_000)
+            }
+            held[key] = fd
+            return true
+        }
+    }
+
+    /// Reads the catalog while another running copy of Latent has it reserved. Changes nothing on disk.
+    public func loadReadOnly() -> CatalogLoadResult {
+        let files = [catalogURL, backupURL].lazy.compactMap { try? Data(contentsOf: $0) }
+        var result = files.compactMap { Self.decoded($0, warnings: []) }.first ?? loadLegacy()
+        let reason = "Another copy of Latent is already open. Changes made here won't be saved. To save, quit both and open one."
+        result.warning = [reason, result.warning].compactMap { $0 }.joined(separator: " ")
+        result.isReadOnly = true
+        return result
+    }
+
     public func load() -> CatalogLoadResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: catalogURL.path) else {
@@ -379,6 +419,14 @@ public struct CatalogStore: Sendable {
 
     public func removePreview(for frameID: UUID) {
         try? FileManager.default.removeItem(at: previewURL(for: frameID))
+    }
+
+    /// Whether `result` is the user's whole catalog, so that thumbnails of photos it doesn't have can go. While a damaged catalog is
+    /// kept for recovery, its photos' thumbnails are kept too: those of missing photos can't be made again.
+    public func canPrune(after result: CatalogLoadResult) -> Bool {
+        let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+        return !result.isReadOnly && result.warning == nil && files?.contains(catalogURL.lastPathComponent) == true
+            && files?.contains { $0.hasPrefix("catalog.corrupt-") } == false
     }
 
     /// Deletes `*.jpg` files in Previews/ whose name isn't a kept UUID. Touches nothing else.
