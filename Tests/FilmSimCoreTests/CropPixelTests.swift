@@ -203,10 +203,12 @@ private struct DisplayUniformsCopy {
     var uvDy: SIMD2<Float>
 }
 
-/// Draws `texture` through `DisplayBlit.metal` into a texture of `size`, as the canvas would with the picture filling it.
-private func blit(
+/// Draws `texture` through `DisplayBlit.metal` into a texture of `size`, as the canvas would. The picture fills it unless
+/// `picture` gives another size; `before` turns on the split view, with that texture left of the middle.
+func blit(
     _ texture: MTLTexture, size: (width: Int, height: Int), map: (origin: SIMD2<Float>, dx: SIMD2<Float>, dy: SIMD2<Float>),
-    context: MetalContext
+    picture: (width: Int, height: Int)? = nil, zoom: Float = 1, pan: SIMD2<Float> = .zero, nearest: Bool = false,
+    before: MTLTexture? = nil, context: MetalContext
 ) throws -> [SIMD3<Float>] {
     let pso = try context.makeRenderPipeline(
         vertexFunction: "display_blit_vertex", fragmentFunction: "display_blit_fragment", colorPixelFormat: .rgba16Float
@@ -222,13 +224,15 @@ private func blit(
     let cmd = try #require(context.commandQueue.makeCommandBuffer())
     let enc = try #require(cmd.makeRenderCommandEncoder(descriptor: pass))
     var uniforms = DisplayUniformsCopy(
-        viewportSize: SIMD2(Float(size.width), Float(size.height)), imageSize: SIMD2(Float(size.width), Float(size.height)),
-        pan: .zero, zoom: 1, splitX: 0.5, beforeGain: 1, compareMode: 0, nearestFilter: 0, hasBefore: 0,
+        viewportSize: SIMD2(Float(size.width), Float(size.height)),
+        imageSize: SIMD2(Float((picture ?? size).width), Float((picture ?? size).height)),
+        pan: pan, zoom: zoom, splitX: 0.5, beforeGain: 1, compareMode: before == nil ? 0 : 2, nearestFilter: nearest ? 1 : 0,
+        hasBefore: before == nil ? 0 : 1,
         uvOrigin: map.origin, uvDx: map.dx, uvDy: map.dy
     )
     enc.setRenderPipelineState(pso)
     enc.setFragmentTexture(texture, index: 0)
-    enc.setFragmentTexture(texture, index: 1)
+    enc.setFragmentTexture(before ?? texture, index: 1)
     enc.setFragmentBytes(&uniforms, length: MemoryLayout<DisplayUniformsCopy>.stride, index: 0)
     enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     enc.endEncoding()

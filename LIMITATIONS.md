@@ -46,7 +46,9 @@ Several emulsion phenomena are approximated for interactive GPU execution or bec
 
 ## 6. Microscopic Emulsion Structure
 
-Real modern color emulsions are coated in 10–15+ discrete sublayers with tabular-grain depth scattering and slight interlayer dye diffusion. Latent models three calibrated sublayers (Fast, Mid, Slow) per color channel using 4-photon Poisson latent-image probabilities and Jarvis exponential dye clouds (or Nutting metallic silver disks for B&W).
+Real modern color emulsions are coated in 10–15+ discrete sublayers with tabular-grain depth scattering and slight interlayer dye diffusion. Latent models three sublayers (Fast, Mid, Slow) per color channel using 4-photon Poisson latent-image probabilities and Jarvis exponential dye clouds (or Nutting metallic silver disks for B&W).
 
-- Macro granularity statistics (48 µm RMS scaling, tone-dependent grain peak, and gauge scaling across Half / 35mm / 120 / 4×5) closely track physical behavior.
-- At sub-micron microscope magnification (2D and 3D Cutaway), the crystals are a physically calibrated statistical twin rather than a literal scan of an individual emulsion coating. Exact manufacturer sublayer formulations are unpublished trade secrets.
+- Grain strength is fitted to Kodak's 48 µm RMS granularity for Tri-X 400, Vision3 500T (each layer) and Ektachrome E100, at a net density of about 1 only. Portra 400 has no published RMS figure, Liminal 640T is an invented film, and generated or third-party stocks are estimates.
+- Grain rises with density in every stock. Real color negative film is grainiest just above the toe and gets smoother from there.
+- Grain is corrected so that it doesn't change the average brightness or colour of the picture. The microscopes leave this correction out, so a microscope view can average slightly brighter or darker than the photo around it.
+- At sub-micron microscope magnification (2D and 3D Cutaway), the crystals are a statistical twin rather than a literal scan of an individual emulsion coating. Exact manufacturer sublayer formulations are unpublished trade secrets.

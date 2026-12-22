@@ -217,7 +217,7 @@ private struct EnlargerOpticsUniforms {
     var invFlareGrid: SIMD4<Float>
 }
 
-struct ReadoutUniforms {
+struct ReadoutUniforms: Equatable {
     var mode: UInt32
     var isBW: UInt32
     var printMinLogE: Float
@@ -385,6 +385,7 @@ public final class FilmPipeline: @unchecked Sendable {
     private let enlargerExposePSO: MTLComputePipelineState
     private let readoutPrintIrradPSO: MTLComputePipelineState
     private let crystalTiledPSO: MTLComputePipelineState
+    private let crystalTiledFastPSO: MTLComputePipelineState
     private let crystalTiledMicroDirPSO: MTLComputePipelineState
     private let crystalTiledMicroDirFastPSO: MTLComputePipelineState
     private let crystalMicroscopePSO: MTLComputePipelineState
@@ -400,6 +401,10 @@ public final class FilmPipeline: @unchecked Sendable {
     private let psfCacheLock = NSLock()
     private var cachedPSFKey: CachedPSFKey?
     private var cachedPSFBuf: MTLBuffer?
+    /// Guards the two caches of GrainTone.swift.
+    let grainCacheLock = NSLock()
+    var cachedToneShifts: [(key: GrainToneKey, shiftTex: MTLTexture, invSpan: SIMD4<Float>)] = []
+    var wedgeCache = LRUCache<GrainWedge.Key, GrainWedge>(capacity: 4)
 
     public init(context: MetalContext, addons: AddonLibrary = .shared) throws {
         self.context = context
@@ -424,6 +429,7 @@ public final class FilmPipeline: @unchecked Sendable {
         self.enlargerExposePSO = try context.makeComputePipeline(functionName: "enlarger_expose_paper", serialize: false)
         self.readoutPrintIrradPSO = try context.makeComputePipeline(functionName: "readout_print_from_irradiance", serialize: false)
         self.crystalTiledPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop", serialize: false)
+        self.crystalTiledFastPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop_fast", serialize: false)
         self.crystalTiledMicroDirPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop_micro_dir", serialize: false)
         self.crystalTiledMicroDirFastPSO = try context.makeComputePipeline(functionName: "crystal_tiled_develop_micro_dir_fast", serialize: false)
         self.crystalMicroscopePSO = try context.makeComputePipeline(functionName: "crystal_microscope", serialize: false)
@@ -603,6 +609,7 @@ public final class FilmPipeline: @unchecked Sendable {
         // 3. Exact 81-Band Beer-Lambert Spectral Readout -> outTex.
         let (outTex, readoutMs) = try runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
+            toneShift: try grainToneShift(macroDensityTex: macroDensityTex, prepared: prepared, options: options),
             prepared: prepared,
             scanContrast: options.scanContrast,
             enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
@@ -940,10 +947,12 @@ public final class FilmPipeline: @unchecked Sendable {
         return UInt64(rounded)
     }
 
+    /// `params` are those of the whole picture, for a `macroDensityTex` that isn't the picture.
     func runGrainPass(
         macroDensityTex: MTLTexture,
         prepared: PreparedStock,
         options: RenderOptions,
+        params: ResolvedGrainParams? = nil,
         progress: ((Float) -> Void)? = nil,
         isCancelled: (() -> Bool)? = nil
     ) throws -> (texture: MTLTexture, grainGpuMs: Double, simulatedCrystals: UInt64, cmdCount: Int) {
@@ -952,7 +961,7 @@ public final class FilmPipeline: @unchecked Sendable {
         let grainTex = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let grain = prepared.stock.grain
         let isFast = (options.grainMode == .fast)
-        let gp = FilmPipeline.resolveGrainParams(
+        let gp = params ?? FilmPipeline.resolveGrainParams(
             prepared: prepared,
             options: options,
             filmWidth: w,
@@ -1028,7 +1037,8 @@ public final class FilmPipeline: @unchecked Sendable {
                 )
 
                 let microDirPSO = isFast ? crystalTiledMicroDirFastPSO : crystalTiledMicroDirPSO
-                enc.setComputePipelineState(!gp.isBW && microDir > 1e-4 ? microDirPSO : crystalTiledPSO)
+                let plainPSO = isFast ? crystalTiledFastPSO : crystalTiledPSO
+                enc.setComputePipelineState(!gp.isBW && microDir > 1e-4 ? microDirPSO : plainPSO)
                 enc.setTexture(macroDensityTex, index: 0)
                 enc.setTexture(grainTex, index: 1)
                 enc.setBytes(&gu, length: MemoryLayout<GrainUniforms>.stride, index: 0)
@@ -1938,6 +1948,7 @@ public final class FilmPipeline: @unchecked Sendable {
 
     func runSpectralReadoutToTexture(
         densityTex: MTLTexture,
+        toneShift: GrainToneShift? = nil,
         prepared: PreparedStock,
         scanContrast: Float,
         enlargerMtfSigmaMm: Float = 0.0,
@@ -1962,6 +1973,10 @@ public final class FilmPipeline: @unchecked Sendable {
 
         var readU = prepared.readoutUniforms
         readU.scanGamma.w = scanContrast
+        var shiftInvSpan = toneShift?.invSpan ?? .zero
+        enc.setTexture(toneShift?.macroDensityTex ?? densityTex, index: 3)
+        enc.setTexture(toneShift?.shiftTex ?? dummyLUT3DTex, index: 4)
+        enc.setBytes(&shiftInvSpan, length: MemoryLayout<SIMD4<Float>>.stride, index: 6)
         let mtfMm = FilmPipeline.clampFloat(enlargerMtfSigmaMm, 0.0, 0.05, fallback: 0.0)
         let flareAmt = FilmPipeline.clampFloat(enlargerFlare, 0.0, 0.05, fallback: 0.0)
         let useEnlargerOptics = (readU.mode == 1) && ((mtfMm * pxPerMm > 0.05) || (flareAmt > 1e-5))

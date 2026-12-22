@@ -145,7 +145,7 @@ public struct FrameCrop: Codable, Sendable, Equatable {
 **Canvas.** Full-frame textures stay as they are. `DisplayBlit.metal` gets three uniforms (`uvOrigin`, `uvDx`, `uvDy`) that turn picture
 position into texture position, applied after `imgUV` is computed. `imageSize` becomes the cropped size, so `ViewportLayout` keeps doing fit,
 pan, zoom and split without changes. Identity values must give today's output. Keep the Swift and Metal structs in the same field order and
-alignment. In crop mode the same mapping is given the rotated photo's bounding box; positions that map outside the texture must draw the
+alignment. Below 100% the shader averages the area each screen pixel covers instead of taking one sample. In crop mode the same mapping is given the rotated photo's bounding box; positions that map outside the texture must draw the
 background, so the shader needs that check after the mapping as well. The zoom percentage (`oneToOneZoom`) must use the cropped size.
 Applying a crop resets zoom to fit.
 

@@ -545,6 +545,21 @@ kernel void hd_dir_develop(
     densityTex.write(float4(dNew, 1.0f), gid);
 }
 
+/// The film's density at a pixel, moved by the shift that keeps grain from changing the area's mean light (GrainTone.swift).
+inline float3 readoutDensity(
+    texture2d<float, access::read> densityTex, texture2d<float, access::read> macroTex,
+    texture3d<float, access::sample> toneShift, float4 shiftInvSpan, uint2 gid
+) {
+    float3 d = densityTex.read(gid).rgb;
+    if (shiftInvSpan.w > 0.5f) {
+        constexpr sampler shiftSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 n = float3(toneShift.get_width(), toneShift.get_height(), toneShift.get_depth());
+        float3 q = saturate(macroTex.read(gid).rgb * shiftInvSpan.xyz);
+        d += toneShift.sample(shiftSampler, (q * (n - 1.0f) + 0.5f) / n).rgb;
+    }
+    return max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Exact 81-Band Beer-Lambert Spectral Readout (Scanner / Optical Print / Negative)
 // ---------------------------------------------------------------------------
@@ -559,14 +574,16 @@ kernel void readout_spectral(
     constant float4 *printBaseDye [[buffer(3)]], // 81: log2(10) * (paperBase, pDyeC, pDyeM, pDyeY)
     constant float4 *viewCMF [[buffer(4)]],      // 81: viewingD65 * cieXYZ
     constant float *printHD [[buffer(5)]],       // 3 * 512 print H&D table
+    texture2d<float, access::read> macroTex [[texture(3)]],
+    texture3d<float, access::sample> toneShift [[texture(4)]],
+    constant float4 &shiftInvSpan [[buffer(6)]], // xyz = 1 / density range per layer, w = 1 with grain, 0 without
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) {
         return;
     }
 
-    float3 d = densityTex.read(gid).rgb;
-    d = max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
+    float3 d = readoutDensity(densityTex, macroTex, toneShift, shiftInvSpan, gid);
     // B&W metallic silver Callier Q-factor specularity (condenser vs diffuser illumination):
     // D_eff = D * [1 + s * (Q_max - 1) * D / (D + D_0)], Q_max = 1.55, D_0 = 0.45.
     if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
@@ -756,13 +773,15 @@ kernel void enlarger_expose_paper(
     constant float4 *negBaseDye [[buffer(1)]],
     constant float4 *printSens [[buffer(2)]],
     constant EnlargerOpticsUniforms &eu [[buffer(3)]],
+    texture2d<float, access::read> macroTex [[texture(3)]],
+    texture3d<float, access::sample> toneShift [[texture(4)]],
+    constant float4 &shiftInvSpan [[buffer(6)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= paperIrradTex.get_width() || gid.y >= paperIrradTex.get_height()) {
         return;
     }
-    float3 d = densityTex.read(gid).rgb;
-    d = max(select(float3(0.0f), d, isfinite(d)), float3(0.0f));
+    float3 d = readoutDensity(densityTex, macroTex, toneShift, shiftInvSpan, gid);
     if (u.isBW != 0 && u.scanBaseT.w > 1e-4f) {
         float d0 = d.x;
         d.x = d0 * (1.0f + u.scanBaseT.w * 0.55f * (d0 / (d0 + 0.45f)));

@@ -67,6 +67,7 @@ public struct Microscope3DSceneUniforms: Sendable {
     public var rayGridRes: UInt32
     /// `GrainHabit.gpuCode` (0 = tabular, 1 = cubic, 2 = octahedral).
     public var grainHabit: UInt32
+    public var isReversal: UInt32
 
     public init(
         viewProj: simd_float4x4,
@@ -85,7 +86,8 @@ public struct Microscope3DSceneUniforms: Sendable {
         showUndeveloped: UInt32,
         hasRemjet: UInt32,
         rayGridRes: UInt32,
-        grainHabit: UInt32
+        grainHabit: UInt32,
+        isReversal: UInt32 = 0
     ) {
         self.viewProj = viewProj
         self.cameraPos = cameraPos
@@ -104,6 +106,7 @@ public struct Microscope3DSceneUniforms: Sendable {
         self.hasRemjet = hasRemjet
         self.rayGridRes = rayGridRes
         self.grainHabit = grainHabit
+        self.isReversal = isReversal
     }
 }
 
@@ -566,6 +569,8 @@ public final class Microscope3DData: @unchecked Sendable {
     public let maxInstances: Int
     public let fovUm: Float
     public let isBW: Bool
+    /// Slide film: its "developed" crystals are the ones that form dye, which light did not reach.
+    public let isReversal: Bool
     public let stockID: String
     public let stockName: String
     /// Effective halation strength per [R, G, B] layer (`stock.optics.halationStrength * options.halationScale`).
@@ -591,6 +596,7 @@ public final class Microscope3DData: @unchecked Sendable {
         maxInstances: Int,
         fovUm: Float,
         isBW: Bool,
+        isReversal: Bool,
         stockID: String,
         stockName: String,
         halationStrength: SIMD3<Float>,
@@ -611,6 +617,7 @@ public final class Microscope3DData: @unchecked Sendable {
         self.maxInstances = maxInstances
         self.fovUm = fovUm
         self.isBW = isBW
+        self.isReversal = isReversal
         self.stockID = stockID
         self.stockName = stockName
         self.halationStrength = halationStrength
@@ -655,7 +662,7 @@ private struct Microscope3DRayGridUniforms {
     var fovUm: Float
     var filmWidthUm: Float
     var filmHeightUm: Float
-    var pad0: Float = 0.0
+    var isReversal: Float
     var dSpan: SIMD4<Float>
 }
 
@@ -679,6 +686,11 @@ extension FilmPipeline {
 
         let stock = prepared.stock
         let grain = stock.grain
+        let isReversal = stock.kind == .colorReversal
+        // Grain Scale 0 is "no crystals", as in the 2D view, which ignores the grain mode too.
+        var crystalOptions = options
+        crystalOptions.grainMode = .crystal
+        let hasGrain = FilmPipeline.shouldRunGrain(prepared: prepared, options: crystalOptions)
         let gp = FilmPipeline.resolveGrainParams(
             prepared: prepared,
             options: options,
@@ -689,7 +701,7 @@ extension FilmPipeline {
         let (originXUm, originYUm) = gp.patchOrigin(centerNormX: centerNormX, centerNormY: centerNormY, fovUm: clampedFovUm)
 
         // Estimate instance capacity tightly while respecting the safety cap.
-        let expectedTotal = gp.expectedCrystalsDouble(areaSqUm: Double(clampedFovUm * clampedFovUm))
+        let expectedTotal = !hasGrain ? 0.0 : gp.expectedCrystalsDouble(areaSqUm: Double(clampedFovUm * clampedFovUm))
         let cappedEstimate = expectedTotal.isFinite ? min(expectedTotal * 1.35 + 512.0, Double(clampedMax)) : Double(clampedMax)
         let allocCapacity = min(clampedMax, max(2048, Int(cappedEstimate)))
         // More crystals than fit: leave out the same share of every layer, instead of filling the buffer layer by layer until
@@ -732,7 +744,7 @@ extension FilmPipeline {
         enc.setBuffer(instBuf, offset: 0, index: 2)
         enc.setBuffer(statsBuf, offset: 0, index: 3)
 
-        for ch in 0..<gp.channelCount {
+        for ch in 0..<(hasGrain ? gp.channelCount : 0) {
             let dSpanCh = gp.dSpan[ch]
             for s in 0..<3 {
                 let cellUm = gp.cellSize[s]
@@ -762,7 +774,7 @@ extension FilmPipeline {
                     cloudRadiusUm: gp.cloudRadiusUm[s] * gp.channelRadiusScale[ch],
                     sizeSpread: grain.sizeSpread,
                     dSpanCh: dSpanCh,
-                    isReversal: (prepared.stock.kind == .colorReversal) ? 1.0 : 0.0,
+                    isReversal: isReversal ? 1.0 : 0.0,
                     grainHabit: prepared.stock.resolvedGrainHabit.gpuCode,
                     keepFraction: keepFraction
                 )
@@ -786,6 +798,7 @@ extension FilmPipeline {
             fovUm: clampedFovUm,
             filmWidthUm: gp.filmWidthUm,
             filmHeightUm: gp.filmHeightUm,
+            isReversal: isReversal ? 1.0 : 0.0,
             dSpan: gp.dSpan
         )
         enc.setComputePipelineState(microscope3DRayGridPSO)
@@ -836,6 +849,7 @@ extension FilmPipeline {
             maxInstances: wasCapped ? allocCapacity : clampedMax,
             fovUm: clampedFovUm,
             isBW: gp.isBW,
+            isReversal: isReversal,
             stockID: stock.id,
             stockName: stock.name,
             halationStrength: halo,

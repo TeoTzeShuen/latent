@@ -417,8 +417,12 @@ public struct PushPullCurve: Codable, Sendable {
 }
 
 public struct GrainProfile: Codable, Sendable {
-    /// Target manufacturer 48-micron circular aperture RMS granularity (1000 * sigma_D).
+    /// Target manufacturer 48-micron circular aperture RMS granularity (1000 * sigma_D) at a net density of 1.0.
+    /// For a slide this is read as visual density through all dyes; with `targetRMS48PerLayer` it is the green layer's.
+    /// The renderer doesn't read either target: `crystalsPerSqUm` and `channelCrystalScale` are fitted to them.
     public var targetRMS48: Float
+    /// Optional [R, G, B] targets for color negatives, whose data sheets plot one granularity curve per Status M reading.
+    public var targetRMS48PerLayer: [Float]?
     /// Maximum density fraction contributed by [Fast, Mid, Slow] emulsion sublayers (sums to 1.0).
     public var sublayerWeights: [Float]
     /// Relative photographic speed multipliers for [Fast, Mid, Slow] sublayers.
@@ -611,6 +615,11 @@ public struct FilmStockProfile: Codable, Sendable {
               grain.couplerPoolRatio.isFinite && grain.couplerPoolRatio >= 0,
               grain.sizeSpread.isFinite && grain.sizeSpread >= 0 else {
             throw AddonError.invalidProfile("Stock '\(id)' has invalid grain parameters.")
+        }
+        if let layers = grain.targetRMS48PerLayer {
+            guard layers.count == 3 && layers.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                throw AddonError.invalidProfile("Stock '\(id)' grain.targetRMS48PerLayer must have 3 finite values >= 0.")
+            }
         }
         if let cs = grain.channelCrystalScale {
             guard cs.count == 3 && cs.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 16 }) else {

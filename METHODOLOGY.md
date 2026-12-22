@@ -177,7 +177,7 @@ Splitting inter-layer diffusion ($\sigma_{\text{inter}} \approx 9\text{–}12\,\
 
 Film grain comes from the discrete silver-halide crystals suspended in the emulsion. Each color layer is coated as a blend of fast (large, high-sensitivity), mid, and slow (small, low-sensitivity) crystal populations. A crystal becomes developable only after absorbing at least ~4 photons within a brief window to form a stable $\text{Ag}_4^0$ latent speck.
 
-In shadows, only the sparse, coarse fast grains cross threshold. Through midtones, fast and mid crystals fire together, producing peak RMS granularity. In bright highlights, dense populations of fine slow crystals fill in the gaps and overlapping dye clouds compete for a finite local supply of dye-forming coupler molecules, naturally smoothing high-density areas. In black-and-white emulsions, there is no coupler pool and no bleaching step: the developed opaque metallic silver filaments stay directly in the gelatin.
+In shadows, only the sparse, coarse fast grains cross threshold. Through midtones, fast and mid crystals fire together, and in dense areas many fine slow crystals fill in the gaps while overlapping dye clouds compete for a finite local supply of dye-forming coupler molecules. In modern color negative film the RMS granularity therefore peaks at low density, just above the toe, and falls from there: Kodak's curves for Vision3 500T do. In black-and-white emulsions, there is no coupler pool and no bleaching step: the developed opaque metallic silver filaments stay directly in the gelatin, and granularity keeps rising with density.
 
 ### How Latent replicates it
 
@@ -193,6 +193,18 @@ $$p_s(\mu) = P\!\left(\text{Poisson}(\mu a_s) \ge 4\right) = 1 - e^{-\mu a_s}\le
 
 Monotone bisection solves for the latent exposure parameter $\mu$ at each $q$ such that $\sum_{s} w_s p_s(\mu) = q$ identically across all tones. For E-6 reversal stocks, first development bleaches exposed crystals, leaving $p_{\text{dye}, s}(q) = 1 - p_s(1 - q)$ to form positive dye clouds.
 
+#### How strong the grain is
+
+The crystal counts of the Kodak stocks are fitted so that a render, read through a round 48 µm aperture at a net density of about 1, has the RMS granularity (1000 times the standard deviation of density) of Kodak's data sheet:
+
+| Stock | Kodak | Latent (crystal mode) |
+|---|---|---|
+| Tri-X 400 | 17 | 16.7 |
+| Vision3 500T, Status M red / green / blue | about 6 / 7.5 / 20, read off the graph | 5.9 / 7.5 / 19.3 |
+| Ektachrome E100, visual density of the slide | 8 | 8.1 |
+
+Kodak publishes no RMS figure for Portra 400, and Liminal 640T is an invented film, so neither is fitted. Only this one density is fitted. In the model granularity rises with density all the way, because crystal sites are Poisson-scattered and the coupler pool saturates too weakly to offset that. For black-and-white film that is the right direction. For color negative film it is not: 500T comes out too smooth in the low densities and too grainy in the high ones.
+
 #### Polymorphism, Jarvis dye clouds, and coupler-pool saturation
 
 Each micro-cell draws its crystal site count from a Poisson distribution ($\lambda_{\text{cell}} = n_s \cdot \text{cellSize}^2$). Each crystal passing $u_{\text{dev}} < p_s$ receives a log-normal area multiplier with exact unit expectation ($\mathbb{E}[\text{areaMult}] = 1$), then deposits density into the `32 × 32` SRAM grid:
@@ -205,9 +217,19 @@ Each micro-cell draws its crystal site count from a Poisson distribution ($\lamb
 
 Finally, each output pixel averages its $2 \times 2$ sub-pixels in physical transmittance space, $D_{\text{eff}} = -\log_{10}\!\left(\frac{1}{4}\sum 10^{-D_{\text{sub}}}\right)$, matching how a real scanner or enlarger aperture integrates light over sub-pixel crystal structure.
 
+#### Grain leaves brightness and colour alone
+
+Scanners, prints and slides turn density into light along a curve, so the average of a noisy area is not the light of its average density. A scan of coarse grain would come out too bright, by a quarter of a stop for Tri-X at 42 megapixels, and one coarse layer would tint the picture. The noise is known in advance, so [`GrainTone.swift`](Sources/FilmSimCore/GrainTone.swift) corrects for it before the readout:
+
+1. It develops a small step wedge, 17 even densities, with the same grain kernel, film and pixel size as the picture, and takes the spread of the pixel densities in each layer.
+2. It runs the actual readout on those spreads and solves for the shift $\delta(D_{\text{macro}})$ of each layer's density at which the average light equals that of the film without grain. All layers are solved together, because each channel sees a little of every dye.
+3. The readout adds $\delta$ to the density of each pixel, looked up from the density before grain.
+
+The shift depends on the film, pixel size, grain settings and readout, never on the rendered picture, and it is the same for all pixels of the same macro density, so the grain keeps its strength. Even greys stay within 0.03 stops of the film without grain in scans, and within 0.05 in prints, negatives and slides. The microscopes show the crystals without this shift.
+
 #### Fast mode, full crystal mode, and unified microscopes
 
-`--grain-mode crystal` evaluates every individual crystal. `--grain-mode fast` replaces per-crystal loops in dense cells with a variance-matched Binomial draw distributed by exact 2D box-overlap area weights plus an in-SRAM 3×3 or 5×5 Jarvis Wiener-NPS filter, keeping real-time interactivity while closely matching crystal-mode statistics. Because [`crystal_microscope`](Sources/FilmSimCore/Shaders/SilverHalide.metal) (2D sub-micron crop) and [`Microscope3D.metal`](Sources/FilmSimCore/Shaders/Microscope3D.metal) (instanced 3D crystals and volumetric dye billboards) include the same `CrystalCommon.metal` spatial hash, inspecting a 0.15 mm patch shows the exact crystals responsible for the full-frame render.
+`--grain-mode crystal` evaluates every individual crystal. Where sub-pixels are too coarse to show a cloud's shape, its density is spread over a square with the cloud's own second moment, so the grain is as strong as in the microscope averaged to the same pixels. `--grain-mode fast` replaces per-crystal loops in dense cells with a variance-matched Binomial draw distributed by exact 2D box-overlap area weights plus an in-SRAM 3×3 or 5×5 Jarvis Wiener-NPS filter, keeping real-time interactivity while closely matching crystal-mode statistics. Because [`crystal_microscope`](Sources/FilmSimCore/Shaders/SilverHalide.metal) (2D sub-micron crop) and [`Microscope3D.metal`](Sources/FilmSimCore/Shaders/Microscope3D.metal) (instanced 3D crystals and volumetric dye billboards) include the same `CrystalCommon.metal` spatial hash, inspecting a 0.15 mm patch shows the exact crystals responsible for the full-frame render.
 
 <p align="center">
   <picture>
@@ -220,7 +242,7 @@ Below is a full-frame render, 100% crop, and 0.15 mm Grain Microscope views comp
 
 ![Crystal grain at full frame, 100% crop, and under the Grain Microscope](docs/images/spread_grain.jpg)
 
-In the native app, the live 3D Emulsion Cutaway renders the exact same PCG32 crystal sites in each stock's crystal habit (tabular T-grains with a hash-picked mix of hexagonal, triangular and truncated-triangle plates for color stocks; cubic grains for conventional B&W like Tri-X, overridable per stock with `grainHabit`), volumetric Jarvis dye clouds, translucent gelatin and Carey Lea filter slabs, and animated TIR halation rays:
+In the native app, the live 3D Emulsion Cutaway renders the exact same PCG32 crystal sites in each stock's crystal habit (tabular T-grains with a hash-picked mix of hexagonal, triangular and truncated-triangle plates for color stocks; cubic grains for conventional B&W like Tri-X, overridable per stock with `grainHabit`), with tabular plates lying nearly parallel to the film (median tilt about 17°), volumetric Jarvis dye clouds, translucent gelatin and Carey Lea filter slabs, and animated TIR halation rays:
 
 ![Latent 3D Emulsion Cutaway showing Liminal 640T layers, crystals, dye clouds, and halation bounce rays](docs/images/methodology/emulsion_cutaway_3d.jpg)
 

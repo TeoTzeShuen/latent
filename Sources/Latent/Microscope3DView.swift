@@ -805,7 +805,8 @@ final class Microscope3DNSView: NSView {
                 showUndeveloped: showUndeveloped ? 1 : 0,
                 hasRemjet: data.hasRemjet ? 1 : 0,
                 rayGridRes: UInt32(data.rayGridRes),
-                grainHabit: data.grainHabit.gpuCode
+                grainHabit: data.grainHabit.gpuCode,
+                isReversal: data.isReversal ? 1 : 0
             )
 
             ensureSlabBuffers(
@@ -830,10 +831,11 @@ final class Microscope3DNSView: NSView {
             // 2. Instanced 3D Silver Halide Crystals (depth write ON).
             // Instances are partitioned (developed first, undeveloped at the back), so each range is drawn only
             // when m3d_crystal_vert would show it: undeveloped needs showUndeveloped; developed is hidden only
-            // in the color Developed stage without showUndeveloped.
+            // in the color Developed stage without showUndeveloped. In the latent stage of slide film the two swap.
+            let swapped = data.isReversal && stage == .latent
             let drawDeveloped = data.developedInstanceCount > 0
-                && !(!data.isBW && stage == .developed && !showUndeveloped)
-            let drawUndeveloped = data.undevelopedInstanceCount > 0 && showUndeveloped
+                && (showUndeveloped || !(swapped || (!data.isBW && stage == .developed)))
+            let drawUndeveloped = data.undevelopedInstanceCount > 0 && (showUndeveloped || swapped)
             if drawDeveloped || drawUndeveloped {
                 enc.setRenderPipelineState(crystalPSO)
                 enc.setDepthStencilState(depthWriteState)
@@ -1298,7 +1300,7 @@ private struct CutawayInspector: View {
                     InspectorSectionCard(model: model, section: .cutawayStats) {
                         VStack(alignment: .leading, spacing: 6) {
                             statRow("Crystals", DarkroomViewModel.formatCrystals(d.totalCrystalsInPatch))
-                            statRow("Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) · \(developedPercent(d))%")
+                            statRow(d.isReversal ? "Dye-forming" : "Developed", "\(DarkroomViewModel.formatCrystals(d.developedCrystalsInPatch)) · \(developedPercent(d))%")
                             ProgressView(value: Double(developedPercent(d)), total: 100)
                                 .progressViewStyle(.linear)
                                 .tint(DarkroomTheme.amber)

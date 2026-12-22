@@ -292,7 +292,7 @@ import Testing
 @Test func crystalSeedIsBitExactDeterministic() throws {
     let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
-    let gray = makeUniformImage(width: 128, height: 128, value: 0.18)
+    let gray = makeUniformImage(width: 128, height: 16, value: 0.18) // a strip: the cost follows the film area
 
     let optsA = RenderOptions(stockID: "vision3_500t", readout: .scanner, halationScale: 0.0, grainMode: .crystal, seed: 1337)
     let optsB = RenderOptions(stockID: "vision3_500t", readout: .scanner, halationScale: 0.0, grainMode: .crystal, seed: 1338)

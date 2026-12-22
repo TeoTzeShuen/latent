@@ -49,7 +49,7 @@ struct Microscope3DRayGridUniforms {
     float  fovUm;
     float  filmWidthUm;
     float  filmHeightUm;
-    float  pad0;
+    float  isReversal;
     float4 dSpan;
 };
 
@@ -61,6 +61,7 @@ struct Microscope3DRayGridUniforms {
 // [4] = developed instances written (stored from the front of the buffer)
 // [5] = undeveloped instances written (stored from the back of the buffer)
 
+// Turns about x (roll), then y (pitch), then z (yaw). In this scene y is up, across the film.
 inline float4 m3d_quatFromEuler(float yaw, float pitch, float roll) {
     float cy = cos(yaw * 0.5f), sy = sin(yaw * 0.5f);
     float cp = cos(pitch * 0.5f), sp = sin(pitch * 0.5f);
@@ -102,7 +103,17 @@ kernel void m3d_extract_crystals(
     uint nSites = drawPoisson(lambdaCell, rng);
     if (nSites == 0u) return;
 
+    // The same development rule as crystal_tiled_develop and crystal_microscope: one density per cell, taken at its centre.
     constexpr sampler linSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 cellUV = float2((float(cx) + 0.5f) * u.cellUm / max(u.filmWidthUm, 1.0f), (float(cy) + 0.5f) * u.cellUm / max(u.filmHeightUm, 1.0f));
+    float dMacroCell = max(macroDensityTex.sample(linSampler, cellUV)[u.channel], 0.0f);
+    float pDev = 0.0f;
+    if (dMacroCell > 1e-6f) {
+        float q = clamp(dMacroCell / max(u.dSpanCh, 0.1f), 0.0f, 1.0f);
+        pDev = (u.isReversal > 0.5f)
+            ? max(0.0f, 1.0f - sampleSublayerProbs(probLUT, 1.0f - q)[u.sublayer])
+            : sampleSublayerProbs(probLUT, q)[u.sublayer];
+    }
     float halfFov = 0.5f * u.fovUm;
 
     for (uint k = 0u; k < nSites; ++k) {
@@ -136,20 +147,6 @@ kernel void m3d_extract_crystals(
         float subBandMax = (u.sublayer == 0u) ? 0.96f : ((u.sublayer == 1u) ? 0.68f : 0.34f);
         float localY = mix(subBandMin, subBandMax, jz);
 
-        // Sample local macro density at exact crystal coordinate + Beer-Lambert depth attenuation through emulsion thickness
-        // (top of layer localY=1 receives stronger actinic flux than bottom localY=0; normalized mean == 1.0).
-        float2 uv = float2(gx / max(u.filmWidthUm, 1.0f), gy / max(u.filmHeightUm, 1.0f));
-        float3 dMacro = max(macroDensityTex.sample(linSampler, uv).rgb, float3(0.0f));
-        float q = clamp(dMacro[u.channel] / max(u.dSpanCh, 0.1f), 0.0f, 1.0f);
-        float depthAtten = exp(-0.35f * (1.0f - localY)) * 1.18440f;
-        float pDev;
-        if (u.isReversal > 0.5f) {
-            float pFirst = clamp(sampleSublayerProbs(probLUT, 1.0f - q)[u.sublayer] * depthAtten, 0.0f, 1.0f);
-            pDev = max(0.0f, 1.0f - pFirst);
-        } else {
-            float pDevBase = (q > 1e-6f) ? sampleSublayerProbs(probLUT, q)[u.sublayer] : 0.0f;
-            pDev = clamp(pDevBase * depthAtten, 0.0f, 1.0f);
-        }
         uint isDev = (uDev < pDev) ? 1u : 0u;
 
         // Track uncapped physical counts.
@@ -182,7 +179,8 @@ kernel void m3d_extract_crystals(
             (gy - u.originYUm) - halfFov,
             rCrystal
         );
-        inst.rotQuat = m3d_quatFromEuler(yaw, pitch, roll);
+        // The free turn goes about y, so flat plates spin in the plane of the film.
+        inst.rotQuat = m3d_quatFromEuler(pitch, yaw, roll);
         inst.channel = u.channel;
         inst.sublayer = u.sublayer;
         inst.developed = isDev;
@@ -222,6 +220,8 @@ kernel void m3d_sample_ray_grid(
             clamp(dMacro.b / max(u.dSpan.b, 0.1f), 0.0f, 1.0f)
         );
     }
+    // Slide film is densest where it got the least light.
+    if (u.isReversal > 0.5f) q = 1.0f - q;
     float lum = (q.r + q.g + q.b) * (1.0f / 3.0f);
     outGrid[gid.y * u.gridRes + gid.x] = float4(q, lum);
 }
@@ -247,6 +247,7 @@ struct Scene3DUniforms {
     uint     hasRemjet;
     uint     rayGridRes;
     uint     grainHabit;     // 0 = tabular, 1 = cubic, 2 = octahedral
+    uint     isReversal;
 };
 
 inline float m3d_channelWorldY(constant Scene3DUniforms &s, uint ch, float localY) {
@@ -289,12 +290,16 @@ vertex CrystalVSOut m3d_crystal_vert(
     CrystalVSOut out;
     Crystal3DInstance inst = instances[iid];
 
+    // On slide film `developed` marks the crystals that form dye, which are the ones light did not reach. The latent stage
+    // shows the exposed ones.
+    bool developed = (inst.developed != 0u) != (s.isReversal != 0u && s.stage == 0u);
+
     bool visible = true;
-    if (inst.developed == 0u && s.showUndeveloped == 0u) {
+    if (!developed && s.showUndeveloped == 0u) {
         visible = false;
     }
     // In pure Developed mode on color film, bleached AgX cores hide unless undeveloped crystals are shown.
-    if (s.isBW == 0u && s.stage == 2u && inst.developed != 0u && s.showUndeveloped == 0u) {
+    if (s.isBW == 0u && s.stage == 2u && developed && s.showUndeveloped == 0u) {
         visible = false;
     }
 
@@ -331,10 +336,10 @@ vertex CrystalVSOut m3d_crystal_vert(
         float thicknessU = float(pcgHash(shapeHash) >> 8u) * (1.0f / 16777216.0f);
         thicknessRatio = ((inst.sublayer == 0u) ? 0.32f : 0.44f) * (0.75f + 0.5f * thicknessU);
     }
-    if (inst.developed == 0u && s.stage != 0u) {
+    if (!developed && s.stage != 0u) {
         physCrystalR *= 0.72f;
     }
-    if (s.isBW == 0u && s.stage == 2u && inst.developed != 0u) {
+    if (s.isBW == 0u && s.stage == 2u && developed) {
         physCrystalR *= 0.42f;
     }
 
@@ -351,7 +356,7 @@ vertex CrystalVSOut m3d_crystal_vert(
     float emissive = 0.0f;
     float alpha = 1.0f;
 
-    if (inst.developed == 0u) {
+    if (!developed) {
         float3 layerHint = (s.isBW != 0u)
             ? float3(0.76f, 0.78f, 0.82f)
             : ((inst.channel == 0u) ? float3(0.78f, 0.65f, 0.65f)

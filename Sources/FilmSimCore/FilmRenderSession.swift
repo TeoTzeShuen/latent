@@ -154,6 +154,7 @@ public final class FilmRenderSession: @unchecked Sendable {
 
         let (outTex, readoutMs) = try pipeline.runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
+            toneShift: try pipeline.grainToneShift(macroDensityTex: macroTex, prepared: prepared, options: options),
             prepared: prepared,
             scanContrast: options.scanContrast,
             enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,
@@ -210,6 +211,7 @@ public final class FilmRenderSession: @unchecked Sendable {
 
         let (outTex32, readoutMs) = try pipeline.runSpectralReadoutToTexture(
             densityTex: finalDensityTex,
+            toneShift: try pipeline.grainToneShift(macroDensityTex: macroTex, prepared: prepared, options: options),
             prepared: prepared,
             scanContrast: options.scanContrast,
             enlargerMtfSigmaMm: options.enlargerMtfSigmaMm,

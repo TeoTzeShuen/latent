@@ -313,15 +313,36 @@ private func layerRMS48(_ stock: String, density: Float, mode: GrainMode) throws
 }
 
 /// Kodak's figures: Tri-X 17 at net density 1.0 (F-4017); 500T read off the granularity graph of H-1-5219, one curve per
-/// dye layer, so each layer is measured alone at a net density of 1.0.
+/// dye layer. Here each layer is measured alone at a net density of 1.0; the next test reads 500T the way Kodak does.
 @Test(arguments: [("trix_400", [17.0], 0.15), ("vision3_500t", [6, 7.5, 20], 0.2)])
 func granularityMatchesTheDataSheet(stock: String, targets: [Double], tolerance: Double) throws {
     let measured = try layerRMS48(stock, density: 1, mode: .crystal)
     #expect(measured.count == targets.count)
     for (c, (rms, target)) in zip(measured, targets).enumerated() {
-        withKnownIssue("H3: grain strength is not calibrated (\(stock), layer \(c))") {
-            #expect(abs(rms / target - 1) < tolerance, "\(stock) layer \(c): \(rms), Kodak \(target)")
+        #expect(abs(rms / target - 1) < tolerance, "\(stock) layer \(c): \(rms), Kodak \(target)")
+    }
+}
+
+/// Kodak's graph for 500T is read through Status M filters, which see each dye at 83-90% of its own density, plus a little of
+/// the other two. So its layers are a little grainier than the figures.
+@Test func statusMGranularityMatchesTheDataSheet() throws {
+    let pipeline = try sharedPipeline.get()
+    let stock = try pipeline.prepareStock(options: RenderOptions(stockID: "vision3_500t"), colorSpace: .linearDisplayP3)
+    let bands = Spectral.statusMFilters()[0].count
+    let dyes = stock.negBaseDyeBuf.contents().bindMemory(to: SIMD4<Float>.self, capacity: bands) // log2(10) x (base, C, M, Y)
+    let layers = try grainLayers(pipeline, "vision3_500t", density: 1, width: grainStrip.width, height: grainStrip.height, mode: .crystal)
+    for ((c, filter), target) in zip(Spectral.statusMFilters().enumerated(), [6.0, 7.5, 20]) {
+        let seen = (0..<bands).filter { filter[$0] > 1e-4 }
+        func light(_ d: SIMD3<Float>) -> Double {
+            seen.reduce(0) { $0 + Double(filter[$1] * exp2f(-dyes[$1].x - simd_dot(d, SIMD3(dyes[$1].y, dyes[$1].z, dyes[$1].w)))) }
         }
+        let clear = light(.zero)
+        let read = (0..<layers[0].density.count).map { i in
+            -log10(light(SIMD3(Float(layers[0].density[i]), Float(layers[1].density[i]), Float(layers[2].density[i]))) / clear)
+        }
+        #expect(abs(mean(read) - 1) < 0.1)
+        let rms = rms48(Layer(width: layers[0].width, height: layers[0].height, density: read), umPerPixel: grainStrip.umPerPixel)
+        #expect(abs(rms / target - 1) < 0.1, "500T filter \(c): \(rms), Kodak \(target)")
     }
 }
 
@@ -339,9 +360,7 @@ func granularityMatchesTheDataSheet(stock: String, targets: [Double], tolerance:
     }
     #expect(abs(mean(density) - 0.89) < 0.05, "density \(mean(density))")
     let rms = rms48(Layer(width: slide.width, height: slide.height, density: density), umPerPixel: grainStrip.umPerPixel)
-    withKnownIssue("H3: grain strength is not calibrated") {
-        #expect(abs(rms / 8 - 1) < 0.15, "E100: \(rms), Kodak 8")
-    }
+    #expect(abs(rms / 8 - 1) < 0.15, "E100: \(rms), Kodak 8")
 }
 
 /// The render must have the grain its stock file describes, whatever the numbers in it: developed crystals are scattered
@@ -394,9 +413,7 @@ func grainHasNoTileGrid(mode: GrainMode) throws {
             return correlation(left, right)
         }
         let (across, inside) = (neighbours(acrossEdge: true), neighbours(acrossEdge: false))
-        withKnownIssue("M9: fast grain leaves a 16 px grid") {
-            #expect(abs(across - inside) < 0.04, "layer \(c): \(across) across the edge, \(inside) inside")
-        } when: { mode == .fast }
+        #expect(abs(across - inside) < 0.04, "layer \(c): \(across) across the edge, \(inside) inside")
     }
 }
 
@@ -412,9 +429,52 @@ func blackAndWhiteGrainKeepsTheBrightness(mode: GrainMode, width: Int) throws {
         return mean((0..<width * 16).map { Double(image.pixels[$0 * 4 + 1]) })
     }
     let stops = try log2(brightness(mode) / brightness(.none))
-    withKnownIssue("H4: coarse-grained film darkens as the output gets bigger") {
-        #expect(abs(stops) < 0.02, "\(mode) at \(width) px: \(stops) EV")
+    #expect(abs(stops) < 0.02, "\(mode) at \(width) px: \(stops) EV")
+}
+
+/// Nor its colour: averaged over an area in linear light, the picture is that of the film without grain, whatever turns the
+/// film into a picture. One strip with four greys, measured away from their borders.
+@Test(arguments: ["liminal_640t", "ektachrome_e100", "portra_400", "vision3_500t", "trix_400"], [GrainMode.crystal, .fast])
+func grainKeepsBrightnessAndColour(stock: String, mode: GrainMode) throws {
+    let pipeline = try sharedPipeline.get()
+    let greys: [Float] = [0.05, 0.18, 0.4, 0.72]
+    // The scanner's shoulder is hardest to follow; prints have a curve of their own.
+    let cases: [(ReadoutMode, [Int], Double)] = [
+        (.scanner, [1600, 3072, 6144, 8192], 0.03), (.negative, [6144], 0.05), (.printRA4, [1600, 8192], 0.05), (.print2383, [6144], 0.05)
+    ]
+    for (readout, widths, tolerance) in cases { for width in widths {
+        let film = makeImage(width, 32) { x, _ in SIMD3(repeating: greys[x * 4 / width]) }
+        func means(_ mode: GrainMode) throws -> [SIMD3<Double>] {
+            let image = try pipeline.render(
+                film, options: RenderOptions(stockID: stock, readout: readout, halationScale: 0, grainMode: mode)
+            ).image
+            return (0..<4).map { band in
+                let columns = (band * width / 4 + 32)..<((band + 1) * width / 4 - 32)
+                var sum = SIMD3<Double>.zero
+                for y in 0..<32 { for x in columns { sum += SIMD3<Double>(pixel(image, x, y)) } }
+                return sum / Double(columns.count * 32)
+            }
+        }
+        for (grey, (with, without)) in zip(greys, zip(try means(mode), try means(.none))) {
+            for c in 0..<3 {
+                let stops = log2(with[c] / without[c])
+                #expect(abs(stops) < tolerance, "\(stock) \(readout) \(mode) at \(width) px, grey \(grey), channel \(c): \(stops) EV")
+            }
+        }
+    } }
+}
+
+/// The enlarger's blur and flare weaken the grain before the paper sees it.
+@Test func blurredPrintKeepsTheBrightness() throws {
+    let pipeline = try sharedPipeline.get()
+    func brightness(_ mode: GrainMode) throws -> Double {
+        let image = try pipeline.render(flat(8192, 64, 0.18), options: RenderOptions(
+            stockID: "trix_400", readout: .printRA4, halationScale: 0, enlargerMtfSigmaMm: 0.02, enlargerFlare: 0.03, grainMode: mode
+        )).image
+        return mean((0..<8192 * 64).map { Double(image.pixels[$0 * 4 + 1]) })
     }
+    let stops = try log2(brightness(.crystal) / brightness(.none))
+    #expect(abs(stops) < 0.05, "\(stops) EV")
 }
 
 /// The same crystals: averaged down to the render's pixels, the microscope's view must match the render there.
@@ -435,6 +495,28 @@ func microscopeShowsTheCrystalsOfTheRender(stock: String, at x: Float) throws {
         rendered.append(Double(pixel(render, left + px, 8 + py).y))
     } }
     #expect(correlation(seen, rendered) > 0.8, "\(stock) at \(x): \(correlation(seen, rendered))")
+}
+
+/// The render must also be as grainy as the microscope's view averaged down to its pixels, whether a pixel is large or small
+/// next to a dye cloud.
+@Test(arguments: [1600, 6000, 8192]) func crystalGrainIsAsStrongAsInTheMicroscope(width: Int) throws {
+    let pipeline = try sharedPipeline.get()
+    let film = flat(width, 96, 0.18)
+    let options = RenderOptions(stockID: "liminal_640t", readout: .negative, halationScale: 0, grainMode: .crystal)
+    let rendered = try pipeline.render(film, options: options).image
+    var seen: [Double] = []
+    for view in 0..<8 {
+        let patch = try pipeline.renderMicroscope(
+            film, options: options, centerNormX: 0.1 + 0.1 * Float(view), fovMm: 32 * 36 / Float(width), outputSize: 512
+        ).image
+        for py in 0..<32 { for px in 0..<32 {
+            var sum = 0.0
+            for v in 0..<16 { for u in 0..<16 { sum += Double(pixel(patch, px * 16 + u, py * 16 + v).y) } }
+            seen.append(log10(sum / 256))
+        } }
+    }
+    let grain = standardDeviation((0..<width * 96).map { log10(Double(rendered.pixels[$0 * 4 + 1])) })
+    #expect(abs(grain / standardDeviation(seen) - 1) < 0.05, "render \(grain), microscope \(standardDeviation(seen))")
 }
 
 // MARK: - Render session

@@ -364,6 +364,7 @@ def calibrate_grain(
     iso: int,
     is_bw: bool,
     rms_curve: list[dict[float, float]] | None = None,
+    is_reversal: bool = False,
 ) -> dict[str, Any]:
     if rms is not None and rms > 0:
         target_rms = float(rms * 1000.0 if rms < 1.0 else rms)
@@ -371,12 +372,14 @@ def calibrate_grain(
         if is_bw:
             target_rms = 10.0 * ((max(iso, 25) / 100.0) ** 0.32)
         else:
-            target_rms = 4.2 * ((max(iso, 25) / 100.0) ** 0.28)
+            # As grainy as the calibration stock below at that stock's speed.
+            target_rms = (8.0 if is_reversal else 4.8) * ((max(iso, 25) / 100.0) ** 0.28)
     target_rms = round(float(np.clip(target_rms, 2.5, 24.0)), 1)
 
     rms_slope: float | None = None
     channel_crystal_scale = [1.0, 1.0, 1.0]
     channel_radius_scale = [1.0, 1.0, 1.0]
+    layer_targets: list[float] | None = None
 
     if rms_curve and isinstance(rms_curve, list):
         non_empty = [c for c in rms_curve if isinstance(c, dict) and len(c) >= 2]
@@ -397,8 +400,10 @@ def calibrate_grain(
                 vals = np.where(vals < 1.0, vals * 1000.0, vals)
                 meds.append(float(np.median(vals)))
             ref_g = max(meds[1], 1e-3)
-            channel_crystal_scale = [round(float(np.clip((ref_g / max(m, 1e-3)) ** 2, 0.45, 2.2)), 3) for m in meds]
+            channel_crystal_scale = [round(float(np.clip((ref_g / max(m, 1e-3)) ** 2, 0.12, 2.2)), 3) for m in meds]
             channel_radius_scale = [round(float(np.clip((max(m, 1e-3) / ref_g) ** 0.25, 0.80, 1.25)), 3) for m in meds]
+            if not is_reversal:
+                layer_targets = [round(target_rms * m / ref_g, 1) for m in meds]
         elif not is_bw:
             # Physical multi-layer stratification: top blue-sensitive yellow layer is slightly coarser.
             channel_crystal_scale = [1.04, 1.0, 0.88]
@@ -408,14 +413,14 @@ def calibrate_grain(
         channel_radius_scale = [0.98, 1.0, 1.08]
 
     if is_bw:
-        # Calibrated against Tri-X 400 (RMS 17.0 -> [0.14, 0.38, 0.65] crystals/um^2)
+        # Calibrated against Tri-X 400 (RMS 17.0 -> [0.77, 2.07, 3.57] crystals/um^2)
         density_scale = float(np.clip((17.0 / target_rms) ** 2, 0.25, 16.0))
         rad_scale = float(np.clip((target_rms / 17.0) ** 0.25, 0.65, 1.35))
         grain_dict: dict[str, Any] = {
             "targetRMS48": target_rms,
             "sublayerWeights": [0.25, 0.45, 0.30],
             "sublayerSpeeds": [3.6, 1.0, 0.28],
-            "crystalsPerSqUm": [round(v * density_scale, 3) for v in (0.14, 0.38, 0.65)],
+            "crystalsPerSqUm": [round(v * density_scale, 3) for v in (0.77, 2.07, 3.57)],
             "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.35, 0.85, 0.52)],
             "couplerPoolRatio": 0.0,
             "sizeSpread": 0.35,
@@ -423,20 +428,24 @@ def calibrate_grain(
             "channelRadiusScale": [1.0, 1.0, 1.0],
         }
     else:
-        # Calibrated against Vision3 500T (RMS 6.5 -> [0.7, 2.1, 3.0] crystals/um^2)
-        density_scale = float(np.clip((6.5 / target_rms) ** 2, 0.15, 6.0))
-        rad_scale = float(np.clip((target_rms / 6.5) ** 0.25, 0.72, 1.35))
+        # Calibrated against the green layer of Vision3 500T (RMS 7.5 -> [1.5, 4.5, 6.5] crystals/um^2) and, for slides,
+        # Ektachrome E100 (visual RMS 8.0 -> [0.6, 1.8, 2.63]).
+        ref_rms, ref_crystals = (8.0, (0.6, 1.8, 2.63)) if is_reversal else (7.5, (1.5, 4.5, 6.5))
+        density_scale = float(np.clip((ref_rms / target_rms) ** 2, 0.15, 6.0))
+        rad_scale = float(np.clip((target_rms / ref_rms) ** 0.25, 0.72, 1.35))
         grain_dict = {
             "targetRMS48": target_rms,
             "sublayerWeights": [0.22, 0.45, 0.33],
             "sublayerSpeeds": [3.9, 1.0, 0.26],
-            "crystalsPerSqUm": [round(v * density_scale, 3) for v in (0.7, 2.1, 3.0)],
+            "crystalsPerSqUm": [round(v * density_scale, 3) for v in ref_crystals],
             "cloudRadiusUm": [round(v * rad_scale, 3) for v in (1.65, 1.40, 1.15)],
             "couplerPoolRatio": 2.5,
             "sizeSpread": 0.26,
             "channelCrystalScale": channel_crystal_scale,
             "channelRadiusScale": channel_radius_scale,
         }
+    if layer_targets is not None:
+        grain_dict["targetRMS48PerLayer"] = layer_targets
     if rms_slope is not None:
         grain_dict["rmsDensitySlope"] = rms_slope
     return grain_dict
@@ -586,7 +595,7 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
             "intraDiffusionSigmaMm": intra_sigma,
         }
 
-    grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw, rms_curve=fd.rms_curve)
+    grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw, rms_curve=fd.rms_curve, is_reversal=is_reversal)
     stock_id = sanitize_id(fd.name)
 
     return {

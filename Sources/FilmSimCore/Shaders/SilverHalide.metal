@@ -2,8 +2,9 @@
 using namespace metal;
 
 // Shared PCG32 spatial RNG, Poisson draws, and sampleSublayerProbs live in CrystalCommon.metal.
-constant float FIXED_SCALE = 65536.0f;
-constant float INV_FIXED_SCALE = 1.0f / 65536.0f;
+// Each deposit is rounded on its own, so the step must be small next to one crystal's share of a large pixel.
+constant float FIXED_SCALE = 1048576.0f;
+constant float INV_FIXED_SCALE = 1.0f / 1048576.0f;
 
 struct GrainUniforms {
     uint width;
@@ -75,12 +76,13 @@ inline float couplerComp(float m, float C, float eta) {
 // ---------------------------------------------------------------------------
 // 1. Threadgroup-Cooperative Silver Halide Crystal & Dye-Cloud Kernel
 //    (Powers both `--grain-mode crystal` [full 14.7B crystals] and `--grain-mode fast`)
-//    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile (up to 17 KB with Micro-DIR).
-//    BORDER = 0 is the plain kernel. Micro-DIR mixes each sub-pixel with its neighbours, so its variants also develop a border
-//    of the tiles around each tile (the crystals are the same ones, they come from the hash); without it the smoothing stops at
-//    the tile edge and leaves a 16 px grid. BORDER is 1 sub-pixel for the 3x3 mean, and 2 more for the fast mode's own dye-cloud filter.
+//    Zero persistent crystal DRAM; 12 KB threadgroup SRAM per 16x16 pixel tile (up to 17 KB with a border).
+//    BORDER = 0 is the plain kernel. Micro-DIR and the fast mode's own dye-cloud filter mix each sub-pixel with its neighbours,
+//    so their variants also develop a border of the tiles around each tile (the crystals are the same ones, they come from the
+//    hash); without it the smoothing stops at the tile edge and leaves a 16 px grid. BORDER is 1 sub-pixel for Micro-DIR's
+//    3x3 mean, and 2 for the dye-cloud filter.
 // ---------------------------------------------------------------------------
-template <int BORDER>
+template <int BORDER, bool MICRO_DIR>
 kernel void crystal_tiled_develop(
     texture2d<float, access::sample> macroDensityTex [[texture(0)]],
     texture2d<float, access::write> outDensityTex [[texture(1)]],
@@ -267,26 +269,24 @@ kernel void crystal_tiled_develop(
                         float fx = (gx - gridMinXUm) * invSubPitchUm - 0.5f;
                         float fy = (gy - gridMinYUm) * invSubPitchUm - 0.5f;
 
-                        if (subPitchUm >= rCrystal * 1.4f) {
-                            // Sub-pixel wider than crystal: exact mass-conserving 2x2 bilinear footprint!
-                            int ix = int(floor(fx));
-                            int iy = int(floor(fy));
-                            float wx1 = fx - float(ix);
-                            float wy1 = fy - float(iy);
-                            float wx0 = 1.0f - wx1;
-                            float wy0 = 1.0f - wy1;
-
-                            if (ix >= 0 && ix < grid && iy >= 0 && iy < grid) {
-                                atomic_fetch_add_explicit(&tgSubDemand[iy * grid + ix], uint(mass * wx0 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
-                            }
-                            if (ix + 1 >= 0 && ix + 1 < grid && iy >= 0 && iy < grid) {
-                                atomic_fetch_add_explicit(&tgSubDemand[iy * grid + (ix + 1)], uint(mass * wx1 * wy0 * FIXED_SCALE + 0.5f), memory_order_relaxed);
-                            }
-                            if (ix >= 0 && ix < grid && iy + 1 >= 0 && iy + 1 < grid) {
-                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * grid + ix], uint(mass * wx0 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
-                            }
-                            if (ix + 1 >= 0 && ix + 1 < grid && iy + 1 >= 0 && iy + 1 < grid) {
-                                atomic_fetch_add_explicit(&tgSubDemand[(iy + 1) * grid + (ix + 1)], uint(mass * wx1 * wy1 * FIXED_SCALE + 0.5f), memory_order_relaxed);
+                        if (subPitchUm >= rCrystal * 0.9f) {
+                            // Sub-pixels too coarse to show the cloud's shape: spread its mass evenly over a square with the
+                            // same second moment as the cloud, shared out by exact overlap. For large pixels that is a point.
+                            float side = ((u.isBW != 0u) ? 1.78f : 3.60f) * rCrystal * invSubPitchUm;
+                            float x0 = fx + 0.5f - 0.5f * side, x1 = x0 + side;
+                            float y0 = fy + 0.5f - 0.5f * side, y1 = y0 + side;
+                            float massPerArea = mass / (side * side);
+                            int sx0 = max(int(floor(x0)), 0), sx1 = min(int(floor(x1)), gridMax);
+                            int sy0 = max(int(floor(y0)), 0), sy1 = min(int(floor(y1)), gridMax);
+                            for (int sy = sy0; sy <= sy1; ++sy) {
+                                float ovY = min(y1, float(sy + 1)) - max(y0, float(sy));
+                                for (int sx = sx0; sx <= sx1; ++sx) {
+                                    float ovX = min(x1, float(sx + 1)) - max(x0, float(sx));
+                                    uint addFixed = uint(massPerArea * ovX * ovY * FIXED_SCALE + 0.5f);
+                                    if (addFixed > 0u) {
+                                        atomic_fetch_add_explicit(&tgSubDemand[sy * grid + sx], addFixed, memory_order_relaxed);
+                                    }
+                                }
                             }
                         } else {
                             // High-res / fine pitch: explicit radial Jarvis dye cloud or Nutting silver disk!
@@ -394,7 +394,7 @@ kernel void crystal_tiled_develop(
 
         // Optional post-grain micro-DIR grain suppression (Jarvis 1997): smooths only the high-frequency
         // grain residual (dSub - dMacro) in SRAM while keeping underlying macro image edges razor-sharp.
-        if (BORDER > 0) {
+        if (MICRO_DIR) {
             for (uint i = lid; i < gridCells; i += 256u) {
                 // The macro density at the centre of the output pixel this sub-pixel belongs to.
                 float2 subPx = float2(float(int(i) % grid - BORDER), float(int(i) / grid - BORDER));
@@ -449,11 +449,13 @@ kernel void crystal_tiled_develop(
 }
 
 template [[host_name("crystal_tiled_develop")]]
-kernel decltype(crystal_tiled_develop<0>) crystal_tiled_develop<0>;
+kernel decltype(crystal_tiled_develop<0, false>) crystal_tiled_develop<0, false>;
+template [[host_name("crystal_tiled_develop_fast")]]
+kernel decltype(crystal_tiled_develop<2, false>) crystal_tiled_develop<2, false>;
 template [[host_name("crystal_tiled_develop_micro_dir")]]
-kernel decltype(crystal_tiled_develop<1>) crystal_tiled_develop<1>;
+kernel decltype(crystal_tiled_develop<1, true>) crystal_tiled_develop<1, true>;
 template [[host_name("crystal_tiled_develop_micro_dir_fast")]]
-kernel decltype(crystal_tiled_develop<3>) crystal_tiled_develop<3>;
+kernel decltype(crystal_tiled_develop<3, true>) crystal_tiled_develop<3, true>;
 
 // ---------------------------------------------------------------------------
 // 2. Physical Grain Microscope Kernel (200x - 2000x physical um-scale crop!)
