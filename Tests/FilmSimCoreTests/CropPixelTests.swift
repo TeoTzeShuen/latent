@@ -5,7 +5,7 @@ import simd
 @testable import FilmSimCore
 
 private func makePipeline() throws -> FilmPipeline {
-    try FilmPipeline(context: MetalContext())
+    try FilmPipeline(context: makeTestContext(), addons: coreAddons)
 }
 
 /// RGBA image with `pixel(x, y)` as its colour.
@@ -242,8 +242,8 @@ private func blit(
 }
 
 @Test func canvasShaderShowsTheSamePictureAsTheResamplePass() throws {
-    let context = try MetalContext()
-    let pipeline = try FilmPipeline(context: context)
+    let context = try makeTestContext()
+    let pipeline = try FilmPipeline(context: context, addons: coreAddons)
     let (w, h) = (48, 32)
     let image = makeImage(width: w, height: h) { x, y in SIMD3((Float(x) + 0.5) / Float(w), (Float(y) + 0.5) / Float(h), Float(x + y) / 100) }
     let display = try pipeline.copyToDisplayTexture(try pipeline.uploadInputTexture(from: image))

@@ -22,8 +22,8 @@ import Testing
 }
 
 @Test func gpuExposureKernelMatchesCPU() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
 
     let pixels: [Float] = [
         0.18, 0.50, 2.00, 1.0,
@@ -70,7 +70,7 @@ import Testing
 }
 
 @Test func neutralGrayAndOrangeMaskPhysics() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     // 1. Unexposed black frame in physical negative readout must show authentic orange mask (R > G > B).
@@ -103,7 +103,7 @@ import Testing
 }
 
 @Test func hdRampMonotonicityAndShoulderCompression() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     let chart = RawLoader.makeSyntheticChart(width: 256, height: 128, colorSpace: .linearDisplayP3)
@@ -129,7 +129,7 @@ import Testing
 }
 
 @Test func physicalHalationIsRedDominantAndResolutionIndependent() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     func makePointLight(width: Int, height: Int) -> LinearImage {
@@ -179,7 +179,7 @@ import Testing
 }
 
 @Test func triXBlackAndWhiteIsMonochromeAndPanchromatic() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     let chart = RawLoader.makeSyntheticChart(width: 256, height: 128, colorSpace: .linearDisplayP3)
@@ -192,7 +192,7 @@ import Testing
 }
 
 @Test func tungstenDaylightWhiteBalanceShiftAndOpticalPrintReadout() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
@@ -219,8 +219,8 @@ import Testing
 // MARK: - Milestone 2 Silver Halide Crystal & Dye-Cloud Physics Tests
 
 @Test func crystalGrainConservesNeutralMean() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let gray = makeUniformImage(width: 256, height: 256, value: 0.18)
 
     let (macro, _) = try pipeline.render(
@@ -246,7 +246,7 @@ import Testing
 }
 
 @Test func granularityOrderingMatchesStockPhysics() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let gray = makeUniformImage(width: 384, height: 256, value: 0.18)
 
@@ -269,8 +269,8 @@ import Testing
 }
 
 @Test func grainScalesPhysicallyWithFilmGauge() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let gray = makeUniformImage(width: 384, height: 256, value: 0.18)
 
     func measureGauge(_ gauge: FilmGauge) throws -> Float {
@@ -290,7 +290,7 @@ import Testing
 }
 
 @Test func crystalSeedIsBitExactDeterministic() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let gray = makeUniformImage(width: 128, height: 128, value: 0.18)
 
@@ -306,7 +306,7 @@ import Testing
 }
 
 @Test func microscopeResolvesIndividualCrystalsAndMonochromeTriX() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let gray = makeUniformImage(width: 128, height: 128, value: 0.18)
 
@@ -359,8 +359,8 @@ import Testing
 }
 
 @Test func renderSessionMatchesPipelineAndCachesMacroForMicroscope() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let chart = RawLoader.makeSyntheticChart(width: 600, height: 400, colorSpace: .linearDisplayP3)
     let opts = RenderOptions(
         stockID: "liminal_640t",
@@ -433,7 +433,7 @@ import Testing
 }
 
 @Test func chunkedCrystalRenderSupportsCancellation() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let gray = makeUniformImage(width: 512, height: 512, value: 0.18)
     let opts = RenderOptions(stockID: "portra_400", grainMode: .crystal, seed: 1)
@@ -451,7 +451,7 @@ import Testing
 }
 
 @Test func microscope3DExtractionAndRenderPipelinesWorkPhysically() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     // Verify all 3D render pipelines compile cleanly with 4x MSAA + depth32Float.
@@ -583,7 +583,7 @@ import Testing
 }
 
 @Test func microscope3DCutawayGeometryBuffersAndOffscreenRenderPass() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let device = ctx.device
 
@@ -901,7 +901,7 @@ import Testing
     #expect(coreOnly.availableStockIDs == ["liminal_640t"])
     #expect(coreOnly.availablePrintPaperIDs.isEmpty)
 
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: coreOnly)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
 
@@ -1056,7 +1056,7 @@ import Testing
     #expect(loadedRecipe == recipe)
 
     // 6. GPU render verification: identity LUT matches scanner closely, warm LUT shifts R > B, custom paper works
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
 
@@ -1108,7 +1108,7 @@ import Testing
     try JSONEncoder().encode(lightCrystalStock).write(to: lightFile)
     _ = try addons.importAddon(from: lightFile)
 
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
 
@@ -1268,7 +1268,7 @@ import Testing
 }
 
 @Test func extremeHDRAndNonFiniteInputsProduceCleanFiniteOutput() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("FilmSimHDRNonFinite-\(UUID().uuidString)", isDirectory: true)
@@ -1352,8 +1352,8 @@ import Testing
 }
 
 @Test func halationUpsampleAlignedOnNonMultipleOf4Dimensions() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
 
     let w = 253
     let h = 171
@@ -1452,7 +1452,7 @@ import Testing
 }
 
 @Test func microscopePortraSharpEdgeHasNoSlicingOrNonFinitePixels() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
     // Sharp vertical black/white step edge down the center of the frame.
@@ -1637,7 +1637,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     // Values beyond Float16 range clamp to the largest finite half instead of +Inf.
     let huge = makeCubeText(title: "Huge", size: 2) { _, _, _ in (1e6, -1e6, 0.5) }
     let lut = try CubeLUT.parse(huge, id: "huge")
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let tex = try lut.makeMetalTexture(device: ctx.device)
     var half = [Float16](repeating: 0, count: 8 * 4)
     half.withUnsafeMutableBytes { raw in
@@ -1727,7 +1727,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         return
     }
 
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
     let session = try FilmRenderSession(pipeline: pipeline, image: gray)
@@ -1916,7 +1916,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     #expect(phAnal.values == phRaw.values)
 
     // Verify neutral RA-4 print mid-gray on Portra 400 has no pink/magenta double-counting cast.
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
     let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
     let (ra4Out, _) = try pipeline.render(gray, options: RenderOptions(
@@ -1975,7 +1975,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     #expect(abs(mappedX - d65W.x) < 1e-4 && abs(mappedY - d65W.y) < 1e-4 && abs(mappedZ - d65W.z) < 1e-4)
 
     // End-to-end GPU optical print viewing at 3200 K and 5000 K must keep paper highlights chromatically adapted (neutral white).
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
     let brightWhite = makeUniformImage(width: 32, height: 32, value: 16.0)
     for vk: Float in [3200.0, 5000.0, 6500.0] {
@@ -2018,8 +2018,8 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     }
 
     // Physical Wratten 85B filter must correct 5500 K daylight shot on 3200 K tungsten film back toward neutral.
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
     let (unfiltered, _) = try pipeline.render(gray, options: RenderOptions(
         stockID: "liminal_640t",
@@ -2041,28 +2041,23 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let rbRatioUnf = abs(mUnf.z / max(mUnf.x, 1e-5) - 1.0)
     let rbRatio85B = abs(m85B.z / max(m85B.x, 1e-5) - 1.0)
     #expect(rbRatio85B < rbRatioUnf * 0.25, "Expected Wratten 85B to largely neutralize daylight->3200K shift: unf=\(mUnf) 85B=\(m85B)")
+}
 
-    // If sampleiPhone.dng exists in the repo, verify real RAW metadata extraction and physicalAmbient mode.
-    let sampleDNG = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("samples/sampleiPhone.dng")
-    if FileManager.default.fileExists(atPath: sampleDNG.path) {
-        let camImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .cameraWB)
-        let ambImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .physicalAmbient)
-        #expect(camImg.metadata.decodeMode == .cameraWB)
-        #expect(ambImg.metadata.decodeMode == .physicalAmbient)
-        let cct = try #require(camImg.metadata.asShotKelvin)
-        #expect(cct > 2000 && cct < 15000, "Unexpected iPhone as-shot CCT: \(cct)")
-        #expect(camImg.metadata.asShotDuv != nil)
-        #expect(camImg.metadata.iso != nil && camImg.metadata.shutterSeconds != nil && camImg.metadata.focalLengthMm != nil)
+@Test(.enabled(if: sampleExists("sampleiPhone.dng"))) func iPhoneRawMetadataAndAmbientDecode() throws {
+    let sampleDNG = sampleURL("sampleiPhone.dng")
+    let camImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .cameraWB)
+    let ambImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, decodeMode: .physicalAmbient)
+    #expect(camImg.metadata.decodeMode == .cameraWB)
+    #expect(ambImg.metadata.decodeMode == .physicalAmbient)
+    let cct = try #require(camImg.metadata.asShotKelvin)
+    #expect(cct > 2000 && cct < 15000, "Unexpected iPhone as-shot CCT: \(cct)")
+    #expect(camImg.metadata.asShotDuv != nil)
+    #expect(camImg.metadata.iso != nil && camImg.metadata.shutterSeconds != nil && camImg.metadata.focalLengthMm != nil)
 
-        // Verify ambient decode actually differs chromatically from camera-neutralized decode.
-        let camStats = interiorStats(camImg).mean
-        let ambStats = interiorStats(ambImg).mean
-        #expect(abs((ambStats.z / max(ambStats.x, 1e-5)) - (camStats.z / max(camStats.x, 1e-5))) > 0.05)
-    }
+    // Verify ambient decode actually differs chromatically from camera-neutralized decode.
+    let camStats = interiorStats(camImg).mean
+    let ambStats = interiorStats(ambImg).mean
+    #expect(abs((ambStats.z / max(ambStats.x, 1e-5)) - (camStats.z / max(camStats.x, 1e-5))) > 0.05)
 }
 
 @Test func careyLeaSpectralBaseTransmittanceSuppressesBlueLEDHalationAndUncappedBlur() throws {
@@ -2092,8 +2087,8 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     }
     let ledImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
 
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let (colorOut, _) = try pipeline.render(ledImg, options: RenderOptions(
         stockID: "liminal_640t",
         readout: .scanner,
@@ -2127,7 +2122,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let fm = FileManager.default
     let tempAddons = fm.temporaryDirectory.appendingPathComponent("latent-halo-octave-\(UUID().uuidString)", isDirectory: true)
     defer { try? fm.removeItem(at: tempAddons) }
-    var bigHaloStock = try FilmStockLibrary.loadStock(id: "liminal_640t")
+    var bigHaloStock = try coreAddons.stock(id: "liminal_640t")
     bigHaloStock.id = "big_halo_test"
     bigHaloStock.optics.halationRadiusMm = 12.0 // forces multi-octave 16x downsample pyramid
     let staging = tempAddons.appendingPathComponent("big_halo_test.latentstock")
@@ -2210,8 +2205,8 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         sdrPixels[i + 2] = min(sdrPixels[i + 2], 1.0)
     }
     let sdrImage = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: sdrPixels)
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let opts = RenderOptions(stockID: "liminal_640t", halationScale: 1.5, enableDIR: false, grainMode: .none)
     let (hdrOut, _) = try pipeline.render(loadedEXR, options: opts)
     let (sdrOut, _) = try pipeline.render(sdrImage, options: opts)
@@ -2234,26 +2229,21 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     }
     #expect(abs(scaledImg.pixels[0] - 2.5) < 1e-4)
     #expect(abs(scaledImg.pixels[1] - 1.25) < 1e-3)
+}
 
-    // 3. If sampleiPhone.dng exists, verify LibRaw highlight headroom (.blend) recovers >1.0 highlights while keeping midtones aligned.
-    let sampleDNG = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("samples/sampleiPhone.dng")
-    if fm.fileExists(atPath: sampleDNG.path) {
-        let clipImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .clip)
-        let blendImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .blend)
-        #expect(clipImg.metadata.highlightMode == .clip)
-        #expect(blendImg.metadata.highlightMode == .blend)
-        var maxClip: Float = 0, maxBlend: Float = 0
-        for i in stride(from: 0, to: clipImg.pixels.count, by: 4) {
-            maxClip = max(maxClip, max(clipImg.pixels[i], max(clipImg.pixels[i + 1], clipImg.pixels[i + 2])))
-            maxBlend = max(maxBlend, max(blendImg.pixels[i], max(blendImg.pixels[i + 1], blendImg.pixels[i + 2])))
-        }
-        #expect(maxClip <= 1.0001)
-        #expect(maxBlend > 1.01, "Expected LibRaw .blend headroom > 1.0 on clipped highlights, got \(maxBlend)")
+@Test(.enabled(if: sampleExists("sampleiPhone.dng"))) func iPhoneRawBlendRecoversHighlightHeadroom() throws {
+    let sampleDNG = sampleURL("sampleiPhone.dng")
+    let clipImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .clip)
+    let blendImg = try RawLoader.load(url: sampleDNG, colorSpace: .linearDisplayP3, highlightMode: .blend)
+    #expect(clipImg.metadata.highlightMode == .clip)
+    #expect(blendImg.metadata.highlightMode == .blend)
+    var maxClip: Float = 0, maxBlend: Float = 0
+    for i in stride(from: 0, to: clipImg.pixels.count, by: 4) {
+        maxClip = max(maxClip, max(clipImg.pixels[i], max(clipImg.pixels[i + 1], clipImg.pixels[i + 2])))
+        maxBlend = max(maxBlend, max(blendImg.pixels[i], max(blendImg.pixels[i + 1], blendImg.pixels[i + 2])))
     }
+    #expect(maxClip <= 1.0001)
+    #expect(maxBlend > 1.01, "Expected LibRaw .blend headroom > 1.0 on clipped highlights, got \(maxBlend)")
 }
 
 // MARK: - Phase 5 Tier P1 Physics Tests (5.6–5.10)
@@ -2315,7 +2305,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     }
 
     // 3. GPU render: neutral mid-gray stays balanced and deep blacks are not washed out to 0.04 Fresnel glare.
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: starter)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
     let (grayOut, _) = try pipeline.render(gray, options: RenderOptions(
@@ -2401,8 +2391,8 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         #expect(abs(ySum - 1.0) < 1e-3, "Preset \(preset) Y sum = \(ySum)")
     }
 
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
     let (hpsOut, _) = try pipeline.render(gray, options: RenderOptions(
         stockID: "liminal_640t",
@@ -2444,7 +2434,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         }
     }
     let edgeImg = LinearImage(width: w, height: h, colorSpace: .linearDisplayP3, pixels: pixels)
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: starter)
 
     // 1. With DIR off, bottom Red layer blurs wider across the step edge than top Blue layer.
@@ -2509,7 +2499,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
 }
 
 @Test func kronHalmReciprocityAndKineticPushPull() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let starter = makeStarterPackAddons()
     let pipeline = try FilmPipeline(context: ctx, addons: starter)
 
@@ -2572,7 +2562,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
         #expect(abs(pkWl - expectedPeaks[ch]) <= 5, "APD ch \(ch) peak \(pkWl) nm != \(expectedPeaks[ch]) nm")
     }
 
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let starter = makeStarterPackAddons()
     let pipeline = try FilmPipeline(context: ctx, addons: starter)
     let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
@@ -2676,8 +2666,8 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     #expect(abs(sum2D - 1.0) < 1e-4, "2D Fresnel-TIR PSF must conserve unit energy, got \(sum2D)")
 
     // 2. Uniform 18% gray image: Fresnel FFT conserves uniform energy (matches Gaussian within 0.003, zero border darkening).
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let gray = makeUniformImage(width: 192, height: 128, value: 0.18)
     let (fftGray, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 1.5, halationModel: .fresnelFFT, enableDIR: false, grainMode: .none))
     let (gauGray, _) = try pipeline.render(gray, options: RenderOptions(stockID: "liminal_640t", halationScale: 1.5, halationModel: .gaussianMultiBounce, enableDIR: false, grainMode: .none))
@@ -2728,7 +2718,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
             cfa[y * w + x] = UInt16(isLamp ? maxVal : 0.2 * (isGreen ? 1.0 : 0.5) * maxVal)
         }
     }
-    let hdr = try BayerHDRReconstructor.shared().reconstruct(
+    let hdr = try BayerHDRReconstructor(context: makeTestContext()).reconstruct(
         cfa: cfa, width: w, height: h, bayerPattern: SIMD4<UInt32>(0, 1, 1, 2), maximum: maxVal,
         wbGain: SIMD3<Float>(2.0, 1.0, 2.0), camToWork: [1, 0, 0, 0, 1, 0, 0, 0, 1], flip: 0,
         colorSpace: .linearDisplayP3, metadata: RawImageMetadata()
@@ -2765,7 +2755,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
             cfa[y * w + x] = UInt16(min(max(rawLin, 0.0), 1.0) * maxVal)
         }
     }
-    let recon = try BayerHDRReconstructor.shared()
+    let recon = try BayerHDRReconstructor(context: makeTestContext())
     let identity3: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
     let hdr = try recon.reconstruct(
         cfa: cfa,
@@ -2829,11 +2819,11 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
 }
 
 @Test func microscopicPerChannelGrainJensenCumulantJarvisFastDepthAndMicroDIR() throws {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
 
     // 1. Per-channel [R, G, B] grain profile differentiation on liminal_640t.
-    let stock = try FilmStockLibrary.loadStock(id: "liminal_640t")
+    let stock = try coreAddons.stock(id: "liminal_640t")
     #expect(stock.grain.resolvedChannelCrystalScale.z < stock.grain.resolvedChannelCrystalScale.x,
             "Blue top layer should have lower crystal density (coarser grain) than red layer")
     #expect(stock.grain.resolvedChannelRadiusScale.z > stock.grain.resolvedChannelRadiusScale.x)
@@ -2874,7 +2864,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
 }
 
 @Test func enlargerOpticsFlareMTFAndE6ColorReversalSlideMode() throws {
-    let ctx = try MetalContext()
+    let ctx = try makeTestContext()
     let starter = makeStarterPackAddons()
     let pipeline = try FilmPipeline(context: ctx, addons: starter)
 

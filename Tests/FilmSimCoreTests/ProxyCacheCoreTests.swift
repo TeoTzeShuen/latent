@@ -174,18 +174,6 @@ import Testing
 
 // MARK: - Half-size decode reports the full-resolution size
 
-private func sampleURL(_ name: String) -> URL {
-    URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .appendingPathComponent("samples/\(name)")
-}
-
-private func sampleExists(_ name: String) -> Bool {
-    FileManager.default.fileExists(atPath: sampleURL(name).path)
-}
-
 private func checkHalfSizeMetadata(_ name: String) throws {
     let url = sampleURL(name)
     let full = try RawLoader.load(url: url)

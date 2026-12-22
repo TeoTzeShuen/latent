@@ -20,8 +20,8 @@ private func makeHalfBrightImage(width: Int, height: Int) -> LinearImage {
 }
 
 private func thumbnailJPEG(width: Int, height: Int, maxLongEdge: Int) throws -> Data {
-    let ctx = try MetalContext()
-    let pipeline = try FilmPipeline(context: ctx)
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
     let image = makeHalfBrightImage(width: width, height: height)
     let session = try FilmRenderSession(pipeline: pipeline, image: image)
     return try PreviewThumbnail.jpegData(

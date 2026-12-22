@@ -15,7 +15,7 @@ private func makePipeline() throws -> FilmPipeline {
     let pack = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Packs/KodakStarterPack", isDirectory: true)
-    return try FilmPipeline(context: MetalContext(), addons: AddonLibrary(userAddonsRoot: pack))
+    return try FilmPipeline(context: makeTestContext(), addons: AddonLibrary(userAddonsRoot: pack))
 }
 
 private func makeGray(width: Int, height: Int) -> LinearImage {
