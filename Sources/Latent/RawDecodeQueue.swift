@@ -8,6 +8,13 @@ struct FrameSource: Sendable, Hashable {
     let bracketURLs: [URL]?
     let decodeMode: RawDecodeMode
     let highlightMode: RawHighlightMode
+    /// The file's version when the decode was asked for.
+    var stamp: FileStamp? = nil
+
+    /// Whether both decode the same photo in the same way. One that was only moved or renamed is still the same file.
+    func isSameDecode(as other: FrameSource) -> Bool {
+        decodeMode == other.decodeMode && highlightMode == other.highlightMode && stamp == other.stamp && (stamp != nil || url == other.url)
+    }
 
     private var isBracketMerge: Bool { (bracketURLs?.count ?? 0) >= 2 }
 
@@ -37,9 +44,14 @@ struct DecodedFrame: Sendable {
 /// Serial LibRaw decoder, separate from `RenderWorker` so decoding (and batch preview generation) never blocks
 /// rendering, and at most one decode is in memory at a time.
 actor RawDecodeQueue {
+    /// How many decodes were started.
+    private(set) var started = 0
+
     /// Decodes one frame into an editing proxy. A half-size decode is used unless the source is an exception
     /// (`keepsFullDecodeOnOpen`) or `keepFull` is set; `keepFull` also returns the full image.
+    /// Cancelling the calling task while it waits its turn drops the decode; one that has started is finished.
     func decode(_ source: FrameSource, proxyMaxEdge: Int, keepFull: Bool) throws -> DecodedFrame {
+        try Task.checkCancellation()
         let useHalfSize = !keepFull && !source.keepsFullDecodeOnOpen
         let img = try load(source, halfSize: useHalfSize)
         let proxy = img.downsampled(maxLongEdge: proxyMaxEdge)
@@ -53,11 +65,13 @@ actor RawDecodeQueue {
     }
 
     /// Full-size decode, as used by Develop / Export.
-    func decodeFull(_ source: FrameSource) throws -> LinearImage {
-        try load(source, halfSize: false)
+    func decodeFull(_ source: FrameSource, cancelFlag: AtomicCancelFlag) throws -> LinearImage {
+        if cancelFlag.isCancelled { throw FilmPipelineError.cancelled }
+        return try load(source, halfSize: false)
     }
 
     private func load(_ source: FrameSource, halfSize: Bool) throws -> LinearImage {
+        started += 1
         if let brackets = source.bracketURLs, brackets.count >= 2 {
             return try RawLoader.mergeExposureBrackets(
                 urls: brackets,

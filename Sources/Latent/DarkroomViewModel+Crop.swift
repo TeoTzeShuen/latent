@@ -76,6 +76,7 @@ extension DarkroomViewModel {
     func startHorizon() {
         guard let session = cropSession else { return beginCrop(horizon: true) }
         guard session.mode == .crop else { return }
+        NumberField.endTyping(commit: true)
         session.horizon = nil
         session.mode = .horizon
     }

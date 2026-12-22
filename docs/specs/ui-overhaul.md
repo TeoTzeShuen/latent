@@ -112,7 +112,13 @@ and the 3D window compared with `docs/specs/ui-overhaul/baseline/`, and a hand-t
 - **No RAW / passthrough strip group:** `passthrough` is a CLI stock, not an installed one; the Before toggle shows the scan.
 - **Sidebar selection colour is the system accent, not amber.** An app accent needs `NSAccentColorName` + a compiled asset
   catalog (`actool`, Xcode only); a hand-drawn highlight would lose the native list's keyboard and VoiceOver behaviour.
-- **Grain switch** toggles preview grain only and does not dim its rows: Grain Scale and Micro-DIR still apply to Develop.
+- **Grain switch** toggles preview grain only and does not dim its rows: Grain Scale and Micro-DIR still apply to Develop. Develop and Export
+  always render crystals (none at Grain Scale 0). The switch isn't part of a photo's edit or history.
+- **Zoom:** 100% is one pixel of the full-resolution photo, after its crop, per screen pixel (so half a point on a Retina display). It means the same
+  before and after Develop; before it, 100% enlarges the 1,400 px preview. Fit is the smallest zoom and always centred. The largest is 12 × Fit, or
+  200% where that is more, for the slider, − / +, pinch and scroll alike.
+- **Shutter Time** (Development, when it isn't taken from EXIF) runs in third stops from 1/32000 s to 2 min. A saved time in between or beyond is kept
+  until the slider is moved.
 - **README** has no UI screenshots (only rendered spreads), so none were redone; the add-on instructions were updated. Adding a
   UI screenshot is left to the user (the sample shows a licence plate; public images must have no people and blurred plates).
 - **Measured:** strip thumbnails 2–4 ms each on a 320 px session (65 stocks installed), only visible ones render, after edits

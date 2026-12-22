@@ -220,7 +220,11 @@ final class CropOverlayView: NSView {
     override func mouseDown(with event: NSEvent) {
         // Clicking the canvas ends typing in a field (which commits it), so the keys work again.
         window?.makeFirstResponder(nil)
-        guard let session, let editor, !animating else { return }
+        guard let session, !animating else { return }
+        // What was typed is in the session now, but comes back from SwiftUI only later: grab the box as it is after it.
+        let editor = session.editor
+        self.editor = editor
+        degrees = session.displayedDegrees
         let p = point(event)
         switch mode {
         case .crop:

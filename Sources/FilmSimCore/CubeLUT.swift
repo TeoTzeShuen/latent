@@ -86,12 +86,21 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
         var domainMax = SIMD3<Float>(1, 1, 1)
         var entries: [SIMD4<Float>] = []
 
+        // Working on the bytes is what makes a 65³ LUT (275,000 lines) load quickly.
+        let bytes = Array(text.utf8)
         // Strip a leading UTF-8 byte-order mark (written by some Windows tools).
-        let body = text.hasPrefix("\u{FEFF}") ? Substring(text.dropFirst()) : Substring(text)
-        let lines = body.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        for (idx, rawLine) in lines.enumerated() {
-            let lineNum = idx + 1
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? 3 : 0
+        var lineNum = 0
+        while next < bytes.count {
+            let line = bytes[next...].prefix { $0 != 0x0A && $0 != 0x0D }
+            next = line.endIndex + (bytes[line.endIndex...].starts(with: [0x0D, 0x0A]) ? 2 : 1)
+            lineNum += 1
+            if let entry = plainEntry(in: line) {
+                entries.append(entry)
+                continue
+            }
+
+            let trimmed = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
                 continue
             }
@@ -181,6 +190,22 @@ public struct CubeLUT: Sendable, Equatable, Identifiable {
             domainMax: domainMax,
             entries: entries
         )
+    }
+
+    /// The line's first three numbers; nil if it is anything but a plain data line, which `parse` then looks at more closely.
+    private static func plainEntry(in line: ArraySlice<UInt8>) -> SIMD4<Float>? {
+        var entry = SIMD4<Float>(repeating: 1)
+        var rest = line
+        for channel in 0..<3 {
+            rest = rest.drop { $0 == 0x20 || $0 == 0x09 }
+            let number = rest.prefix { $0 != 0x20 && $0 != 0x09 }
+            // Digits, or a sign or point before them.
+            guard let first = number.first, (0x2B...0x39).contains(first),
+                  let value = Float(String(decoding: number, as: UTF8.self)), value.isFinite else { return nil }
+            entry[channel] = value
+            rest = rest[number.endIndex...]
+        }
+        return entry
     }
 
     /// Uploads the 3D LUT to a linearly filterable `.rgba16Float` Metal `texture3d`.

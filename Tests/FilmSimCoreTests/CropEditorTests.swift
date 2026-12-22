@@ -122,6 +122,44 @@ private func editor(_ crop: FrameCrop? = nil) -> CropEditor {
     #expect(e.crop.ratio == .fixed(2, 3) && e.box.height > e.box.width && before.width > before.height)
 }
 
+/// REVIEW.md A6-6: X keeps the box's size as far as the photo allows, and pressed twice it gives the box back.
+@Test func swapKeepsTheSizeOfTheBox() {
+    func area(_ r: FrameCrop.Rect) -> Double { r.width * r.height * sw * sw }
+    func crop(_ x: Double, _ y: Double, _ width: Double, _ height: Double, angle: Double = 0) -> FrameCrop {
+        FrameCrop(angle: angle, rect: .init(centerX: x, centerY: y, width: width / sw, height: height / sw), ratio: .fixed(3, 2))
+    }
+    // The reviewer's case: 1800 × 1200 became 2400 × 3600, then 5400 × 3600. Also near an edge, where it has to move, tilted,
+    // and too large to stand up.
+    let boxes = [crop(0.4, 0.4, 1800, 1200), crop(0.5, 0.15, 1800, 1200), crop(0.3, 0.6, 1800, 1200, angle: 20), crop(0.6, 0.5, 4500, 3000)]
+    for (n, start) in boxes.enumerated() {
+        var e = editor(start)
+        let before = e.box
+        #expect(before == start.rect)
+        e.swapOrientation()
+        #expect(e.crop.ratio == .fixed(2, 3))
+        #expect(e.crop.fits(e.box, sourceWidth: sw, sourceHeight: sh, tolerance: 1e-6))
+        if n < 3 {
+            #expect(abs(area(e.box) - area(before)) < 1)
+        } else {
+            #expect(abs(e.box.height * sw - sh) < 1e-6)
+        }
+        if n != 1 { #expect(abs(e.box.centerX - before.centerX) < 1e-9) }
+        e.swapOrientation()
+        #expect(e.crop == start && e.box == before)
+        e.swapOrientation()
+        e.undo()
+        #expect(e.crop == start)
+        // After another change it is the new box that turns.
+        e.swapOrientation()
+        e.beginDrag()
+        e.dragResize(handleX: 1, handleY: 1, dx: -0.02, dy: -0.03)
+        e.endDrag()
+        let resized = e.box
+        e.swapOrientation()
+        #expect(abs(area(e.box) - area(resized)) < 1)
+    }
+}
+
 @Test func choosingRatiosFollowsTheSpec() {
     var e = editor()
     e.selectRatio(.fixed(65, 24))

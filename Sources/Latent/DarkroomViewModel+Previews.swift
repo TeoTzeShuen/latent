@@ -16,17 +16,22 @@ extension DarkroomViewModel {
 
     // MARK: - What needs a preview
 
-    /// Identifies the look a thumbnail of `frame` should show now.
+    /// Identifies the look a thumbnail of `frame` should show now, and after an @ the file it is of (once that was checked).
     func previewKey(for frame: RollFrame, defaultKey: String? = nil) -> String {
-        guard let edit = frame.edit else { return defaultKey ?? "g1-" + defaultFrameEdit().previewKey }
+        let file = frame.fileStamp.map { "@" + $0.text } ?? ""
+        guard let edit = frame.edit else { return (defaultKey ?? "g1-" + defaultFrameEdit().previewKey) + file }
         // Rendered with a stand-in film; has to be redone once the real one is installed.
         let fallback = missingAddonDescriptions(for: edit.settings).isEmpty ? "" : "-fallback"
-        return "g1-" + edit.previewKey + fallback
+        return "g1-" + edit.previewKey + fallback + file
     }
 
     func needsPreview(_ frame: RollFrame, defaultKey: String? = nil) -> Bool {
         guard frame.sourceURL != nil, !frame.isOffline, !previewFailures.contains(frame.id) else { return false }
-        return !thumbnails.exists(frame.id) || frame.previewKey != previewKey(for: frame, defaultKey: defaultKey)
+        guard thumbnails.exists(frame.id), let saved = frame.previewKey else { return true }
+        let wanted = previewKey(for: frame, defaultKey: defaultKey)
+        // Until the library check has seen the photo's file, or if an older version made the thumbnail, only the look counts.
+        if !wanted.contains("@") || !saved.contains("@") { return saved.prefix { $0 != "@" } != wanted.prefix { $0 != "@" } }
+        return saved != wanted
     }
 
     // MARK: - Queue
@@ -101,7 +106,7 @@ extension DarkroomViewModel {
     /// Returns false when the photo can't be read. State is re-checked after every await: the photo may have been removed
     /// or edited while its RAW was decoding.
     private func buildPreview(_ id: UUID, _ worker: RenderWorker) async -> Bool {
-        guard let frame = library.frame(id), needsPreview(frame) else { return true }
+        guard let frame = await checkedFrame(id), needsPreview(frame) else { return true }
         let key = previewKey(for: frame)
         guard let options = batchRenderOptions(for: frame.edit ?? defaultFrameEdit()) else { return true }
         do {
@@ -139,10 +144,10 @@ extension DarkroomViewModel {
         guard frame.sourceURL != nil else { return nil }
         let edit = frame.edit ?? defaultFrameEdit()
         return (
-            ProxyCacheKey(frameID: frame.id, decodeMode: edit.decodeMode, highlightMode: edit.highlightMode),
+            ProxyCacheKey(frameID: frame.id, decodeMode: edit.decodeMode, highlightMode: edit.highlightMode, stamp: frame.fileStamp),
             FrameSource(
                 url: frame.sourceURL, bracketURLs: frame.bracketURLs,
-                decodeMode: edit.decodeMode, highlightMode: edit.highlightMode
+                decodeMode: edit.decodeMode, highlightMode: edit.highlightMode, stamp: frame.fileStamp
             )
         )
     }
@@ -160,7 +165,9 @@ extension DarkroomViewModel {
         let store = gridSources
         let edit = frame.edit ?? defaultFrameEdit()
         return await Task.detached(priority: .utility) {
-            let small = GridSource(proxy: decoded.proxy, fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight)
+            let small = GridSource(
+                proxy: decoded.proxy, fullWidth: decoded.fullWidth, fullHeight: decoded.fullHeight, stamp: frame.fileStamp
+            )
             try? store.save(small, frameID: frame.id, decodeMode: edit.decodeMode, highlightMode: edit.highlightMode)
             return small
         }.value
@@ -171,7 +178,7 @@ extension DarkroomViewModel {
         guard let worker, let frame = library.frame(id), let (key, _) = source(of: frame) else { return nil }
         let store = gridSources
         if let saved = await Task.detached(priority: .userInitiated, operation: {
-            store.load(frameID: id, decodeMode: key.decodeMode, highlightMode: key.highlightMode)
+            store.load(frameID: id, decodeMode: key.decodeMode, highlightMode: key.highlightMode, stamp: key.stamp)
         }).value { return saved }
         guard let cached = await worker.cachedProxy(for: key) else { return nil }
         return await saveGridSource(from: cached, frame: frame)
@@ -179,7 +186,7 @@ extension DarkroomViewModel {
 
     /// As `gridSource`, decoding the RAW when the copy is gone (the cache was cleared or trimmed).
     func smallCopy(of id: UUID) async -> (key: ProxyCacheKey, image: LinearImage)? {
-        guard let frame = library.frame(id), !frame.isOffline, let key = source(of: frame)?.key else { return nil }
+        guard let frame = await checkedFrame(id), !frame.isOffline, let key = source(of: frame)?.key else { return nil }
         if let small = await gridSource(of: id) { return (key, small.image) }
         // Its preview is being built, which makes the copy too.
         guard !queuedPreviews.contains(id), let decoded = try? await decodeProxy(id) else { return nil }
@@ -198,7 +205,7 @@ extension DarkroomViewModel {
     }
 
     func loupeImage(_ id: UUID, _ kind: LoupeKind) async -> CGImage? {
-        guard let worker, let frame = library.frame(id), !frame.isOffline, let (_, source) = source(of: frame) else { return nil }
+        guard let worker, let frame = await checkedFrame(id), !frame.isOffline, let (_, source) = source(of: frame) else { return nil }
         let edit = frame.edit ?? defaultFrameEdit()
         guard let options = batchRenderOptions(for: edit) else { return nil }
         do {

@@ -44,6 +44,7 @@ struct FilmStripItem: Identifiable {
 /// Bottom strip of film stocks and recipes, each rendered from the active frame (Photomator's preset strip).
 struct FilmStripView: View {
     @Bindable var model: DarkroomViewModel
+    let tab: LatentTab
 
     private static let cellWidth: CGFloat = 92
     private static let cellHeight: CGFloat = 70
@@ -91,7 +92,7 @@ struct FilmStripView: View {
     }
 
     var body: some View {
-        if model.library.tab == .lightTable {
+        if tab == .lightTable {
             VStack(spacing: 0) {
                 caption
                     .padding(.horizontal, 14)
@@ -130,8 +131,8 @@ struct FilmStripView: View {
                                 )
                             )
                             .padding(.trailing, isLast ? Self.groupGap : 0)
-                            .onAppear { model.stripItemAppeared(item.id) }
-                            .onDisappear { model.stripItemDisappeared(item.id) }
+                            .onAppear { model.stripItemAppeared(item.id, in: tab) }
+                            .onDisappear { model.stripItemDisappeared(item.id, in: tab) }
                     }
                 }
             }
@@ -209,7 +210,7 @@ struct FilmStripView: View {
 
     private func isSelected(_ item: FilmStripItem) -> Bool {
         guard case let .stock(id, _) = item.kind else { return false }
-        guard model.library.tab == .lightTable else { return id == model.stockID }
+        guard tab == .lightTable else { return id == model.stockID }
         return model.library.commonStockID == id
     }
 

@@ -14,23 +14,27 @@ public struct GridSource: Sendable {
         var fullHeight: Int
         var colorSpace: String
         var metadata: RawImageMetadata
+        /// `FileStamp.text` of the photo's file; nil in copies made by older versions.
+        var file: String?
     }
 
     public let image: LinearImage
     public let fullWidth: Int
     public let fullHeight: Int
+    let file: String?
 
-    /// Downsamples `proxy` to the grid size.
-    public init(proxy: LinearImage, fullWidth: Int, fullHeight: Int) {
+    /// Downsamples `proxy` to the grid size. `stamp`: the photo's file, as it was when it was decoded.
+    public init(proxy: LinearImage, fullWidth: Int, fullHeight: Int, stamp: FileStamp? = nil) {
         image = proxy.downsampled(maxLongEdge: Self.maxLongEdge)
         self.fullWidth = fullWidth
         self.fullHeight = fullHeight
+        file = stamp?.text
     }
 
     public func encoded() throws -> Data {
         let header = try JSONEncoder().encode(Header(
             width: image.width, height: image.height, fullWidth: fullWidth, fullHeight: fullHeight,
-            colorSpace: image.colorSpace.rawValue, metadata: image.metadata
+            colorSpace: image.colorSpace.rawValue, metadata: image.metadata, file: file
         ))
         var data = Self.magic
         withUnsafeBytes(of: UInt32(header.count).littleEndian) { data.append(contentsOf: $0) }
@@ -80,6 +84,7 @@ public struct GridSource: Sendable {
         )
         fullWidth = header.fullWidth
         fullHeight = header.fullHeight
+        file = header.file
     }
 }
 
@@ -95,9 +100,13 @@ public struct GridSourceStore: Sendable {
         directory.appendingPathComponent("\(frameID.uuidString)-\(decodeMode.rawValue)-\(highlightMode.rawValue).lin")
     }
 
-    public func load(frameID: UUID, decodeMode: RawDecodeMode, highlightMode: RawHighlightMode) -> GridSource? {
-        (try? Data(contentsOf: url(frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode)))
-            .flatMap(GridSource.init(data:))
+    /// nil if there is no copy, or if the photo's file has changed since it was made (`stamp` is the file as it is now).
+    public func load(frameID: UUID, decodeMode: RawDecodeMode, highlightMode: RawHighlightMode, stamp: FileStamp? = nil) -> GridSource? {
+        let url = url(frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode)
+        guard let source = (try? Data(contentsOf: url)).flatMap(GridSource.init(data:)) else { return nil }
+        guard let stamp, source.file != stamp.text else { return source }
+        // A copy made by an older version doesn't say what file it was made from: it counts if it is newer than the photo.
+        return source.file == nil && stamp.isOlder(than: url) ? source : nil
     }
 
     public func save(_ source: GridSource, frameID: UUID, decodeMode: RawDecodeMode, highlightMode: RawHighlightMode) throws {

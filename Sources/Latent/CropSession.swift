@@ -107,8 +107,13 @@ final class CropSession {
 
     // MARK: - Panel actions
 
+    /// Buttons and sliders don't take the keyboard focus, so a number may still be being typed. It counts first, and the action
+    /// used now comes after it.
+    private func finishTyping() { NumberField.endTyping(commit: true) }
+
     func choose(chip name: String) {
         guard mode == .crop else { return }
+        finishTyping()
         if name == "Custom" {
             customChosen = true
             editor.selectRatio(.fixed(customRatio.0, customRatio.1))
@@ -138,12 +143,14 @@ final class CropSession {
 
     func swapOrientation() {
         guard mode == .crop else { return }
+        finishTyping()
         editor.swapOrientation()
         if customChosen { customRatio = (customRatio.1, customRatio.0) }
     }
 
     func turn(clockwise: Bool) {
         guard mode == .crop else { return }
+        finishTyping()
         editor.turn(clockwise: clockwise)
         if customChosen { customRatio = (customRatio.1, customRatio.0) }
     }
@@ -165,12 +172,14 @@ final class CropSession {
         if sliderStepOpen {
             editor.setAngle(degrees)
         } else {
+            finishTyping()
             editor.commitAngle(degrees)
         }
     }
 
     func sliderDragChanged(_ dragging: Bool) {
         if dragging {
+            finishTyping()
             editor.beginStep()
             sliderStepOpen = true
             isRotating = true
@@ -182,12 +191,16 @@ final class CropSession {
     }
 
     func undo() {
-        guard mode == .crop, editor.undo() else { return }
+        guard mode == .crop else { return }
+        finishTyping()
+        guard editor.undo() else { return }
         syncCustomChip()
     }
 
     func redo() {
-        guard mode == .crop, editor.redo() else { return }
+        guard mode == .crop else { return }
+        finishTyping()
+        guard editor.redo() else { return }
         syncCustomChip()
     }
 

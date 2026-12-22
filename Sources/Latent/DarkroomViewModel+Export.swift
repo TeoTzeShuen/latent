@@ -25,9 +25,13 @@ extension DarkroomViewModel {
     }
 
     func startExport(to url: URL, format: ExportFormat) {
-        guard canDevelop, let worker, let frame = activeFrame else { return }
+        guard canDevelop, let worker else { return }
+        // The export takes the file as it is now; what is shown then follows.
+        reloadOpenPhotoIfOutdated()
+        guard let frame = activeFrame else { return }
         let source = FrameSource(
-            url: frame.sourceURL, bracketURLs: frame.bracketURLs, decodeMode: decodeMode, highlightMode: highlightMode
+            url: frame.sourceURL, bracketURLs: frame.bracketURLs, decodeMode: decodeMode, highlightMode: highlightMode,
+            stamp: frame.fileStamp
         )
         let options = currentDevelopOptions
         let crop = self.crop
@@ -47,6 +51,7 @@ extension DarkroomViewModel {
                 failure = error.localizedDescription
             }
             exportJob = nil
+            releaseFullResolutionIfAway()
             exportEnded(exported ? "Exported \(job.fileName)" : failure.map { "Export of \(job.fileName) failed: \($0)" } ?? "Export cancelled",
                         exported: exported, failed: failure != nil)
         }
@@ -114,7 +119,7 @@ extension DarkroomViewModel {
         full: LinearImage?, source: FrameSource, cancelFlag: AtomicCancelFlag, pipeline: FilmPipeline
     ) async throws -> FilmRenderSession {
         let image: LinearImage
-        if let full { image = full } else { image = try await decoder.decodeFull(source) }
+        if let full { image = full } else { image = try await decoder.decodeFull(source, cancelFlag: cancelFlag) }
         if cancelFlag.isCancelled { throw FilmPipelineError.cancelled }
         return try await Task.detached(priority: .userInitiated) { try FilmRenderSession(pipeline: pipeline, image: image) }.value
     }

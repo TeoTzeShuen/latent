@@ -221,6 +221,34 @@ private let edit = CatalogFrameEdit(
     #expect(GridSource(data: Data("nonsense".utf8)) == nil)
 }
 
+/// REVIEW.md M36. Copies made by older versions don't name the photo's file; they count if they are newer than it.
+@Test func gridSourceOfAChangedFileIsNotUsed() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let photo = dir.appendingPathComponent("photo.tif")
+    func write(_ text: String, _ date: Date) throws -> FileStamp {
+        try Data(text.utf8).write(to: photo)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: photo.path)
+        return try #require(FileStamp([photo]))
+    }
+    let store = GridSourceStore(directory: dir)
+    let id = UUID()
+    let image = LinearImage(width: 8, height: 8, pixels: [Float](repeating: 0.5, count: 256))
+    func usable(_ stamp: FileStamp?) -> Bool { store.load(frameID: id, decodeMode: .cameraWB, highlightMode: .clip, stamp: stamp) != nil }
+
+    let first = try write("one", day0)
+    try store.save(GridSource(proxy: image, fullWidth: 8, fullHeight: 8, stamp: first), frameID: id, decodeMode: .cameraWB, highlightMode: .clip)
+    #expect(usable(first) && usable(nil))
+    #expect(!usable(try write("two", day0 + 1)))
+    #expect(!usable(try write("other size", day0)))
+    #expect(usable(try write("one", day0)))
+
+    try store.save(GridSource(proxy: image, fullWidth: 8, fullHeight: 8), frameID: id, decodeMode: .cameraWB, highlightMode: .clip)
+    #expect(usable(first))
+    #expect(!usable(try write("one", Date().addingTimeInterval(60))))
+    #expect(FileStamp([photo, dir.appendingPathComponent("none.tif")]) == nil)
+}
+
 @Test func gridSourceStoreTrims() throws {
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

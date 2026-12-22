@@ -28,6 +28,12 @@ enum CompareMode: String, CaseIterable, Identifiable, Sendable {
 struct ViewportTransform: Equatable, Sendable {
     var zoom: Float = 1.0
     var pan: SIMD2<Float> = .zero
+
+    /// Every zoom step goes through here. One that ends at Fit also centres the photo, which can't be dragged there.
+    func zoomed(to target: Float, limit: Float) -> ViewportTransform {
+        let zoom = min(target, limit)
+        return zoom <= 1.01 ? ViewportTransform() : ViewportTransform(zoom: zoom, pan: pan)
+    }
 }
 
 private struct DisplayBlitUniforms {
@@ -64,9 +70,11 @@ final class MetalCanvasNSView: NSView {
     private var beforeGain: Float = 1.0
     private var nearestFilter: Bool = false
     private var interactionEnabled: Bool = true
+    private var maxZoom: Float = 12
     /// Edges covered by the toolbar and panels; the photo is fitted into what is left.
     private var insets = ViewportLayout.Insets()
     private var reportedClearSize: CGSize = .zero
+    private var reportedScale: CGFloat = 0
 
     // Grain Microscope overlay reticle state
     private var microscopeActive: Bool = false
@@ -76,8 +84,8 @@ final class MetalCanvasNSView: NSView {
     var onTransformChange: ((ViewportTransform) -> Void)?
     var onSplitXChange: ((Float) -> Void)?
     var onMicroscopePoint: ((Float, Float) -> Void)?
-    /// Size of the area no panel covers.
-    var onViewportSizeChange: ((CGSize) -> Void)?
+    /// Size of the area no panel covers, in points, and the screen's pixels per point.
+    var onViewportSizeChange: ((CGSize, CGFloat) -> Void)?
 
     private enum DragKind {
         case none
@@ -150,6 +158,7 @@ final class MetalCanvasNSView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateDrawableSize()
+        reportClearSize()
         needsRedraw()
     }
 
@@ -162,13 +171,17 @@ final class MetalCanvasNSView: NSView {
 
     private func reportClearSize() {
         let size = layout(imageSize: CGSize(width: 1, height: 1)).clearArea.size
-        guard size != reportedClearSize else { return }
+        let scale = backingScale
+        guard size != reportedClearSize || scale != reportedScale else { return }
         reportedClearSize = size
+        reportedScale = scale
         // Asynchronous so SwiftUI state isn't mutated during AppKit layout.
         DispatchQueue.main.async { [weak self] in
-            self?.onViewportSizeChange?(size)
+            self?.onViewportSizeChange?(size, scale)
         }
     }
+
+    private var backingScale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0 }
 
     override func layout() {
         super.layout()
@@ -178,7 +191,7 @@ final class MetalCanvasNSView: NSView {
 
     private func updateDrawableSize() {
         guard let ml = metalLayer else { return }
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = backingScale
         ml.contentsScale = scale
         let w = max(1, Int((bounds.width * scale).rounded()))
         let h = max(1, Int((bounds.height * scale).rounded()))
@@ -196,6 +209,7 @@ final class MetalCanvasNSView: NSView {
         beforeGain: Float,
         nearestFilter: Bool,
         interactionEnabled: Bool,
+        maxZoom: Float,
         insets: ViewportLayout.Insets,
         microscopeActive: Bool,
         microscopeCenter: SIMD2<Float>,
@@ -221,7 +235,6 @@ final class MetalCanvasNSView: NSView {
             (self.crop != crop) ||
             (self.afterTexture !== afterTexture) ||
             (self.transform != transform) ||
-            (self.interactionEnabled != interactionEnabled) ||
             (self.microscopeActive != microscopeActive) ||
             (self.microscopeCenter != microscopeCenter) ||
             (self.microscopeFovFraction != microscopeFovFraction)
@@ -236,6 +249,7 @@ final class MetalCanvasNSView: NSView {
         self.beforeGain = beforeGain
         self.nearestFilter = nearestFilter
         self.interactionEnabled = interactionEnabled
+        self.maxZoom = maxZoom
         self.insets = insets
         reportClearSize()
         self.microscopeActive = microscopeActive
@@ -386,7 +400,7 @@ final class MetalCanvasNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        guard interactionEnabled, microscopeActive, afterTexture != nil, bounds.width > 1, bounds.height > 1 else {
+        guard microscopeActive, afterTexture != nil, bounds.width > 1, bounds.height > 1 else {
             reticleLayer.isHidden = true
             crosshairLayer.isHidden = true
             return
@@ -530,12 +544,7 @@ final class MetalCanvasNSView: NSView {
 
     override func magnify(with event: NSEvent) {
         guard interactionEnabled else { return }
-        var next = transform
-        next.zoom = clamp(next.zoom * Float(1.0 + event.magnification), 1.0, 12.0)
-        if next.zoom <= 1.01 {
-            next.zoom = 1.0
-            next.pan = .zero
-        }
+        let next = transform.zoomed(to: transform.zoom * Float(1.0 + event.magnification), limit: maxZoom)
         transform = next
         needsRedraw()
         onTransformChange?(next)
@@ -550,22 +559,13 @@ final class MetalCanvasNSView: NSView {
 
         if shouldZoom {
             let factor = Float(1.0 + event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06))
-            var next = transform
-            next.zoom = clamp(next.zoom * max(factor, 0.5), 1.0, 12.0)
-            if next.zoom <= 1.01 {
-                next.zoom = 1.0
-                next.pan = .zero
-            }
+            let next = transform.zoomed(to: transform.zoom * max(factor, 0.5), limit: maxZoom)
             transform = next
             needsRedraw()
             onTransformChange?(next)
         } else {
             pan(by: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
         }
-    }
-
-    private func clamp(_ v: Float, _ lo: Float, _ hi: Float) -> Float {
-        min(max(v, lo), hi)
     }
 }
 
@@ -579,6 +579,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     var beforeGain: Float = 1.0
     var nearestFilter: Bool = false
     var interactionEnabled: Bool = true
+    var maxZoom: Float = 12
     var insets = ViewportLayout.Insets()
     var microscopeActive: Bool = false
     var microscopeCenter: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
@@ -591,7 +592,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     var onTransformChange: ((ViewportTransform) -> Void)? = nil
     var onSplitXChange: ((Float) -> Void)? = nil
     var onMicroscopePoint: ((Float, Float) -> Void)? = nil
-    var onViewportSizeChange: ((CGSize) -> Void)? = nil
+    var onViewportSizeChange: ((CGSize, CGFloat) -> Void)? = nil
 
     func makeNSView(context nsContext: Context) -> MetalCanvasNSView {
         let view = MetalCanvasNSView(frame: .zero)
@@ -619,6 +620,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             beforeGain: beforeGain,
             nearestFilter: nearestFilter,
             interactionEnabled: interactionEnabled,
+            maxZoom: maxZoom,
             insets: insets,
             microscopeActive: microscopeActive,
             microscopeCenter: microscopeCenter,

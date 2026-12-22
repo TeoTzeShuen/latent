@@ -141,6 +141,7 @@ public enum HistoryLabel {
         let first = ordered[0]
         if ordered.count == 1 {
             if first.key == "crop" { return new.crop?.historyLabel ?? "Crop Off" }
+            if first.key == "shutterSeconds", let seconds = new.settings.shutterSeconds { return "\(first.name) \(ShutterTime.text(seconds))" }
             return "\(first.name) \(format(newValues[first.key]))"
         }
         return "\(first.name) + \(ordered.count - 1) more"

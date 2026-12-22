@@ -231,3 +231,21 @@ private func sampleHistory() -> EditHistory {
     #expect(HistoryLabel.describe(from: edit(), to: edit(ev: 1, scanContrast: 1.2)) == "Exposure + 1 more")
     #expect(HistoryLabel.describe(from: edit(), to: edit()) == "Edit")
 }
+
+@Test func shutterTimesReadLikeOnACamera() {
+    let expected: [(Float, String)] = [
+        (1.0 / 32000, "1/32000 s"), (1.0 / 1000, "1/1000 s"), (1.0 / 125, "1/125 s"), (0.1, "1/10 s"), (0.125, "1/8 s"), (0.3, "0.3 s"),
+        (0.5, "0.5 s"), (1, "1 s"), (1.3, "1.3 s"), (2, "2 s"), (47.5, "47.5 s"), (59.97, "1 min"), (60, "1 min"), (80, "1 min 20 s"),
+        (120, "2 min"), (600, "10 min"),
+    ]
+    for (seconds, text) in expected { #expect(ShutterTime.text(seconds) == text) }
+
+    #expect(ShutterTime.steps == ShutterTime.steps.sorted())
+    for (i, step) in ShutterTime.steps.enumerated() { #expect(ShutterTime.nearestStep(to: step) == i) }
+    // No two steps read the same.
+    #expect(Set(ShutterTime.steps.map(ShutterTime.text)).count == ShutterTime.steps.count)
+    #expect(ShutterTime.steps.contains(0.1) && ShutterTime.steps.contains(1))
+    #expect(ShutterTime.steps.last == 120)
+    #expect(ShutterTime.steps[ShutterTime.nearestStep(to: 600)] == 120)
+    #expect(ShutterTime.steps[ShutterTime.nearestStep(to: 47.5)] == 50)
+}

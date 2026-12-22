@@ -82,7 +82,7 @@ arrow keys staying inside the selection. A bar below has reject, pick, stars and
 ## 5. Selection and keys
 
 Click, ⌘-click, ⇧-click, drag a rectangle, ⌘A, arrows, ⇧-arrows. Actions apply to the whole selection in the grid, and to the focused
-photo in the loupe.
+photo in the loupe, also side by side.
 
 | Key | Action | Key | Action |
 |---|---|---|---|
@@ -197,6 +197,9 @@ none. "Read Lightroom Flags and Ratings" does the same for photos already added.
 **Differences from the text above**
 - Preview progress is in the filter row, not the toolbar. Waiting thumbnails show an hourglass, not a spinner.
 - Flags and stars also work in the Darkroom, on the open photo.
+- Thumbnails, 640 px copies and loupe pictures belong to one version of the photo's file (size and modification date). When a disk is connected or
+  removed every photo is looked for again. When Latent comes to the front it compares the files' dates and sizes (18 ms for 5,000 photos on the
+  internal disk) and renews what is out of date. Thumbnails of older versions, which don't say what file they show, are kept unless the photo is newer.
 - Locating one missing photo also relinks others from the same old folder that are next to it.
 - TIFFs inside an added folder are skipped (usually exports); they can still be added directly.
 - The minimum window width is 1180 (was 1120), and the Darkroom's zoom slider hides below 1330, so Develop stays visible.

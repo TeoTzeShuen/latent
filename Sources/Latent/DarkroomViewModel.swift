@@ -44,7 +44,9 @@ struct RollFrame: Identifiable, Sendable {
     var importID: UUID? = nil
     /// nil = not read from the file yet.
     var capture: CaptureInfo? = nil
-    /// `DarkroomViewModel.previewKey(for:)` of the look the saved thumbnail shows.
+    /// The file as it was last seen; nil until it is checked, and while it is missing.
+    var fileStamp: FileStamp? = nil
+    /// `DarkroomViewModel.previewKey(for:)` of the look and file the saved thumbnail shows.
     var previewKey: String? = nil
 
     /// Pixel size of the picture after its crop, measured on the full-size image; nil until the photo has been loaded once.
@@ -55,7 +57,7 @@ struct RollFrame: Identifiable, Sendable {
     }
 
     /// Re-resolves the stored file references (bookmark first, then last known path) and updates `sourceURL`,
-    /// `bracketURLs` and `isOffline`. Returns true when a stored reference was refreshed and should be saved.
+    /// `bracketURLs`, `isOffline` and `fileStamp`. Returns true when a stored reference was refreshed and should be saved.
     mutating func resolveFileRefs() -> Bool {
         guard let fileRef else { return false }
         var changed = false
@@ -98,8 +100,19 @@ struct RollFrame: Identifiable, Sendable {
         self.bracketRefs = newBracketRefs
         self.bracketURLs = newBracketURLs
         self.isOffline = offline
+        self.fileStamp = offline ? nil : stampOnDisk
         return changed
     }
+
+    var stampOnDisk: FileStamp? { FileStamp(bracketURLs ?? sourceURL.map { [$0] } ?? []) }
+}
+
+/// How the canvas draws the last photo while the next one loads: with the last one's view, crop and exposure.
+struct HeldCanvas {
+    let id = UUID()
+    let transform: ViewportTransform
+    let crop: FrameCrop?
+    let beforeGain: Float
 }
 
 struct LoadedFramePayload: Sendable {
@@ -130,10 +143,21 @@ struct FullDevelopPayload: Sendable {
     let metrics: RenderMetrics
 }
 
+extension RenderOptions {
+    /// The same look as Develop and Export render it: always with full crystals. Grain Scale 0 still means no grain.
+    var forDevelop: RenderOptions {
+        var options = self
+        options.grainMode = .crystal
+        return options
+    }
+}
+
 struct ProxyCacheKey: Hashable, Sendable {
     let frameID: UUID
     let decodeMode: RawDecodeMode
     let highlightMode: RawHighlightMode
+    /// The version of the photo's file the picture was decoded from.
+    let stamp: FileStamp?
 }
 
 enum RenderWorkerError: Error {
@@ -244,20 +268,9 @@ actor RenderWorker {
         if tableStrip?.source.frameID == frameID { tableStrip = nil }
     }
 
-    /// How the active frame was decoded, so a later full decode reproduces it.
-    func activeSource(for frameID: UUID) -> FrameSource? {
-        activeFrameID == frameID ? activeSource : nil
-    }
-
-    /// True when Develop / Export of the active frame must first decode the full-resolution image: there is none,
-    /// and no developed image for these options that an export could reuse.
-    func needsFullImage(frameID: UUID, options: RenderOptions) -> Bool {
-        guard activeFrameID == frameID, fullImage == nil, fullSession == nil else { return false }
-        return developedCache.cachedImage(
-            frameID: frameID,
-            options: options,
-            addonsRevision: pipeline.addons.revision
-        ) == nil
+    /// True when a Develop of the active frame must first decode the full-resolution image.
+    func needsFullImage(frameID: UUID) -> Bool {
+        activeFrameID == frameID && fullImage == nil && fullSession == nil
     }
 
     /// Ignored unless `frameID` is still the active frame.
@@ -266,16 +279,25 @@ actor RenderWorker {
         fullImage = image
     }
 
-    /// The active frame could not be loaded: nothing may be rendered from the frame before it, or from its own old settings.
-    func unload() {
+    /// The active frame was closed or could not be loaded: nothing may be rendered from the frame before it, or from its own old
+    /// settings. Ignored if a newer frame was loaded meanwhile.
+    func unload(generation: UInt64) {
+        guard generation >= latestLoadGeneration else { return }
+        latestLoadGeneration = generation
         activeFrameID = nil
         activeSource = nil
-        fullImage = nil
         proxySession = nil
-        fullSession = nil
         activeProxy = nil
         stripSession = nil
-        developedCache.clear()
+        releaseFullResolution()
+    }
+
+    /// Frees the full-resolution input and textures (about 1.3 GB for 42 MP), and the developed image (0.7 GB) unless
+    /// `keepingDeveloped`. An export keeps the ones it uses itself.
+    func releaseFullResolution(keepingDeveloped: Bool = false) {
+        fullImage = nil
+        fullSession = nil
+        if !keepingDeveloped { developedCache.clear() }
     }
 
     /// What an export can reuse if `source` is still the loaded frame: the developed image, or else the full-resolution
@@ -283,7 +305,7 @@ actor RenderWorker {
     func exportInput(
         frameID: UUID, source: FrameSource, options: RenderOptions
     ) -> (developed: LinearImage?, session: FilmRenderSession?, full: LinearImage?) {
-        guard activeFrameID == frameID, activeSource == source else { return (nil, nil, nil) }
+        guard activeFrameID == frameID, activeSource?.isSameDecode(as: source) == true else { return (nil, nil, nil) }
         if let developed = developedCache.cachedImage(
             frameID: frameID, options: options, addonsRevision: pipeline.addons.revision
         ) { return (developed, nil, nil) }
@@ -295,7 +317,7 @@ actor RenderWorker {
         frameID: UUID, source: FrameSource, session: FilmRenderSession,
         developed: LinearImage, options: RenderOptions, addonsRevision: UInt64
     ) {
-        guard activeFrameID == frameID, activeSource == source else { return }
+        guard activeFrameID == frameID, activeSource?.isSameDecode(as: source) == true else { return }
         fullSession = session
         // The session has its own copy.
         fullImage = nil
@@ -358,7 +380,7 @@ actor RenderWorker {
         guard activeFrameID == frameID, let session = proxySession else { return nil }
         // The full-res developed image is only reused by an export with identical options; once the proxy
         // moves to other options, free it (up to ~680 MB) rather than hold it for a possible revert.
-        developedCache.invalidateIfOptionsDiffer(from: options)
+        developedCache.invalidateIfOptionsDiffer(from: options.forDevelop)
         let (afterTex, metrics) = try session.renderTexture(options: options)
         return ProxyRenderPayload(
             afterTex: SendableTexture(texture: afterTex),
@@ -447,6 +469,8 @@ actor RenderWorker {
             guard let img = fullImage else { throw FilmPipelineError.cancelled }
             let created = try FilmRenderSession(pipeline: pipeline, image: img)
             self.fullSession = created
+            // The session has its own copy.
+            self.fullImage = nil
             session = created
         }
 
@@ -520,6 +544,8 @@ final class DarkroomViewModel {
     let library = LibraryModel()
     let loupeStore = LoupeStore()
     var displayedBeforeTexture: SendableTexture?
+    /// Set while the canvas still shows the photo that was open before.
+    private(set) var heldCanvas: HeldCanvas?
     var showingFullRes: Bool = false
     var lastMetrics: RenderMetrics?
     var activeProxySize: (width: Int, height: Int) = (0, 0)
@@ -545,6 +571,8 @@ final class DarkroomViewModel {
     var transform: ViewportTransform = ViewportTransform()
     /// Canvas area not covered by the toolbar or panels, in points.
     var viewportSize: CGSize = CGSize(width: 900, height: 650)
+    /// Screen pixels per point where the canvas is (2 on a Retina display).
+    var viewportScale: CGFloat = NSScreen.main?.backingScaleFactor ?? 2
     var compareMode: CompareMode = .after
     /// Split divider position as a fraction of the photo's width.
     var splitX: Float = 0.5
@@ -692,7 +720,7 @@ final class DarkroomViewModel {
     var enableDIR: Bool = true { didSet { onParameterChanged() } }
     var developerExhaustion: Float = 0.0 { didSet { onParameterChanged() } }
     var useAutoShutter: Bool = true { didSet { onParameterChanged() } }
-    /// Manual long-exposure shutter time in seconds (used when `useAutoShutter == false`).
+    /// Manual shutter time in seconds (used when `useAutoShutter == false`).
     var manualShutterSeconds: Float = 1.0 {
         didSet {
             if !useAutoShutter { onParameterChanged() }
@@ -704,7 +732,14 @@ final class DarkroomViewModel {
     var callierSpecularity: Float = 0.0 { didSet { onParameterChanged() } }
     var enlargerMtfSigmaMm: Float = 0.0 { didSet { onParameterChanged() } }
     var enlargerFlare: Float = 0.0 { didSet { onParameterChanged() } }
-    var previewGrainMode: GrainMode = .fast { didSet { onParameterChanged() } }
+    /// About the preview only: no part of the photo's edit, and Develop and Export don't look at it.
+    var previewGrainMode: GrainMode = .fast {
+        didSet {
+            suppressEditCapture = true
+            onParameterChanged()
+            suppressEditCapture = false
+        }
+    }
     var grainScale: Float = 1.0 { didSet { onParameterChanged() } }
     var microDirStrength: Float = 0.0 { didSet { onParameterChanged() } }
     var seed: UInt32 = 42 { didSet { onParameterChanged() } }
@@ -726,6 +761,10 @@ final class DarkroomViewModel {
     var worker: RenderWorker?
     let decoder = RawDecodeQueue()
     private var locateInvalidationTask: Task<Void, Never>?
+    /// The decode the open photo is waiting for.
+    private var loadDecodeTask: Task<DecodedFrame, Error>?
+    /// The open photo's file when it was last loaded, or failed to load.
+    private var loadedStamp: FileStamp?
     // Preview queue (DarkroomViewModel+Previews.swift)
     var previewTask: Task<Void, Never>?
     var previewQueue: [UUID] = []
@@ -1638,14 +1677,7 @@ final class DarkroomViewModel {
         )
     }
 
-    /// Full-resolution develop options upgrade `fast` preview grain to full `crystal` simulation.
-    var currentDevelopOptions: RenderOptions {
-        var opts = currentPreviewOptions
-        if opts.grainMode == .fast {
-            opts.grainMode = .crystal
-        }
-        return opts
-    }
+    var currentDevelopOptions: RenderOptions { currentPreviewOptions.forDevelop }
 
     var beforeGain: Float {
         powf(2.0, exposureEV)
@@ -1709,6 +1741,7 @@ final class DarkroomViewModel {
             }
             library.engineReady()
             startLibrarySweep()
+            watchForFileChanges()
             if let warning = catalogLoadWarning {
                 errorMessage = warning
                 catalogLoadWarning = nil
@@ -1729,13 +1762,29 @@ final class DarkroomViewModel {
         activeFrameID = nil
         loadGeneration &+= 1
         pendingLoadFrameID = nil
+        loadDecodeTask?.cancel()
         isLoadingFrame = false
         clearDisplayedPhoto()
+        unloadWorker()
         showingFullRes = false
+    }
+
+    private func unloadWorker() {
+        guard let worker else { return }
+        let generation = loadGeneration
+        Task { await worker.unload(generation: generation) }
+    }
+
+    /// On the Light Table with another photo in focus the open one is only a step away from being closed: its developed picture
+    /// stays, but what another develop of it would start from is freed.
+    func releaseFullResolutionIfAway() {
+        guard let worker, let id = activeFrameID, library.tab == .lightTable, library.focusID != id, !isDeveloping else { return }
+        Task { await worker.releaseFullResolution(keepingDeveloped: true) }
     }
 
     /// Nothing to show: the photo was closed, or its file is missing or can't be read.
     private func clearDisplayedPhoto() {
+        heldCanvas = nil
         activeFullSize = (0, 0)
         activeProxySize = (0, 0)
         activeMetadata = RawImageMetadata()
@@ -1745,6 +1794,29 @@ final class DarkroomViewModel {
         microscopeTexture = nil
         microscopeMetrics = nil
         microscope3DData = nil
+    }
+
+    /// Another photo is about to load. The canvas keeps the last one, drawn as it was, for a moment: photos whose decode is
+    /// cached then replace each other without a flicker. If it takes longer, the new photo's `loadingPreview` takes over.
+    private func holdCanvas() {
+        guard displayedAfterTexture != nil, heldCanvas == nil else { return }
+        let held = HeldCanvas(transform: transform, crop: crop, beforeGain: beforeGain)
+        heldCanvas = held
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self, self.heldCanvas?.id == held.id else { return }
+            self.clearDisplayedPhoto()
+            if self.library.tab == .darkroom, self.stripRenderedFor.values.contains(where: { $0.source.frameID != self.activeFrameID }) {
+                self.clearFilmStrip()
+            }
+        }
+    }
+
+    /// The photo's saved Light Table picture, for the canvas while the photo loads. It has the film look, so it can't stand in
+    /// for Raw or Split.
+    var loadingPreview: CGImage? {
+        guard isLoadingFrame, displayedAfterTexture == nil, compareMode == .after, let activeFrameID else { return nil }
+        return thumbnails.image(activeFrameID)
     }
 
     func loadSyntheticChart() {
@@ -1764,7 +1836,8 @@ final class DarkroomViewModel {
     }
 
     func applyRawAmbientWB() {
-        guard let cct = activeMetadata.asShotKelvin else { return }
+        // While a photo loads, these may still be the last photo's.
+        guard !isLoadingFrame, let cct = activeMetadata.asShotKelvin else { return }
         suppressParameterRender = true
         illuminantPreset = .blackbodyDaylight
         useNativeWB = false
@@ -1789,11 +1862,25 @@ final class DarkroomViewModel {
         statusNotice = nil
         loadGeneration &+= 1
         pendingLoadFrameID = frameID
+        loadDecodeTask?.cancel()
         guard !isLoadingLoopActive else { return }
         isLoadingLoopActive = true
         Task {
             await runFrameLoadLoop()
         }
+    }
+
+    /// Loads the open photo again if its file isn't the one that was loaded: it was missing and is back, was located, or was
+    /// saved again by another app.
+    @discardableResult func reloadOpenPhotoIfOutdated() -> Bool {
+        guard !isLoadingFrame, let id = activeFrameID, let i = library.index(of: id), frames[i].fileRef != nil else { return false }
+        let wasOffline = frames[i].isOffline
+        if frames[i].resolveFileRefs() || frames[i].isOffline != wasOffline { scheduleCatalogSave() }
+        guard let stamp = frames[i].fileStamp, stamp != loadedStamp else { return false }
+        let wasShown = displayedAfterTexture != nil
+        selectFrame(id)
+        if wasShown { statusNotice = "The photo’s file has changed, so it was loaded again." }
+        return true
     }
 
     func selectFrame(_ frameID: UUID) {
@@ -1807,6 +1894,7 @@ final class DarkroomViewModel {
         if frames[idx].fileRef != nil, frames[idx].resolveFileRefs() {
             scheduleCatalogSave()
         }
+        if frameID != activeFrameID { holdCanvas() }
         // The outgoing frame's edit is already current (captured on every change); swap in the incoming one
         // before the load starts, which reads decodeMode / highlightMode / the render options.
         applyFrameEdit(frames[idx].edit ?? defaultFrameEdit())
@@ -1817,8 +1905,11 @@ final class DarkroomViewModel {
         resetZoom()
 
         loadGeneration &+= 1
+        loadDecodeTask?.cancel()
         if frames[idx].isOffline {
             pendingLoadFrameID = nil
+            loadedStamp = nil
+            unloadWorker()
             isLoadingFrame = false
             isDecodingRaw = false
             clearDisplayedPhoto()
@@ -1845,22 +1936,27 @@ final class DarkroomViewModel {
 
         while let frameID = pendingLoadFrameID {
             pendingLoadFrameID = nil
+            // The last photo's go before this one is decoded.
+            Task { await worker.releaseFullResolution() }
+            _ = await checkedFrame(frameID)
+            guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else { continue }
             guard let idx = frames.firstIndex(where: { $0.id == frameID }) else {
                 if activeFrameID == frameID { isLoadingFrame = false }
                 continue
             }
 
+            let stamp = frames[idx].fileStamp
             let url = frames[idx].sourceURL
             let brackets = frames[idx].bracketURLs
             let opts = currentPreviewOptions
             let mode = decodeMode
             let hlMode = highlightMode
             let gen = loadGeneration
-            let source = FrameSource(url: url, bracketURLs: brackets, decodeMode: mode, highlightMode: hlMode)
+            let source = FrameSource(url: url, bracketURLs: brackets, decodeMode: mode, highlightMode: hlMode, stamp: stamp)
             // The HDR chart (no file) is cheap to rebuild and never cached.
             let key: ProxyCacheKey? = url == nil
                 ? nil
-                : ProxyCacheKey(frameID: frameID, decodeMode: mode, highlightMode: hlMode)
+                : ProxyCacheKey(frameID: frameID, decodeMode: mode, highlightMode: hlMode, stamp: stamp)
             do {
                 var decoded: DecodedFrame?
                 var cacheHit = false
@@ -1901,10 +1997,12 @@ final class DarkroomViewModel {
                     self.frames[i].isDeveloped = false
                     self.scheduleCatalogSave()
                 }
+                self.loadedStamp = stamp
                 self.scheduleThumbnailUpdate()
                 self.activeFullSize = (payload.fullWidth, payload.fullHeight)
                 self.activeProxySize = (payload.proxyWidth, payload.proxyHeight)
                 self.activeMetadata = payload.metadata
+                self.heldCanvas = nil
                 self.displayedBeforeTexture = payload.beforeTex
                 self.displayedAfterTexture = payload.afterTex
                 self.lastMetrics = payload.metrics
@@ -1922,10 +2020,11 @@ final class DarkroomViewModel {
                 }
                 self.scheduleStripRender(delay: 0.15)
             } catch {
-                await worker.unload()
+                await worker.unload(generation: gen)
                 guard self.activeFrameID == frameID, self.pendingLoadFrameID == nil else {
                     continue
                 }
+                self.loadedStamp = stamp
                 self.isLoadingFrame = false
                 self.clearDisplayedPhoto()
                 if self.library.tab == .darkroom { self.clearFilmStrip() }
@@ -1933,6 +2032,7 @@ final class DarkroomViewModel {
                 if let i = self.frames.firstIndex(where: { $0.id == frameID }), self.frames[i].fileRef != nil {
                     if self.frames[i].resolveFileRefs() { self.scheduleCatalogSave() }
                     if self.frames[i].isOffline {
+                        self.loadedStamp = nil
                         self.errorMessage = "File not found: \(self.frames[i].sourceURL?.path ?? self.frames[i].name)"
                         continue
                     }
@@ -1946,7 +2046,13 @@ final class DarkroomViewModel {
     private func decodeForLoad(_ source: FrameSource) async throws -> DecodedFrame {
         isDecodingRaw = true
         defer { isDecodingRaw = false }
-        return try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: source.keepsFullDecodeOnOpen)
+        // A task of its own, so that choosing another photo can take it out of the decoder's queue.
+        let task = Task { [decoder] in
+            try await decoder.decode(source, proxyMaxEdge: 1400, keepFull: source.keepsFullDecodeOnOpen)
+        }
+        loadDecodeTask = task
+        defer { loadDecodeTask = nil }
+        return try await task.value
     }
 
     /// Points an offline frame at a new file location. Only the stored reference changes; photo files are never touched.
@@ -1968,6 +2074,10 @@ final class DarkroomViewModel {
         }
         panel.directoryURL = folder
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
+        relink(frameID, to: chosen)
+    }
+
+    func relink(_ frameID: UUID, to chosen: URL) {
         // Re-find the frame: the modal run may have changed the list.
         guard let i = frames.firstIndex(where: { $0.id == frameID }) else { return }
 
@@ -2356,6 +2466,7 @@ final class DarkroomViewModel {
     func developFullResolution() {
         guard canDevelop, let worker, let frameID = activeFrameID else { return }
         endCropSession(apply: true)
+        if reloadOpenPhotoIfOutdated() { return }
         let cancelFlag = AtomicCancelFlag()
         let jobToken = UUID()
         activeCancelFlag = cancelFlag
@@ -2370,10 +2481,13 @@ final class DarkroomViewModel {
         runningDevelopOptions = opts
 
         Task {
-            defer { runningDevelopOptions = nil }
+            defer {
+                runningDevelopOptions = nil
+                releaseFullResolutionIfAway()
+            }
             do {
                 try await ensureFullImage(
-                    worker: worker, frameID: frameID, options: opts,
+                    worker: worker, frameID: frameID,
                     cancelFlag: cancelFlag, restoreBanner: "Developing silver halide crystals…"
                 )
                 let payload = try await worker.developFullRes(
@@ -2430,15 +2544,17 @@ final class DarkroomViewModel {
     private func ensureFullImage(
         worker: RenderWorker,
         frameID: UUID,
-        options: RenderOptions,
         cancelFlag: AtomicCancelFlag,
         restoreBanner: String
     ) async throws {
-        guard await worker.needsFullImage(frameID: frameID, options: options) else { return }
-        guard let source = await worker.activeSource(for: frameID) else { throw FilmPipelineError.cancelled }
+        guard await worker.needsFullImage(frameID: frameID) else { return }
+        guard let frame = activeFrame, frame.id == frameID else { throw FilmPipelineError.cancelled }
+        let source = FrameSource(
+            url: frame.sourceURL, bracketURLs: frame.bracketURLs, decodeMode: decodeMode, highlightMode: highlightMode
+        )
         developBannerText = "Decoding full-resolution RAW…"
         developProgress = 0.0
-        let full = try await decoder.decodeFull(source)
+        let full = try await decoder.decodeFull(source, cancelFlag: cancelFlag)
         guard !cancelFlag.isCancelled, activeFrameID == frameID else { throw FilmPipelineError.cancelled }
         await worker.setFullImage(full, frameID: frameID)
         guard !cancelFlag.isCancelled, activeFrameID == frameID else { throw FilmPipelineError.cancelled }
@@ -2446,12 +2562,8 @@ final class DarkroomViewModel {
         developProgress = 0.0
     }
 
-    /// Whether a develop started with `options` still shows the current settings. The grain switch only concerns the preview.
-    private func isCurrentDevelop(_ options: RenderOptions) -> Bool {
-        var current = currentDevelopOptions
-        current.grainMode = options.grainMode
-        return current == options
-    }
+    /// Whether a develop started with `options` still shows the current settings.
+    private func isCurrentDevelop(_ options: RenderOptions) -> Bool { currentDevelopOptions == options }
 
     func cancelDevelop() {
         activeCancelFlag?.cancel()
@@ -2573,7 +2685,8 @@ final class DarkroomViewModel {
     /// Rendered strip thumbnails by `FilmStripItem.id`; a stale image stays until its replacement arrives.
     var stripThumbnails: [String: NSImage] = [:]
     private var stripRenderedFor: [String: (source: ProxyCacheKey, options: RenderOptions, crop: FrameCrop?)] = [:]
-    private var visibleStripItems: Set<String> = []
+    /// Per tab: on a switch SwiftUI shows the new tab's strip before it takes the old one away.
+    private var visibleStripItems: [LatentTab: Set<String>] = [:]
     private var stripRenderTask: Task<Void, Never>?
 
     /// Stocks grouped by kind (load order within a group), then recipes.
@@ -2646,13 +2759,13 @@ final class DarkroomViewModel {
         )
     }
 
-    func stripItemAppeared(_ id: String) {
-        visibleStripItems.insert(id)
+    func stripItemAppeared(_ id: String, in tab: LatentTab) {
+        visibleStripItems[tab, default: []].insert(id)
         scheduleStripRender(delay: 0.05)
     }
 
-    func stripItemDisappeared(_ id: String) {
-        visibleStripItems.remove(id)
+    func stripItemDisappeared(_ id: String, in tab: LatentTab) {
+        visibleStripItems[tab]?.remove(id)
     }
 
     /// Re-renders out-of-date visible thumbnails once edits settle. Any new edit cancels the pass and starts the wait
@@ -2696,9 +2809,11 @@ final class DarkroomViewModel {
             }
         }
         // Taken now: if the RAW settings change during the pass, its pictures don't count as rendered with the new ones.
-        let source = tableSource?.key ?? ProxyCacheKey(frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode)
+        let source = tableSource?.key ?? ProxyCacheKey(
+            frameID: frameID, decodeMode: decodeMode, highlightMode: highlightMode, stamp: loadedStamp
+        )
         let stripCrop = onTable ? library.frame(frameID)?.edit?.crop : crop
-        for item in filmStripItems where visibleStripItems.contains(item.id) {
+        for item in filmStripItems where visibleStripItems[library.tab]?.contains(item.id) == true {
             guard !Task.isCancelled, stripFrameID == frameID, (library.tab == .lightTable) == onTable else { return }
             let opts = stripOptions(for: item)
             if let done = stripRenderedFor[item.id], done.source == source, done.options == opts, done.crop == stripCrop { continue }
@@ -2784,7 +2899,7 @@ final class DarkroomViewModel {
         }
     }
 
-    /// The Grain section's switch: live preview grain on (fast) or off. The full-res develop always renders crystals.
+    /// The Grain section's switch: live preview grain on (fast) or off. Develop and Export always render crystals.
     var previewGrainEnabled: Bool {
         get { previewGrainMode != .none }
         set { previewGrainMode = newValue ? .fast : .none }
@@ -2800,48 +2915,37 @@ final class DarkroomViewModel {
         transform = ViewportTransform(zoom: 1.0, pan: .zero)
     }
 
-    func setZoom(_ factor: Float, actualPixels: Bool) {
-        guard actualPixels, let oneToOneZoom else {
-            transform = ViewportTransform(zoom: max(1.0, factor), pan: .zero)
-            return
-        }
-        let target = max(1.0, min(Self.maxZoom, oneToOneZoom * factor))
-        transform = ViewportTransform(zoom: target, pan: transform.pan)
+    /// Zooms so that one photo pixel covers `factor` screen pixels; a photo that is smaller than the canvas stays at Fit.
+    func setZoom(pixelScale factor: Float) {
+        guard let oneToOneZoom else { return }
+        transform = transform.zoomed(to: oneToOneZoom * factor, limit: maxZoom)
     }
 
-    /// Same limit as the canvas's pinch / scroll zoom.
-    static let maxZoom: Float = 12.0
+    /// Largest zoom, relative to Fit: 12, or what 200% takes. Also the limit of the canvas's pinch and scroll zoom.
+    var maxZoom: Float { max(12, 2 * (oneToOneZoom ?? 0)) }
 
-    /// Viewport zoom at which one displayed-texture pixel maps to one screen pixel; nil before anything is shown.
+    /// Zoom at which one pixel of the photo at full resolution, after its crop, covers one screen pixel. The same for the
+    /// preview and a developed picture; nil until the photo's size is known.
     private var oneToOneZoom: Float? {
-        guard let tex = displayedAfterTexture?.texture,
-              viewportSize.width > 10, viewportSize.height > 10 else { return nil }
-        let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
-        let vpW = Float(viewportSize.width) * scale
-        let vpH = Float(viewportSize.height) * scale
-        // The picture is the cropped one.
-        let size = crop?.mapping(sourceWidth: Double(tex.width), sourceHeight: Double(tex.height)).outputSize
-            ?? (width: tex.width, height: tex.height)
+        guard let size = activeFrame?.croppedSize, viewportSize.width > 10, viewportSize.height > 10 else { return nil }
+        let vpW = Float(viewportSize.width * viewportScale)
+        let vpH = Float(viewportSize.height * viewportScale)
         let fitW = min(vpW, vpH * Float(size.width) / Float(max(size.height, 1)))
         return Float(size.width) / max(fitW, 1.0)
     }
 
     /// Toolbar zoom slider position: 0 = fit, 1 = max zoom, logarithmic in between.
     var zoomSliderPosition: Double {
-        get { Double(log(max(transform.zoom, 1.0)) / log(Self.maxZoom)) }
-        set {
-            let zoom = pow(Self.maxZoom, Float(min(max(newValue, 0.0), 1.0)))
-            transform = ViewportTransform(zoom: zoom, pan: zoom <= 1.001 ? .zero : transform.pan)
-        }
+        get { min(1, Double(log(max(transform.zoom, 1.0)) / log(maxZoom))) }
+        set { transform = transform.zoomed(to: pow(maxZoom, Float(min(max(newValue, 0.0), 1.0))), limit: maxZoom) }
     }
 
     /// Toolbar − / + buttons.
     func stepZoom(in zoomIn: Bool) {
-        let zoom = min(max(transform.zoom * (zoomIn ? 1.5 : 1.0 / 1.5), 1.0), Self.maxZoom)
-        transform = ViewportTransform(zoom: zoom, pan: zoom <= 1.001 ? .zero : transform.pan)
+        transform = transform.zoomed(to: transform.zoom * (zoomIn ? 1.5 : 1.0 / 1.5), limit: maxZoom)
     }
 
-    /// "Fit", or the zoom as a percentage of the displayed image's pixels (what the 100% / 200% commands mean).
+    /// "Fit", or screen pixels per photo pixel as a percentage (what the 100% / 200% commands mean).
     var zoomLabel: String {
         if transform.zoom <= 1.001 { return "Fit" }
         guard let oneToOneZoom else { return String(format: "%.1f×", transform.zoom) }

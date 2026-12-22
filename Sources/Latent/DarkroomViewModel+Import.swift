@@ -20,6 +20,12 @@ extension RollFrame {
     var folderPath: String {
         ((fileRef?.path ?? sourceURL?.path ?? "") as NSString).deletingLastPathComponent
     }
+
+    /// Thumbnails made by older versions don't say what file they show: they count if they are newer than the photo.
+    mutating func adoptThumbnail(at url: URL) {
+        guard let key = previewKey, !key.contains("@"), let fileStamp else { return }
+        previewKey = fileStamp.isOlder(than: url) ? key + "@" + fileStamp.text : nil
+    }
 }
 
 extension DarkroomViewModel {
@@ -148,27 +154,69 @@ extension DarkroomViewModel {
         return marks
     }
 
-    /// Checks every file (following moves), reads missing capture details, tidies the copy cache and rebuilds previews.
-    func startLibrarySweep() {
-        guard worker != nil else { return }
-        sweepTask?.cancel()
-        sweepTask = Task { [weak self] in await self?.sweepLibrary() }
+    /// A disk was connected or removed: look for every photo again. On coming back to the app, only for files that changed.
+    func watchForFileChanges() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.startLibrarySweep() }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startLibrarySweep(onlyChanged: true) }
+        }
     }
 
-    private func sweepLibrary() async {
+    /// Checks every file (following moves), reads missing capture details, tidies the copy cache and rebuilds previews.
+    /// `onlyChanged`: just compares the files' dates and sizes, and sees to the photos where they differ.
+    func startLibrarySweep(onlyChanged: Bool = false) {
+        guard worker != nil else { return }
+        if onlyChanged, sweepTask != nil { return }
+        sweepTask?.cancel()
+        sweepTask = Task { [weak self] in
+            await self?.sweepLibrary(onlyChanged: onlyChanged)
+            if !Task.isCancelled { self?.sweepTask = nil }
+        }
+    }
+
+    /// The photo, with its file's date and size as they are now. Nothing is made or shown from a cache without this.
+    func checkedFrame(_ id: UUID) async -> RollFrame? {
+        guard let frame = library.frame(id), frame.fileRef != nil, !frame.isOffline else { return library.frame(id) }
+        let stamp = await Task.detached(priority: .userInitiated) { frame.stampOnDisk }.value
+        if let stamp, let i = library.index(of: id), frames[i].sourceURL == frame.sourceURL, frames[i].fileStamp != stamp {
+            frames[i].fileStamp = stamp
+        }
+        return library.frame(id)
+    }
+
+    /// Returns the photos whose file came back, changed or went missing.
+    private func checkFiles(onlyChanged: Bool) async -> [UUID] {
+        var different: [UUID] = []
         let ids = frames.filter { $0.fileRef != nil }.map(\.id)
+        let store = catalogStore
         for start in stride(from: 0, to: ids.count, by: 50) {
             let batch = ids[start..<min(start + 50, ids.count)].compactMap(library.frame)
             let checked = await Task.detached(priority: .utility) {
-                batch.map { frame in
+                batch.compactMap { frame -> (RollFrame, RollFrame, Bool)? in
+                    if onlyChanged, frame.stampOnDisk == frame.fileStamp { return nil }
                     var copy = frame
                     let changed = copy.resolveFileRefs()
-                    return (frame.fileRef, copy, changed)
+                    copy.adoptThumbnail(at: store.previewURL(for: frame.id))
+                    return (frame, copy, changed)
                 }
             }.value
-            guard !Task.isCancelled else { return }
-            for (oldRef, frame, changed) in checked {
-                guard let i = library.index(of: frame.id), frames[i].fileRef == oldRef else { continue }
+            guard !Task.isCancelled else { return different }
+            for (old, frame, changed) in checked {
+                guard let i = library.index(of: frame.id), frames[i].fileRef == old.fileRef else { continue }
+                if frames[i].fileStamp != frame.fileStamp {
+                    frames[i].fileStamp = frame.fileStamp
+                    previewFailures.remove(frame.id)
+                    different.append(frame.id)
+                }
+                if old.previewKey != frame.previewKey, frames[i].previewKey == old.previewKey {
+                    frames[i].previewKey = frame.previewKey
+                    scheduleCatalogSave()
+                }
                 if changed || frames[i].isOffline != frame.isOffline {
                     frames[i].fileRef = frame.fileRef
                     frames[i].sourceURL = frame.sourceURL
@@ -179,13 +227,27 @@ extension DarkroomViewModel {
                 }
             }
         }
-        _ = await readFiles(frames.filter { $0.capture == nil && $0.fileRef != nil && !$0.isOffline }.map(\.id))
+        return different
+    }
+
+    private func sweepLibrary(onlyChanged: Bool) async {
+        let different = await checkFiles(onlyChanged: onlyChanged)
         guard !Task.isCancelled else { return }
-        let store = gridSources
-        let known = canPrunePhotoFiles ? Set(frames.map(\.id)) : nil
-        await Task.detached(priority: .background) { store.trim(keeping: known, maxBytes: 2 << 30) }.value
-        guard !Task.isCancelled else { return }
-        if library.buildPreviewsOnImport, !previewsPaused { requestPreviews(frames.map(\.id)) }
+        if library.tab == .darkroom { reloadOpenPhotoIfOutdated() }
+        if !onlyChanged {
+            _ = await readFiles(frames.filter { $0.capture == nil && $0.fileRef != nil && !$0.isOffline }.map(\.id))
+            guard !Task.isCancelled else { return }
+            let store = gridSources
+            let known = canPrunePhotoFiles ? Set(frames.map(\.id)) : nil
+            await Task.detached(priority: .background) { store.trim(keeping: known, maxBytes: 2 << 30) }.value
+            guard !Task.isCancelled else { return }
+        }
+        guard !previewsPaused else { return }
+        if library.buildPreviewsOnImport {
+            requestPreviews(onlyChanged ? different : frames.map(\.id))
+        } else {
+            requestPreviews(library.onScreenIDs())
+        }
     }
 
     /// After one missing photo was located at `chosen`: other missing photos from the same old folder that are now next to

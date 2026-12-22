@@ -45,6 +45,16 @@ import Testing
         return try #require(model.activeFrameID)
     }
 
+    /// Every app a test starts reloads the add-ons they all share, and that rightly drops developed pictures. Repeats `body` until
+    /// no other test did that meanwhile.
+    func undisturbed(_ body: () async throws -> Void) async throws {
+        for _ in 0..<50 {
+            let revision = AddonLibrary.shared.revision
+            try await body()
+            if AddonLibrary.shared.revision == revision { return }
+        }
+    }
+
     /// The limit only ends a hang: next to the grain tests the engine can take minutes to start.
     func wait(_ what: String, seconds: Double = 600, until condition: () -> Bool) async throws {
         let end = Date().addingTimeInterval(seconds)

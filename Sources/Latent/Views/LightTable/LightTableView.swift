@@ -16,7 +16,7 @@ struct LightTableView: View {
                 VStack(spacing: 2) {
                     messages
                     if model.showFilmStrip, !library.isLoupeOpen, library.focusID != nil, !library.selection.isEmpty {
-                        FilmStripView(model: model)
+                        FilmStripView(model: model, tab: .lightTable)
                     } else {
                         Spacer().frame(height: library.isLoupeOpen ? 64 : 14)
                     }

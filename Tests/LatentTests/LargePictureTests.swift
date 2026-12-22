@@ -37,12 +37,12 @@ import Testing
     try await app.wait("the thumbnail") { model.thumbnails.exists(wideID) }
     #expect(await model.loupeImage(wideID, .detail) != nil)
 
-    try await app.open(try app.photo("next.tif", width: 60, height: 40))
+    try await app.open(try app.photo("next.tif", width: 600, height: 400))
     model.developFullResolution()
     try await app.wait("the develop") { !model.isDeveloping }
     #expect(model.errorMessage == nil)
     #expect(model.showingFullRes)
-    #expect(model.lastMetrics?.width == 60)
+    #expect(model.lastMetrics?.width == 600)
 
     // The wide photo between others on the Light Table.
     let names = ["a.tif", "wide2.tif", "z.tif"]

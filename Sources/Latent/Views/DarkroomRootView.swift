@@ -147,7 +147,7 @@ struct DarkroomRootView: View {
         .safeAreaInset(edge: .top, spacing: 0) { UnsavedNotice(model: model) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if model.effectiveShowFilmStrip {
-                FilmStripView(model: model)
+                FilmStripView(model: model, tab: .darkroom)
             }
         }
         .inspector(isPresented: inspectorPresented) {
@@ -170,31 +170,40 @@ struct DarkroomRootView: View {
         GeometryReader { geo in
             let session = model.cropSession
             let insets = canvasInsets(geo.safeAreaInsets, cropping: session != nil)
+            let held = model.heldCanvas
+            let transform = held?.transform ?? model.transform
             MetalViewportRepresentable(
                 context: model.metalContext,
                 afterTexture: model.displayedAfterTexture,
                 beforeTexture: model.displayedBeforeTexture,
                 // Crop mode shows the whole photo, turned, at fit; the zoom the user had is kept for afterwards.
-                transform: session == nil ? model.transform : ViewportTransform(),
+                transform: session == nil ? transform : ViewportTransform(),
                 compareMode: model.effectiveCompareMode,
                 splitX: model.splitX,
-                beforeGain: model.beforeGain,
-                nearestFilter: session == nil && model.transform.zoom > 4.0,
-                interactionEnabled: session == nil,
+                beforeGain: held?.beforeGain ?? model.beforeGain,
+                nearestFilter: session == nil && transform.zoom > 4.0,
+                interactionEnabled: session == nil && held == nil,
+                maxZoom: model.maxZoom,
                 insets: insets,
                 microscopeActive: model.effectiveMicroscope,
                 microscopeCenter: model.microscopeCenter,
                 microscopeFovFraction: model.microscopeFovFraction,
-                crop: session == nil ? model.crop : nil,
+                crop: session != nil ? nil : held != nil ? held?.crop : model.crop,
                 editDegrees: session?.displayedDegrees,
                 onTransformChange: { model.transform = $0 },
                 onSplitXChange: { model.splitX = $0 },
                 onMicroscopePoint: { x, y in
                     model.setMicroscopePoint(normX: x, normY: y)
                 },
-                onViewportSizeChange: { model.viewportSize = $0 }
+                onViewportSizeChange: { size, scale in
+                    model.viewportSize = size
+                    model.viewportScale = scale
+                }
             )
             .ignoresSafeArea()
+            if let preview = model.loadingPreview {
+                loadingPicture(preview, in: geo, insets: insets)
+            }
             if let session {
                 CropOverlayRepresentable(
                     session: session, editor: session.editor, mode: session.mode, horizon: session.horizon,
@@ -204,6 +213,25 @@ struct DarkroomRootView: View {
                 .ignoresSafeArea()
             }
         }
+    }
+
+    /// The saved preview where the photo will be. The canvas below is empty meanwhile.
+    private func loadingPicture(_ image: CGImage, in geo: GeometryProxy, insets: ViewportLayout.Insets) -> some View {
+        let covered = geo.safeAreaInsets
+        let frame = ViewportLayout(
+            canvasSize: CGSize(
+                width: geo.size.width + covered.leading + covered.trailing, height: geo.size.height + covered.top + covered.bottom
+            ),
+            insets: insets, imageSize: CGSize(width: image.width, height: image.height),
+            zoom: model.transform.zoom, pan: model.transform.pan
+        ).imageFrame
+        return Image(decorative: image, scale: 1)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: frame.width, height: frame.height)
+            .position(x: frame.midX, y: frame.midY)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
     }
 
     /// Covered edges plus a small margin, so the fitted photo doesn't touch the panels. Crop mode keeps more room for the handles

@@ -126,8 +126,8 @@ struct DarkroomToolbar: ToolbarContent {
 
             Menu {
                 Button("Zoom to Fit") { model.resetZoom() }
-                Button("100%") { model.setZoom(1.0, actualPixels: true) }
-                Button("200%") { model.setZoom(2.0, actualPixels: true) }
+                Button("100%") { model.setZoom(pixelScale: 1) }
+                Button("200%") { model.setZoom(pixelScale: 2) }
             } label: {
                 Text(model.zoomLabel)
                     .monospacedDigit()

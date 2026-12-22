@@ -84,18 +84,21 @@ struct DecodedFrame: Sendable { let proxy: LinearImage; let full: LinearImage?; 
 actor RawDecodeQueue {
     /// Decodes one frame. keepFull == true returns the full image too (memory: one full decode at a time).
     func decode(_ source: FrameSource, proxyMaxEdge: Int, keepFull: Bool) throws -> DecodedFrame
-    func decodeFull(_ source: FrameSource) throws -> LinearImage
+    func decodeFull(_ source: FrameSource, cancelFlag: AtomicCancelFlag) throws -> LinearImage
 }
 ```
 - Same decode calls as today's `loadFrame` (brackets → `mergeExposureBrackets`, url → `RawLoader.load`, nil → synthetic chart),
   `colorSpace: .linearDisplayP3`.
 - Serial (an actor) so at most one LibRaw decode is in memory at a time, and decoding never blocks the render worker: you can keep
   editing while the batch runs.
+- A decode whose task or develop was cancelled while it waited its turn is dropped, so photos that are only passed aren't decoded. One that has
+  started is finished.
 - The proxy-only path follows §9.
 
 ## 5. App — render worker changes
 
-- Key: `struct ProxyCacheKey: Hashable { frameID: UUID; decodeMode; highlightMode }`. Entry: `DecodedFrame` with `full` set to nil
+- Key: `struct ProxyCacheKey: Hashable { frameID: UUID; decodeMode; highlightMode; stamp }`, where `stamp` is the file's size and modification date
+  (`FileStamp`), so a file saved again by another app is decoded again. Entry: `DecodedFrame` with `full` set to nil
   (never cache full images).
 - Worker owns `proxyCache: LRUCache<ProxyCacheKey, DecodedFrame>` and `activeSource: FrameSource?`.
   `func setProxyCacheCapacity(_ n: Int)`, `func hasCachedProxy(_ key: ProxyCacheKey) -> Bool`,
@@ -108,12 +111,14 @@ actor RawDecodeQueue {
   - Build `proxySession` from the proxy, render, set `activeFrameID`, `activeSource = source`, `fullImage = decoded?.full`
     (nil on a cache hit), `fullSession = nil`, `developedCache.clear()`.
   - Payload `fullWidth/fullHeight/metadata` come from the `DecodedFrame` (cache hits must report the true full-res size).
-- `func needsFullImage(frameID: UUID, options: RenderOptions) -> Bool` — true when `activeFrameID == frameID`, `fullImage == nil`,
-  and `developedCache` has no image for these options. `func setFullImage(_ img: LinearImage, frameID: UUID)` — ignored unless
+- `func needsFullImage(frameID: UUID) -> Bool` — true when `activeFrameID == frameID` and there is neither a `fullImage` nor a
+  `fullSession` (which has its own copy, so `fullImage` is dropped once it exists). `func setFullImage(_ img: LinearImage, frameID: UUID)` — ignored unless
   still the active frame.
 - `func makeBatchThumbnail(proxy: LinearImage, options: RenderOptions, maxLongEdge: Int) throws -> Data` — builds a **temporary**
   `FilmRenderSession` for that proxy (never touches the active session/frame), renders with `renderTexture(options:)`, encodes via
   `PreviewThumbnail.jpegData` with the reused CIContext, discards the session.
+- `func unload(generation:)` when the photo is closed, and `func releaseFullResolution(keepingDeveloped:)`: everything at full resolution is
+  freed when another photo is opened. On the Light Table, with another photo in focus, only the developed picture is kept.
 - `func cacheBatchProxy(_ decoded: DecodedFrame, key: ProxyCacheKey)` — inserts a proxy-only copy.
 
 ## 6. App — view model
@@ -127,12 +132,15 @@ re-check staleness after every `await` (generation / `pendingLoadFrameID` / `act
 
 - New `var isDecodingRaw: Bool`; the "Decoding linear RAW…" overlay shows on `isDecodingRaw` instead of `isLoadingFrame`
   (`isLoadingFrame` keeps gating renders). A cache hit shows no overlay.
+- While another photo loads, the canvas keeps the last one, unchanged, for at most 0.15 s, so cached photos replace each other without a flicker. After
+  that it shows the new photo's saved Light Table preview (`loadingPreview`; only in Film view), or nothing. Crop, Develop and the microscope wait
+  for the photo.
 
 ### 6.2 Develop / Export
 
 Before calling `worker.developFullRes` / `worker.exportImage`: `if await worker.needsFullImage(frameID, options)` → show the develop
 banner as "Decoding full-resolution RAW…" (progress 0, cancel button still works — if cancelled during the decode, discard the result),
-`let full = try await decoder.decodeFull(source)`, `await worker.setFullImage(full, frameID:)`, then continue as today.
+`let full = try await decoder.decodeFull(source, cancelFlag:)`, `await worker.setFullImage(full, frameID:)`, then continue as today.
 
 ### 6.3 Settings
 

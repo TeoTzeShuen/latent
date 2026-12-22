@@ -8,7 +8,7 @@ import Testing
 @MainActor @Suite(.serialized) struct WorkSafetyTests {
     // MARK: - Helpers
 
-    /// Without grain, which takes seconds per render whatever the photo's size.
+    /// Without preview grain, which takes most of a render, whatever the photo's size.
     private func launch() async throws -> TestApp {
         let app = try await TestApp()
         app.model.previewGrainEnabled = false
@@ -133,7 +133,7 @@ import Testing
         model.showHistogram = true
         model.showFilmStrip = true
         try await app.open(try app.photo("good.tif"))
-        model.stripItemAppeared("stock:liminal_640t")
+        model.stripItemAppeared("stock:liminal_640t", in: .darkroom)
         try await app.wait("histogram and strip") { model.histogram != nil && !model.stripThumbnails.isEmpty }
 
         let bad = app.dir.appendingPathComponent("bad.dng")
@@ -228,10 +228,12 @@ import Testing
         let model = app.model
         model.previewGrainEnabled = true
         try await app.open(try app.photo("a.tif"))
-        model.startExport(to: app.dir.appendingPathComponent("a.tiff"), format: .tiff16)
-        try await waitForExport(app)
-        model.developFullResolution()
-        try await app.wait("the develop") { !model.isDeveloping }
+        try await app.undisturbed {
+            model.startExport(to: app.dir.appendingPathComponent("a.tiff"), format: .tiff16)
+            try await waitForExport(app)
+            model.developFullResolution()
+            try await app.wait("the develop") { !model.isDeveloping }
+        }
         #expect(model.showingFullRes)
         #expect(model.lastMetrics?.grainMilliseconds == 0)
         model.startExport(to: app.dir.appendingPathComponent("b.png"), format: .png16)

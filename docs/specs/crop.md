@@ -55,12 +55,14 @@ Done when you can level a tilted sea horizon with one line, crop to 65:24, expor
   back to the last valid one. The last custom ratio is remembered across launches.
 - Choosing a ratio gives the largest box of that shape centred on the current box's centre. Original goes back to the full-frame centre.
   Free keeps the box.
-- A new ratio takes the current box's orientation, portrait or landscape; typed custom numbers are used in the order given. Swap (`X`) turns it. Swap is disabled for Original, Free and 1:1.
+- A new ratio takes the current box's orientation, portrait or landscape; typed custom numbers are used in the order given. Swap (`X`) turns the box on its side and
+  keeps its size: near an edge it moves inwards, and it shrinks only if it is too large for the photo. Swapping again gives the box back. Swap is disabled for Original, Free and 1:1.
 
 **Tilt:** slider −45° to +45° in 0.1° steps and an editable number field. Positive is clockwise. ⟲ 90° and ⟳ 90° turn the photo and carry
 the crop content with it, and also turn a fixed ratio.
 - Tilting shrinks the box just enough to stay inside the photo. Tilting back restores the size it had, until the crop is applied and opened again, because the size is always worked out
   from the last box set by hand (`base` in §5), not from the previous step.
+- A number that is still being typed (ratio or angle) counts as soon as another control or the canvas is used, as a step of its own. Reset and Cancel drop it.
 
 **Finishing**
 - Done, Return or `R`: apply as one history step. Nothing is recorded if nothing changed.
@@ -146,7 +148,7 @@ public struct FrameCrop: Codable, Sendable, Equatable {
 position into texture position, applied after `imgUV` is computed. `imageSize` becomes the cropped size, so `ViewportLayout` keeps doing fit,
 pan, zoom and split without changes. Identity values must give today's output. Keep the Swift and Metal structs in the same field order and
 alignment. Below 100% the shader averages the area each screen pixel covers instead of taking one sample. In crop mode the same mapping is given the rotated photo's bounding box; positions that map outside the texture must draw the
-background, so the shader needs that check after the mapping as well. The zoom percentage (`oneToOneZoom`) must use the cropped size.
+background, so the shader needs that check after the mapping as well. The zoom percentage (`oneToOneZoom`) uses the cropped size of the full-resolution photo.
 Applying a crop resets zoom to fit.
 
 **Files and thumbnails.** One new compute pass, `FilmPipeline.cropped(_ texture:, crop:) -> MTLTexture`, in a new `Shaders/CropResample.metal`:

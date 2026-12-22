@@ -275,6 +275,10 @@ public final class AddonLibrary: @unchecked Sendable {
     private var recipesByID: [String: LoadedRecipe] = [:]
     private var orderedRecipeIDs: [String] = []
     private var warnings: [AddonLoadWarning] = []
+    /// Parsed LUT files by path, so that a reload only reads the ones that are new or have changed.
+    private var parsedLUTs: [String: (stamp: FileStamp, lut: CubeLUT)] = [:]
+    /// How many LUT files reloads have read.
+    private(set) var lutFilesRead = 0
 
     public init(userAddonsRoot: URL? = nil) {
         self.rootURL = userAddonsRoot ?? Self.defaultUserAddonsRoot()
@@ -399,7 +403,7 @@ public final class AddonLibrary: @unchecked Sendable {
     // MARK: - Discovery & Reload
 
     public func reload() {
-        let root = lock.withLock { rootURL }
+        let (root, knownLUTs) = lock.withLock { (rootURL, parsedLUTs) }
         let fm = FileManager.default
         let decoder = JSONDecoder()
 
@@ -409,6 +413,8 @@ public final class AddonLibrary: @unchecked Sendable {
         var paperOrder: [String] = []
         var newLUTs: [String: LoadedLUT] = [:]
         var lutOrder: [String] = []
+        var newParsedLUTs: [String: (stamp: FileStamp, lut: CubeLUT)] = [:]
+        var read = 0
         var newRecipes: [String: LoadedRecipe] = [:]
         var recipeOrder: [String] = []
         var newWarnings: [AddonLoadWarning] = []
@@ -498,7 +504,16 @@ public final class AddonLibrary: @unchecked Sendable {
         let userLUTsDir = root.appendingPathComponent("LUTs", isDirectory: true)
         for url in listFiles(in: userLUTsDir, extensions: ["cube"], fm: fm) {
             do {
-                let lut = try CubeLUT.load(from: url)
+                let stamp = FileStamp([url])
+                let known = knownLUTs[url.path]
+                let lut: CubeLUT
+                if let known, known.stamp == stamp {
+                    lut = known.lut
+                } else {
+                    read += 1
+                    lut = try CubeLUT.load(from: url)
+                }
+                if let stamp { newParsedLUTs[url.path] = (stamp, lut) }
                 if let other = newLUTs[lut.id]?.source.fileURL {
                     newWarnings.append(Self.sameIDWarning(lut.id, url, other, .lut))
                 }
@@ -537,6 +552,8 @@ public final class AddonLibrary: @unchecked Sendable {
             orderedPaperIDs = paperOrder
             lutsByID = newLUTs
             orderedLUTIDs = lutOrder
+            parsedLUTs = newParsedLUTs
+            lutFilesRead += read
             recipesByID = newRecipes
             orderedRecipeIDs = recipeOrder
             warnings = newWarnings

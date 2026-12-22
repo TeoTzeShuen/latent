@@ -280,13 +280,13 @@ struct LatentApp: App {
                 .disabled(model.isCropping)
 
                 Button("Zoom 100%") {
-                    model.setZoom(1.0, actualPixels: true)
+                    model.setZoom(pixelScale: 1)
                 }
                 .keyboardShortcut("1", modifiers: .command)
                 .disabled(model.isCropping)
 
                 Button("Zoom 200%") {
-                    model.setZoom(2.0, actualPixels: true)
+                    model.setZoom(pixelScale: 2)
                 }
                 .keyboardShortcut("2", modifiers: .command)
                 .disabled(model.isCropping)

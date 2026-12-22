@@ -436,21 +436,22 @@ struct InspectorSidebar: View {
 
             let exifShutterLabel: String = {
                 guard let s = model.activeMetadata.shutterSeconds, s > 0 else { return "from EXIF" }
-                if s >= 0.5 { return String(format: "%.1f s from EXIF", s) }
-                return String(format: "1/%d s from EXIF", max(1, Int((1.0 / s).rounded())))
+                return "\(ShutterTime.text(s)) from EXIF"
             }()
             InspectorToggleRow(label: "Reciprocity: \(exifShutterLabel)", isOn: $model.useAutoShutter)
 
             if !model.useAutoShutter {
                 SliderRow(
                     label: "Shutter Time",
-                    valueText: model.manualShutterSeconds < 1.0
-                        ? String(format: "%.2f s", model.manualShutterSeconds)
-                        : String(format: "%.0f s", model.manualShutterSeconds),
-                    value: $model.manualShutterSeconds,
-                    range: 0.5...120.0,
-                    step: 0.5,
-                    defaultValue: 1.0
+                    valueText: ShutterTime.text(model.manualShutterSeconds),
+                    // A saved time between two steps, or beyond the ends, stays until the slider is moved.
+                    value: Binding(
+                        get: { Float(ShutterTime.nearestStep(to: model.manualShutterSeconds)) },
+                        set: { model.manualShutterSeconds = ShutterTime.steps[Int($0)] }
+                    ),
+                    range: 0...Float(ShutterTime.steps.count - 1),
+                    step: 1,
+                    defaultValue: Float(ShutterTime.nearestStep(to: 1))
                 )
             }
         }
@@ -496,7 +497,7 @@ struct InspectorSidebar: View {
                 }
             }
         }
-        .help("The switch turns preview grain on or off; Develop always renders crystals")
+        .help("The switch turns preview grain on or off; Develop and Export always render crystals")
     }
 
     // MARK: Footer

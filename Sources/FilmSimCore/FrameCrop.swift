@@ -342,15 +342,17 @@ public struct FrameCrop: Codable, Sendable, Equatable {
         return result
     }
 
-    /// Landscape to portrait or back (a fixed ratio only): the largest box of the swapped shape about the same centre.
+    /// Landscape to portrait or back (a fixed ratio only): the same box on its side. Where that sticks out of the photo it moves
+    /// inwards; it only shrinks if it is too large for the photo.
     public func swappingOrientation(sourceWidth: Double, sourceHeight: Double) -> FrameCrop {
         guard case let .fixed(a, b) = ratio else { return self }
         let current = resolvedRect(sourceWidth: sourceWidth, sourceHeight: sourceHeight)
         var result = self
         result.ratio = .fixed(b, a)
-        result.rect = largestRect(
-            aspect: b / a, aroundX: current.centerX, aroundY: current.centerY,
-            sourceWidth: sourceWidth, sourceHeight: sourceHeight
+        var box = Rect(centerX: 0.5, centerY: 0.5, width: current.height, height: current.width)
+        box = shrunk(box, sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+        result.rect = moved(
+            box, toCenterX: current.centerX, y: current.centerY, sourceWidth: sourceWidth, sourceHeight: sourceHeight
         )
         return result
     }

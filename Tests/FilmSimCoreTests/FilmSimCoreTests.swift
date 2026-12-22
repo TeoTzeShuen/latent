@@ -994,6 +994,49 @@ import Testing
     }
 }
 
+/// REVIEW.md M31: data lines are read in a faster way, which must give the same numbers and line numbers.
+@Test func cubeLUTParserReadsEveryWayOfWritingANumber() throws {
+    let rows = ["0 0 0", "\t1.5e-3  +.25\t-7 ", "0.1 0.2 0.3 # note", "  0.30000001 1E2 5.", "\u{A0}0.5 0.5 0.5", "1 1 1", "0.123456789 0 1", "9 8 7"]
+    for newline in ["\n", "\r\n", "\r"] {
+        let lut = try CubeLUT.parse((["# comment", "LUT_3D_SIZE 2", ""] + rows).joined(separator: newline), id: "x")
+        #expect(lut.entries[1] == SIMD4<Float>(1.5e-3, 0.25, -7, 1))
+        #expect(lut.entries[2] == SIMD4<Float>(0.1, 0.2, 0.3, 1))
+        #expect(lut.entries[3] == SIMD4<Float>(0.30000001, 100, 5, 1))
+        #expect(lut.entries[4] == SIMD4<Float>(0.5, 0.5, 0.5, 1))
+        #expect(lut.entries[6].x == Float("0.123456789"))
+    }
+    for (bad, text) in [("0 nan 0", "0 nan 0"), ("0 0", "0 0"), ("0 1,5 0", "0 1,5 0"), ("0 1e99 0", "0 1e99 0")] {
+        #expect { _ = try CubeLUT.parse("LUT_3D_SIZE 2\r\n0 0 0\r\n\(bad)\r\n1 1 1", id: "x") } throws: { error in
+            guard case let CubeLUTError.invalidEntry(line, shown) = error else { return false }
+            return line == 3 && shown == text
+        }
+    }
+}
+
+@Test func reloadingAddonsReadsOnlyNewAndChangedLUTs() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("latent-lut-cache-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let library = AddonLibrary(userAddonsRoot: root)
+    try library.ensureDirectoriesExist()
+    let a = library.lutsDirectory.appendingPathComponent("a.cube")
+    let b = library.lutsDirectory.appendingPathComponent("b.cube")
+    try makeCubeText(title: "A", size: 2) { r, g, b in (r, g, b) }.write(to: a, atomically: true, encoding: .utf8)
+    library.reload()
+    #expect(library.lutFilesRead == 1)
+    library.reload()
+    #expect(library.lutFilesRead == 1)
+    try makeCubeText(title: "B", size: 2) { r, g, b in (b, g, r) }.write(to: b, atomically: true, encoding: .utf8)
+    library.reload()
+    #expect(library.lutFilesRead == 2)
+    try makeCubeText(title: "A2", size: 2) { r, g, b in (g, g, g) }.write(to: a, atomically: true, encoding: .utf8)
+    library.reload()
+    #expect(library.lutFilesRead == 3)
+    #expect(library.loadedLUTs.map(\.lut.title) == ["A2", "B"])
+    try library.removeUserAddon(at: b)
+    #expect(library.lutFilesRead == 3)
+    #expect(library.availableLUTIDs == ["a"])
+}
+
 @Test func addonLibraryImportsValidatesAndRendersCustomStockPaperLUTAndRecipe() throws {
     let fm = FileManager.default
     let tempRoot = fm.temporaryDirectory.appendingPathComponent("latent-addon-test-\(UUID().uuidString)", isDirectory: true)

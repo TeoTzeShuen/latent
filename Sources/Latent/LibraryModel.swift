@@ -185,6 +185,7 @@ final class LibraryModel {
         focusID = id
         if tab == .lightTable {
             isZoomed = false
+            model.releaseFullResolutionIfAway()
             model.scheduleStripRender(delay: 0.15)
         }
     }
@@ -218,11 +219,14 @@ final class LibraryModel {
             tab = new
             if let id = focusID, id != model.activeFrameID {
                 model.selectFrame(id)
+            } else {
+                model.reloadOpenPhotoIfOutdated()
             }
         } else {
             model.commitPendingHistory()
             tab = new
             if let id = model.activeFrameID, ids.contains(id) { select([id], focus: id) }
+            model.releaseFullResolutionIfAway()
         }
         UserDefaults.standard.set(new.rawValue, forKey: "tab")
         model.scheduleStripRender(delay: 0.05)
@@ -237,7 +241,7 @@ final class LibraryModel {
             tab = .darkroom
             UserDefaults.standard.set(tab.rawValue, forKey: "tab")
         }
-        if id != model.activeFrameID { model.selectFrame(id) }
+        if id != model.activeFrameID { model.selectFrame(id) } else { model.reloadOpenPhotoIfOutdated() }
         model.scheduleStripRender(delay: 0.05)
     }
 
@@ -456,7 +460,7 @@ final class LibraryModel {
 
     /// Applies `change` to each photo as one step of its history, and as one undo step here.
     private func setLooks(_ label: String, _ change: (CatalogFrameEdit) -> CatalogFrameEdit) {
-        let ids = tab == .lightTable && isLoupeOpen && loupeIDs.count > 1 ? selectedIDs : targets
+        let ids = targets
         var before: [UUID: Look] = [:]
         var after: [UUID: Look] = [:]
         if let active = model.activeFrameID, ids.contains(active) { model.releaseActiveFrame() }

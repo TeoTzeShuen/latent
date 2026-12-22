@@ -12,6 +12,11 @@ public struct CropEditor: Equatable, Sendable {
         public var base: FrameCrop.Rect?
     }
 
+    private struct Swap: Equatable {
+        let before: Snapshot
+        let after: Snapshot
+    }
+
     public let sourceWidth: Double
     public let sourceHeight: Double
     /// The crop as stored when the session began (nil = none), to tell whether anything changed.
@@ -24,6 +29,8 @@ public struct CropEditor: Equatable, Sendable {
     public private(set) var redoSteps: [Snapshot] = []
     private var stepOpen = false
     private var gestureStart: Snapshot?
+    /// The crop before and after the last swap: swapping again without another change goes back to exactly the box it was.
+    private var lastSwap: Swap?
 
     public init(entry: FrameCrop?, sourceWidth: Double, sourceHeight: Double) {
         self.sourceWidth = max(sourceWidth, 1)
@@ -137,8 +144,15 @@ public struct CropEditor: Equatable, Sendable {
     public mutating func swapOrientation() {
         guard canSwapOrientation else { return }
         step { editor in
-            editor.crop = editor.crop.swappingOrientation(sourceWidth: editor.sourceWidth, sourceHeight: editor.sourceHeight)
-            editor.base = editor.crop.rect
+            let before = Snapshot(crop: editor.crop, base: editor.base)
+            if let last = editor.lastSwap, last.after == before {
+                editor.crop = last.before.crop
+                editor.base = last.before.base
+            } else {
+                editor.crop = editor.crop.swappingOrientation(sourceWidth: editor.sourceWidth, sourceHeight: editor.sourceHeight)
+                editor.base = editor.crop.rect
+            }
+            editor.lastSwap = Swap(before: before, after: Snapshot(crop: editor.crop, base: editor.base))
         }
     }
 
