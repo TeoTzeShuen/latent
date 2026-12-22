@@ -4,7 +4,8 @@ import Foundation
 /// the RAW again.
 public struct GridSource: Sendable {
     public static let maxLongEdge = 640
-    private static let magic = Data("LTGS1".utf8)
+    /// The digit goes up when RAW decoding changes, so that copies made by the old decoder aren't used.
+    private static let magic = Data("LTGS2".utf8)
 
     private struct Header: Codable {
         var width: Int

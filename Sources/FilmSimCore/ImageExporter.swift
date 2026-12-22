@@ -97,7 +97,6 @@ public enum ImageExporter {
 
     private static func makeUInt16DisplayCGImage(_ image: LinearImage) throws -> CGImage {
         let width = image.width
-        let useRec2020OETF = (image.colorSpace == .linearRec2020)
         let bytesPerRow = width * 4 * MemoryLayout<UInt16>.size
         // Encode straight into the buffer handed to CoreGraphics (no intermediate [UInt16] copy), one row per task.
         var data = Data(count: bytesPerRow * image.height)
@@ -109,15 +108,9 @@ public enum ImageExporter {
                 DispatchQueue.concurrentPerform(iterations: image.height) { y in
                     let rowStart = y * width * 4
                     for base in stride(from: rowStart, to: rowStart + width * 4, by: 4) {
-                        if useRec2020OETF {
-                            dst[base] = toUInt16(bt2020OETF(src[base]))
-                            dst[base + 1] = toUInt16(bt2020OETF(src[base + 1]))
-                            dst[base + 2] = toUInt16(bt2020OETF(src[base + 2]))
-                        } else {
-                            dst[base] = toUInt16(srgbOETF(src[base]))
-                            dst[base + 1] = toUInt16(srgbOETF(src[base + 1]))
-                            dst[base + 2] = toUInt16(srgbOETF(src[base + 2]))
-                        }
+                        dst[base] = toUInt16(srgbOETF(src[base]))
+                        dst[base + 1] = toUInt16(srgbOETF(src[base + 1]))
+                        dst[base + 2] = toUInt16(srgbOETF(src[base + 2]))
                         dst[base + 3] = 65535
                     }
                 }
@@ -165,18 +158,6 @@ public enum ImageExporter {
             return 12.92 * x
         }
         return 1.055 * powf(x, 1.0 / 2.4) - 0.055
-    }
-
-    /// Exact ITU-R BT.2020 high-precision OETF.
-    @inline(__always)
-    static func bt2020OETF(_ linear: Float) -> Float {
-        let x = clamp01(linear)
-        let beta: Float = 0.018053968510807
-        if x < beta {
-            return 4.5 * x
-        }
-        let alpha: Float = 1.09929682680944
-        return alpha * powf(x, 0.45) - (alpha - 1.0)
     }
 
     @inline(__always)

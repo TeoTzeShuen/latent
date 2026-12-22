@@ -14,11 +14,12 @@ Even an ideal, noise-free digital RAW file only records three broadband sensor c
 
 ## 2. Digital RAW Highlight Clipping vs. Film Overexposure Headroom
 
-Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and `filmsim-cli` decodes with hard highlight clipping by default (`--highlights clip`). The app defaults to Reconstruct, which recovers part of that range.
+Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ stops of usable shoulder above 18% middle gray. Standard single-exposure digital RAWs typically clip 2.5–3.5 stops above middle gray, and only part of that range can be recovered. The app and `filmsim-cli` both do so by default, with `--highlights reconstruct`; `--highlights clip` cuts highlights off at sensor white.
 
 - **More headroom from one RAW:** `--highlights unclip|blend|reconstruct` use LibRaw's highlight modes, and `--highlights gpu-bayer` runs Latent's GPU Bayer highlight reconstruction. Reconstructed highlights are estimates, not measured scene radiance.
 - **Real headroom:** Merge an exposure bracket with `filmsim-cli merge <bracket1> <bracket2> … -o merged.tiff`, or feed an unclipped float EXR/TIFF. With true HDR input, the shoulder roll-off and halation bloom behave like real film.
 - With clipped single-frame input, bright specular sources (sun, bare bulbs, headlights) arrive clipped, so roll-off and halation are weaker than on real film.
+- **DNG BaselineExposure is ignored:** This tag asks the RAW converter to brighten or darken the photo by a fixed amount (an iPhone DNG we tested carries −0.77 EV). Latent exposes the film from the sensor values alone, so such a file can look brighter or darker than in other RAW converters. Correct it with **Exposure** or `--ev`.
 
 ## 3. Camera White Balance Pre-Neutralization
 

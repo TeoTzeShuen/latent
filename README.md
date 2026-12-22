@@ -129,11 +129,11 @@ Run `swift run filmsim-cli --help` for the full list.
 | `--readout scanner\|print2383\|print_ra4\|lut:<id>\|negative` | Scan the negative, print it optically, apply a `.cube` LUT, or view the raw negative |
 | `--scanner status_m\|apd\|adx16\|gaussian` | Virtual scanner spectral response |
 | `--decode-wb camera\|auto\|ambient` | RAW white balance; `ambient` keeps the real light color for the film to react to |
-| `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode (default: `clip`; the app defaults to `reconstruct`) |
+| `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode (default: `reconstruct`, like the app) |
 | `--wb`, `--duv`, `--illuminant`, `--filter` | Scene light (Kelvin, tint, measured CIE lamp SPDs) and on-lens conversion filters |
 | `--halation-model fresnel_fft\|gaussian`, `--chief-ray-tilt` | Halation PSF model |
 | `--shutter`, `--push-pull` | Reciprocity failure (auto from EXIF) and push/pull development |
-| `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation |
+| `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation (default: `fast`; the app develops and exports with `crystal`) |
 | `--gauge half\|35mm\|120\|4x5` | Physical film format for optics and grain scaling |
 | `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format |
 | `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags |

@@ -36,7 +36,8 @@ public enum WorkingColorSpace: String, Sendable, CaseIterable {
         case .linearDisplayP3:
             name = CGColorSpace.displayP3
         case .linearRec2020:
-            name = CGColorSpace.itur_2020
+            // Not `itur_2020`: macOS decodes that one with a plain gamma of about 2.4, not with the BT.2020 camera curve.
+            name = CGColorSpace.itur_2020_sRGBGamma
         }
         return CGColorSpace(name: name)!
     }

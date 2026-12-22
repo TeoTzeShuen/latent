@@ -152,8 +152,9 @@ private struct SpectralExposeUniforms {
     var isBW: UInt32
     var lutRes: UInt32
     var exposureGain: Float
-    var pad1: UInt32 = 0
+    var useHalation: UInt32
     var halfSensSum: SIMD4<Float>
+    var halfBaseSum: SIMD4<Float>
 }
 
 private struct BlurUniforms {
@@ -164,7 +165,6 @@ private struct BlurUniforms {
 }
 
 private struct CombineOpticsUniforms {
-    var halationStrength: SIMD4<Float>
     var bounceWeights: SIMD4<Float>
     var invHaloGridSize: SIMD4<Float>
     var mtfCoreWeights: SIMD4<Float>
@@ -180,7 +180,7 @@ private struct FFTUniforms {
     var log2W: UInt32
     var log2H: UInt32
     var padR: UInt32
-    var pad0: UInt32 = 0
+    var pair: UInt32 = 0
     var maxRadiusPx: Float
     var psfNorm: Float
     var pad1: Float = 0
@@ -1499,30 +1499,43 @@ public final class FilmPipeline: @unchecked Sendable {
             }
         }
 
+        let pxPerMm = FilmPipeline.pxPerMm(width: w, height: h, gauge: options.gauge)
+        let haloBaseSigmaQPx = (stock.optics.halationRadiusMm * pxPerMm) * 0.25
+        let haloStr = SIMD3<Float>(
+            stock.optics.halationStrength[0] * options.halationScale,
+            stock.optics.halationStrength[1] * options.halationScale,
+            stock.optics.halationStrength[2] * options.halationScale
+        )
+        let useHalation = (max(haloStr.x, max(haloStr.y, haloStr.z)) > 1e-4) && (haloBaseSigmaQPx > 0.25)
+
+        // Light that gets through the emulsion to the base (Carey Lea yellow filter included) and back into each layer,
+        // weighted by that layer's own sensitivity. A neutral at the film's balance reflects `haloStr` times its exposure.
         let baseTrans = Spectral.baseTransmittanceSpectrum(kind: stock.kind)
+        var baseGain = SIMD4<Float>.zero
         var calGain = SIMD4<Float>(repeating: 1.0)
         for ch in 0..<3 {
             var neutralIntegral: Float = 0.0
+            var neutralBaseIntegral: Float = 0.0
             for i in 0..<Spectral.bandCount {
-                neutralIntegral += 0.18 * balIlluminant[i] * stock.sensitivity[ch][i]
+                let neutral = 0.18 * balIlluminant[i] * stock.sensitivity[ch][i]
+                neutralIntegral += neutral
+                neutralBaseIntegral += neutral * baseTrans[i]
             }
             calGain[ch] = 1.0 / max(neutralIntegral, 1e-10)
+            baseGain[ch] = useHalation ? haloStr[ch] * neutralIntegral / max(neutralBaseIntegral, 1e-10) : 0.0
         }
-        var neutralBaseIntegral: Float = 0.0
-        for i in 0..<Spectral.bandCount {
-            neutralBaseIntegral += 0.18 * balIlluminant[i] * baseTrans[i]
-        }
-        calGain.w = 1.0 / max(neutralBaseIntegral, 1e-10)
 
         var sensWeighted = [SIMD4<Float>](repeating: .zero, count: Spectral.bandCount)
+        var baseWeighted = sensWeighted
         for i in 0..<Spectral.bandCount {
             let l = sceneIlluminant[i]
             sensWeighted[i] = SIMD4<Float>(
                 l * stock.sensitivity[0][i],
                 l * stock.sensitivity[1][i],
                 l * stock.sensitivity[2][i],
-                l * baseTrans[i]
+                0.0
             )
+            baseWeighted[i] = sensWeighted[i] * baseTrans[i] * baseGain
         }
 
         let inTex = inputTex
@@ -1531,19 +1544,11 @@ public final class FilmPipeline: @unchecked Sendable {
         let scratchTexB = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let expOpticsTex = try makeTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
 
-        let pxPerMm = FilmPipeline.pxPerMm(width: w, height: h, gauge: options.gauge)
         let mtfCoreSigmaPx = stock.optics.resolvedCoreSigmaMm * pxPerMm
         let mtfFlareSigmaPx = stock.optics.resolvedFlareSigmaMm * pxPerMm
         let mtfFlareW = stock.optics.resolvedFlareWeight
         let useFlare = (max(mtfFlareW.x, max(mtfFlareW.y, mtfFlareW.z)) > 1e-4)
             && (max(mtfFlareSigmaPx.x, max(mtfFlareSigmaPx.y, mtfFlareSigmaPx.z)) > 0.25)
-        let haloBaseSigmaQPx = (stock.optics.halationRadiusMm * pxPerMm) * 0.25
-        let haloStr = SIMD3<Float>(
-            stock.optics.halationStrength[0] * options.halationScale,
-            stock.optics.halationStrength[1] * options.halationScale,
-            stock.optics.halationStrength[2] * options.halationScale
-        )
-        let useHalation = (max(haloStr.x, max(haloStr.y, haloStr.z)) > 1e-4) && (haloBaseSigmaQPx > 0.25)
         let toRec2020 = Spectral.workingToRec2020Matrix(colorSpace)
 
         guard let cmdBuf = context.commandQueue.makeCommandBuffer(),
@@ -1560,15 +1565,23 @@ public final class FilmPipeline: @unchecked Sendable {
             isBW: isBW,
             lutRes: UInt32(SpectralTables.rgb2SpecResolution),
             exposureGain: powf(2.0, options.exposureEV),
-            halfSensSum: 0.5 * sensWeighted.reduce(SIMD4<Float>.zero, +)
+            useHalation: useHalation ? 1 : 0,
+            halfSensSum: 0.5 * sensWeighted.reduce(SIMD4<Float>.zero, +),
+            halfBaseSum: 0.5 * baseWeighted.reduce(SIMD4<Float>.zero, +)
         )
         enc.setComputePipelineState(spectralExposePSO)
         enc.setTexture(inTex, index: 0)
         enc.setTexture(expRawTex, index: 1)
         enc.setTexture(rgb2specTex, index: 2)
+        // The base light only has to last until it is downsampled below, before expOpticsTex gets its own content.
+        let baseLightTex = expOpticsTex
+        enc.setTexture(baseLightTex, index: 3)
         enc.setBytes(&expU, length: MemoryLayout<SpectralExposeUniforms>.stride, index: 0)
         sensWeighted.withUnsafeBytes { ptr in
             enc.setBytes(ptr.baseAddress!, length: ptr.count, index: 1)
+        }
+        baseWeighted.withUnsafeBytes { ptr in
+            enc.setBytes(ptr.baseAddress!, length: ptr.count, index: 2)
         }
         dispatch2D(encoder: enc, pso: spectralExposePSO, width: w, height: h)
 
@@ -1610,7 +1623,9 @@ public final class FilmPipeline: @unchecked Sendable {
             if options.halationModel == .fresnelFFT {
                 let (fftOut, invGrid) = try encodeFresnelFFTHalation(
                     encoder: enc,
-                    expRawTex: expRawTex,
+                    baseLightTex: baseLightTex,
+                    // One transform carries red and green (or the single B&W layer), a second one blue.
+                    pairs: isBW == 0 && haloStr.z > 1e-6 ? 2 : 1,
                     width: w,
                     height: h,
                     radiusMm: stock.optics.halationRadiusMm,
@@ -1621,7 +1636,7 @@ public final class FilmPipeline: @unchecked Sendable {
                 invHaloGridSize = SIMD4<Float>(invGrid.x, invGrid.y, 0.0, 0.0)
                 bounceWeightsVec = SIMD4<Float>(1.0, 0.0, 0.0, 1.0)
             } else {
-                var curTex = expRawTex
+                var curTex = baseLightTex
                 var curW = w
                 var curH = h
                 var haloScale: Float = 1.0
@@ -1685,7 +1700,6 @@ public final class FilmPipeline: @unchecked Sendable {
             chiefRayVec = .zero
         }
         var combU = CombineOpticsUniforms(
-            halationStrength: SIMD4<Float>(haloStr.x, haloStr.y, haloStr.z, 0.0),
             bounceWeights: bounceWeightsVec,
             invHaloGridSize: SIMD4<Float>(invHaloGridSize.x, invHaloGridSize.y, invFlareGrid.x, invFlareGrid.y),
             mtfCoreWeights: SIMD4<Float>(coreW.x, coreW.y, coreW.z, useFlare ? 1.0 : 0.0),
@@ -2130,11 +2144,12 @@ public final class FilmPipeline: @unchecked Sendable {
         return v
     }
 
-    /// Convolves `expRawTex.a` (spectral base irradiance) with the exact 2D Fresnel-TIR halation PSF
+    /// Convolves the per-layer base light (`spectral_expose`) with the exact 2D Fresnel-TIR halation PSF
     /// at quarter-res (or 8x if needed to stay within 2048-pt threadgroup SRAM) via 3-pass pure Metal FFT.
     private func encodeFresnelFFTHalation(
         encoder: MTLComputeCommandEncoder,
-        expRawTex: MTLTexture,
+        baseLightTex: MTLTexture,
+        pairs: Int,
         width: Int,
         height: Int,
         radiusMm: Float,
@@ -2146,7 +2161,7 @@ public final class FilmPipeline: @unchecked Sendable {
         var curH = max(1, (height + 3) / 4)
         var curTex = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         encoder.setComputePipelineState(downsample4xPSO)
-        encoder.setTexture(expRawTex, index: 0)
+        encoder.setTexture(baseLightTex, index: 0)
         encoder.setTexture(curTex, index: 1)
         dispatch2D(encoder: encoder, pso: downsample4xPSO, width: curW, height: curH)
 
@@ -2234,28 +2249,32 @@ public final class FilmPipeline: @unchecked Sendable {
             }
         }
 
-        guard let imgBuf = context.device.makeBuffer(length: complexBytes, options: .storageModePrivate) else {
+        guard let imgBuf = context.device.makeBuffer(length: complexBytes * pairs, options: .storageModePrivate) else {
             throw FilmPipelineError.bufferAllocationFailed
         }
         let haloOut = try makeTexture(width: curW, height: curH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storage: .private)
         let tgRow = min(256, max(1, fftW / 2))
         let tgCol = min(256, max(1, fftH / 2))
 
-        // Pass 1: Image rows forward FFT
-        encoder.setComputePipelineState(fftImgRowsFwdPSO)
-        encoder.setTexture(curTex, index: 0)
-        encoder.setBuffer(imgBuf, offset: 0, index: 0)
-        encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
-        encoder.dispatchThreadgroups(MTLSize(width: fftH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
+        for pair in 0..<pairs {
+            // Pass 1: Image rows forward FFT
+            fftU.pair = UInt32(pair)
+            encoder.setComputePipelineState(fftImgRowsFwdPSO)
+            encoder.setTexture(curTex, index: 0)
+            encoder.setBuffer(imgBuf, offset: pair * complexBytes, index: 0)
+            encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 1)
+            encoder.dispatchThreadgroups(MTLSize(width: fftH, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgRow, height: 1, depth: 1))
 
-        // Pass 2: Fused columns forward FFT -> complex multiply by PSF -> columns inverse FFT
-        encoder.setComputePipelineState(fftImgColsConvPSO)
-        encoder.setBuffer(imgBuf, offset: 0, index: 0)
-        encoder.setBuffer(psfBuf!, offset: 0, index: 1)
-        encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 2)
-        encoder.dispatchThreadgroups(MTLSize(width: fftW, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgCol, height: 1, depth: 1))
+            // Pass 2: Fused columns forward FFT -> complex multiply by PSF -> columns inverse FFT
+            encoder.setComputePipelineState(fftImgColsConvPSO)
+            encoder.setBuffer(imgBuf, offset: pair * complexBytes, index: 0)
+            encoder.setBuffer(psfBuf!, offset: 0, index: 1)
+            encoder.setBytes(&fftU, length: MemoryLayout<FFTUniforms>.stride, index: 2)
+            encoder.dispatchThreadgroups(MTLSize(width: fftW, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgCol, height: 1, depth: 1))
+        }
 
-        // Pass 3: Image rows inverse FFT -> haloOut.a
+        // Pass 3: Image rows inverse FFT -> haloOut.rgb
+        fftU.pair = UInt32(pairs)
         encoder.setComputePipelineState(fftImgRowsInvPSO)
         encoder.setBuffer(imgBuf, offset: 0, index: 0)
         encoder.setTexture(haloOut, index: 0)

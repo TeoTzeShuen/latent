@@ -36,9 +36,9 @@ Because all silver-halide crystals are intrinsically sensitive to blue and ultra
 
 Film negative stocks preserve 5 to 7+ stops of highlight roll-off above 18% middle gray, whereas a single digital RAW frame typically clips 2.5 to 3.5 stops above middle gray. [`RawLoader.swift`](Sources/FilmSimCore/RawLoader.swift) decodes camera RAWs strictly linearly (gamma 1.0, auto-brightening disabled) and offers three ways to feed more physical headroom into the film shoulder:
 
-- Standard LibRaw unclip/blend/reconstruct modes (`--highlights unclip|blend|reconstruct`), rescaled by `max(pre_mul) / min(pre_mul)` so midtones stay anchored while linear values extend above 1.0.
+- Standard LibRaw unclip/blend/reconstruct modes (`--highlights unclip|blend|reconstruct`), rescaled by `max(pre_mul) / min(pre_mul)` so midtones stay anchored while linear values extend above 1.0. One-channel (monochrome) RAWs always decode with Clip, since there is no second channel to recover from.
 - A pure-Metal GPU Bayer highlight reconstructor (`--highlights gpu-bayer` in [`BayerHDR.metal`](Sources/FilmSimCore/Shaders/BayerHDR.metal)) that runs a 5×5 Malvar–He–Cutler (2004) gradient-corrected demosaic, spreads valid unclipped chromaticity ratios at 4× downsampling, recovers 1- and 2-channel clipped highlights in opponent-ratio space, and fills 3-channel clipped specular cores with a smooth guided dome.
-- Multi-frame exposure bracket merging (`filmsim-cli merge`) and native float32 OpenEXR / TIFF input for unclipped scene radiance.
+- Multi-frame exposure bracket merging (`filmsim-cli merge`), which finds clipped pixels in the sensor data and gives every frame the white balance of the middle exposure, and native float32 OpenEXR / TIFF input for unclipped scene radiance.
 
 By default (`--decode-wb camera`), LibRaw neutralizes camera white balance. Switching to `--decode-wb ambient` preserves the original ambient light chromaticity using the camera's daylight calibration multipliers, so a tungsten-balanced stock (3200 K) shot in daylight (5500 K) shows its physical blue color shift unless corrected with a filter.
 
@@ -61,7 +61,7 @@ Before launching the GPU pass, [`Spectral.swift`](Sources/FilmSimCore/Spectral.s
 
 #### Layer integration and calibration
 
-The GPU multiplies $R(\lambda)$ against pre-weighted `sensWeighted[81]` buffers and normalizes by `calGain`, computed so that a flat 18% neutral reflector under the stock's native balance (`balancedKelvin`) integrates to $E_c = 1.0$ (mapping to `midGrayLogE`). A fourth channel (`E4.w`) simultaneously integrates the exact spectral irradiance reaching the film base after passing through the Carey Lea yellow filter ($D \approx 2.5$ below 492 nm) and red-biased emulsion depth transmittance.
+The GPU multiplies $R(\lambda)$ against pre-weighted `sensWeighted[81]` buffers and normalizes by `calGain`, computed so that a flat 18% neutral reflector under the stock's native balance (`balancedKelvin`) integrates to $E_c = 1.0$ (mapping to `midGrayLogE`). A second buffer, `baseWeighted[81]`, integrates the light each layer gets back from the film base in the same loop (section 2).
 
 <p align="center">
   <picture>
@@ -96,7 +96,19 @@ $$K_{\text{raw}}(r) = \sum_{k=1}^{3} \delta^{k-1}\, R_F(\theta_k)^k\, \frac{\cos
 
 Here $R_F(\theta)$ is the unpolarized Fresnel reflectance at the acetate–air boundary ($R_F = 1$ for $\theta \ge \theta_c$), $d$ is the optical base thickness derived from $r_c = 0.54\, r_{\text{char}}$, and $\delta$ is the bounce decay. The raw radial profile is convolved with a narrow emulsion Mie-scatter Gaussian ($\sigma_{\text{Mie}} \approx 0.12\, r_{\text{char}}$), Hann-tapered to compact support, and normalized by its exact 2D discrete sum so energy conservation holds to floating-point precision.
 
-[`HalationFFT.metal`](Sources/FilmSimCore/Shaders/HalationFFT.metal) convolves the Carey-Lea-filtered base irradiance channel (`expRawTex.a`) with this 2D PSF at quarter resolution (or 8× for huge frames/radii) using three fused radix-2 FFT passes inside Apple Silicon's 32 KB threadgroup SRAM (up to $2048 \times 2048$, padded with clamp-to-edge guard bands so frame borders neither wrap nor darken). When `--chief-ray-tilt` is enabled, `combine_optics` reads EXIF focal length and shifts the sampled halation coordinates radially outward toward frame corners according to Snell's law in the acetate base. A classic 3-bounce Gaussian pyramid (`--halation-model gaussian`) is also available for comparison.
+Reflected light exposes each layer through that layer's own sensitivity. For layer $c$, `spectral_expose` computes
+
+$$B_c = h_c g_c \int L(\lambda) R(\lambda) T_{\text{base}}(\lambda) S_c(\lambda) d\lambda$$
+
+where $T_{\text{base}}$ is the transmittance of the emulsion down to the base (the Carey Lea yellow filter, $D \approx 2.5$ below 492 nm, times a depth term that favours red), $h_c$ is the stock's halation strength times the Halation setting, and $g_c$ makes the integral 1 for an 18% neutral at the film's balance. A white lamp gets a red-orange halo because $h_R > h_G > h_B$, a green lamp gets a mostly green one, and a blue lamp gets almost none.
+
+A characteristic curve is measured on patches much larger than the halo, so it already includes this light. The calibrated exposure $E_c$ is therefore split, not added to:
+
+$$E_{\text{direct}, c} = \frac{E_c^2}{E_c + B_c}, \qquad E_{\text{halo}, c} = \frac{E_c B_c}{E_c + B_c}$$
+
+Only the halo part is spread by the PSF. In an even area the two add up to $E_c$ again, whatever the colour, the scene light or the halation strength, so halation changes edges and lights but not flat areas. For a neutral at the film's balance, the halo carries the share $h_c / (1 + h_c)$ of the light.
+
+[`HalationFFT.metal`](Sources/FilmSimCore/Shaders/HalationFFT.metal) convolves the halo part of the three layers with this 2D PSF at quarter resolution (or 8× for huge frames/radii) using three fused radix-2 FFT passes inside Apple Silicon's 32 KB threadgroup SRAM (up to $2048 \times 2048$, padded with clamp-to-edge guard bands so frame borders neither wrap nor darken). The PSF is symmetric, so one complex transform carries red and green together; blue takes a second transform, run only for stocks whose blue layer halates. When `--chief-ray-tilt` is enabled, `combine_optics` reads EXIF focal length and shifts the sampled halation coordinates radially outward toward frame corners according to Snell's law in the acetate base. A classic 3-bounce Gaussian pyramid (`--halation-model gaussian`) is also available for comparison.
 
 <p align="center">
   <picture>
@@ -241,7 +253,7 @@ From $T_{\text{neg}}(\lambda)$, [`FilmPipeline.swift`](Sources/FilmSimCore/FilmP
 
 1. **Virtual scanner (`--readout scanner`, optional `.cube` LUT):** Integrates $T_{\text{neg}}(\lambda)$ against ISO 5-3 Status M (`status_m`), SMPTE ST 2065-3 ACES Printing Density (`apd` / `adx16`), or Gaussian RGB filter responses, divides by unexposed base transmittance $T_{\text{base}}$ (removing the orange mask physically), and computes printing density above calibrated mid-gray:
    $$\Delta D_c = -\log_{10}\!\left(\frac{\sum_i W_c(\lambda_i)\, T_{\text{neg}}(\lambda_i)}{T_{\text{base}, c}}\right) - D_{\text{mid}, c}$$
-   In `adx16` mode, $\Delta D$ passes through the SMPTE ST 2065-3 channel-dependent to channel-independent (CDD→CID) matrix. Converting $\Delta D_c / \gamma_{\text{eff}, c}$ back to linear light yields a neutral densitometric scan with an asymptotic high-end ceiling. When a 3D `.cube` LUT is attached (`lut:<id>`), Latent encodes the scan into sRGB, Kodak Cineon 10-bit Log, SMPTE ADX10, or linear space before sampling the 3D texture with exact texel-center alignment.
+   In `adx16` mode, $\Delta D$ passes through the SMPTE ST 2065-3 channel-dependent to channel-independent (CDD→CID) matrix. Converting $\Delta D_c / \gamma_{\text{eff}, c}$ back to linear light yields a neutral densitometric scan $x$. Below 0.85 it is left alone; above, a hyperbolic shoulder $y = 0.85 + 0.15 \cdot \frac{x - 0.85}{x - 0.7}$ continues with the same slope and approaches 1.0 without reaching it. Nothing in the scan is brighter than 1.0, so a 16-bit file holds the same highlights as the screen: Portra 400 grey at +3, +4 and +6 EV scans to 0.970, 0.990 and 0.998. The shoulder works on each channel separately, so very bright saturated colours move towards white. The Cineon and ADX10 LUT inputs are taken from density, before this shoulder. When a 3D `.cube` LUT is attached (`lut:<id>`), Latent encodes the scan into sRGB, Kodak Cineon 10-bit Log, SMPTE ADX10, or linear space before sampling the 3D texture with exact texel-center alignment.
 
 2. **Optical enlarger print (`--readout print2383`, `--readout print_ra4`, or custom `.latentpaper`):** Multiplies $T_{\text{neg}}(\lambda)$ by the paper's 3200 K enlarger lamp and paper spectral sensitivities, balanced automatically by dichroic CMY enlarger gains (`enlargerBalance`) so a mid-gray negative maps to the paper's neutral `midGrayLogE`. When `--enlarger-mtf` or `--enlarger-flare` is active, a split pass (`enlarger_expose_paper` → `readout_print_from_irradiance`) applies enlarger lens blur and wide veiling flare in fp16-centered irradiance units before evaluating the paper's analytical H&D curves (solved in Status A, with Williams–Clapper inversion for reflective papers).
    - **Transmissive print (Kodak 2383):** Evaluates single-pass transmittance $10^{-D_p(\lambda)}$ against the viewing illuminant and CIE 1931 2° color matching functions.

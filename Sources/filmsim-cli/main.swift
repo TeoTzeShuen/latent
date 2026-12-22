@@ -23,7 +23,7 @@ func printUsage() {
       --addons-dir <path>              Override user add-ons directory (default: ~/Library/Application Support/Latent/Addons)
       --ev <float>                     Camera exposure adjustment in stops (default: 0.0)
       --decode-wb <camera|auto|ambient> RAW decode WB mode (default: camera; ambient preserves real light color)
-      --highlights <clip|unclip|blend|reconstruct|gpu-bayer> RAW highlight headroom mode (default: clip)
+      --highlights <clip|unclip|blend|reconstruct|gpu-bayer> RAW highlight headroom mode (default: reconstruct)
       --wb <auto|raw|kelvin>           Scene illuminant Kelvin, e.g. 3200, 5500, raw, auto (default: auto)
       --duv <float>                    Tint of the --wb light as a CIE 1960 Δuv offset in -0.03...0.03 (+ green, - magenta)
       --illuminant <auto|f2|f7|f11|led_warm|led_cool|led_rgb|hps|metal_halide>
@@ -39,7 +39,7 @@ func printUsage() {
       --exhaustion <float>             Macro developer exhaustion / stand-dev compensation in 0...1 (default: 0.0)
       --shutter <auto|sec|1/N>         Exposure time for Kron-Halm reciprocity failure (default: auto from RAW EXIF)
       --push-pull <stops>              Kinetic push/pull development stops in -2.0...3.0 (default: 0.0)
-      --grain-mode <none|fast|crystal> Silver halide grain simulation mode (default: fast)
+      --grain-mode <none|fast|crystal> Silver halide grain simulation mode (default: fast; the app develops and exports with crystal)
       --grain-scale <float>            Grain RMS multiplier (default: 1.0)
       --micro-dir <float>              Post-grain micro-DIR grain suppression in 0...1 (default: 0.0)
       --seed <uint32>                  Deterministic crystal hash seed (default: 42)
@@ -231,7 +231,7 @@ do {
         var readout: ReadoutMode = .scanner
         var ev: Float = 0.0
         var decodeMode: RawDecodeMode = .cameraWB
-        var highlightMode: RawHighlightMode = .clip
+        var highlightMode: RawHighlightMode = .reconstruct
         var wbKelvin: Float? = nil
         var useRawAmbientWB = false
         var wbDuv: Float? = nil
@@ -590,7 +590,7 @@ do {
             throw CLIError("Usage: filmsim-cli merge <bracket1> <bracket2> [bracket3 ...] -o <output.tiff>")
         }
         var decodeMode: RawDecodeMode = .cameraWB
-        var highlightMode: RawHighlightMode = .clip
+        var highlightMode: RawHighlightMode = .reconstruct
         var colorSpace: WorkingColorSpace = .linearDisplayP3
         for (flag, value) in parsed.flags {
             let v = value ?? ""

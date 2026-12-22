@@ -1224,14 +1224,14 @@ import Testing
         .appendingPathComponent("FilmSimRec2020Test-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    // 1. Exact BT.2020 OETF check in toe (0.01 < beta) and curve (0.18, 0.50 >= beta) regions vs sRGB.
-    let shadowLinear: Float = 0.01
+    // 1. sRGB curve in the toe (0.002) and above it, with the matching profile: macOS decodes `itur_2020` with another curve
+    // than BT.2020's own.
+    let shadowLinear: Float = 0.002
     let midLinear: Float = 0.18
     let highLinear: Float = 0.50
-    let expectedShadow = 4.5 * shadowLinear
-    let alpha: Float = 1.09929682680944
-    let expectedMid = alpha * powf(midLinear, 0.45) - (alpha - 1.0)
-    let expectedHigh = alpha * powf(highLinear, 0.45) - (alpha - 1.0)
+    let expectedShadow = 12.92 * shadowLinear
+    let expectedMid = 1.055 * powf(midLinear, 1 / 2.4) - 0.055
+    let expectedHigh = 1.055 * powf(highLinear, 1 / 2.4) - 0.055
 
     let pixels: [Float] = [
         shadowLinear, midLinear, highLinear, 1.0,
@@ -1246,7 +1246,7 @@ import Testing
         let source = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
         let cg = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         #expect(cg.width == 2 && cg.height == 1 && cg.bitsPerComponent == 16)
-        #expect(cg.colorSpace?.name == CGColorSpace.itur_2020)
+        #expect(cg.colorSpace?.name == CGColorSpace.itur_2020_sRGBGamma)
 
         let data = try #require(cg.dataProvider?.data as Data?)
         let u16 = data.withUnsafeBytes { Array($0.bindMemory(to: UInt16.self)) }
@@ -1254,12 +1254,9 @@ import Testing
         let gotShadow = Float(u16[0]) / 65535.0
         let gotMid = Float(u16[1]) / 65535.0
         let gotHigh = Float(u16[2]) / 65535.0
-        #expect(abs(gotShadow - expectedShadow) < 1e-4, "BT.2020 toe mismatch in \(ext): got \(gotShadow), expected \(expectedShadow)")
-        #expect(abs(gotMid - expectedMid) < 1e-4, "BT.2020 mid-gray mismatch in \(ext): got \(gotMid), expected \(expectedMid)")
-        #expect(abs(gotHigh - expectedHigh) < 1e-4, "BT.2020 upper curve mismatch in \(ext): got \(gotHigh), expected \(expectedHigh)")
-        // Must not silently fall back to sRGB OETF (sRGB(0.01) ≈ 0.0998 vs BT.2020 0.0450).
-        #expect(abs(gotShadow - ImageExporter.srgbOETF(shadowLinear)) > 0.04)
-        #expect(abs(gotMid - ImageExporter.srgbOETF(midLinear)) > 0.04)
+        #expect(abs(gotShadow - expectedShadow) < 1e-4, "sRGB toe mismatch in \(ext): got \(gotShadow), expected \(expectedShadow)")
+        #expect(abs(gotMid - expectedMid) < 1e-4, "sRGB mid-gray mismatch in \(ext): got \(gotMid), expected \(expectedMid)")
+        #expect(abs(gotHigh - expectedHigh) < 1e-4, "sRGB upper curve mismatch in \(ext): got \(gotHigh), expected \(expectedHigh)")
         // Pixel 1: NaN -> 0, +Inf -> 65535, -Inf -> 0
         #expect(u16[stridePerPixel] == 0)
         #expect(u16[stridePerPixel + 1] == 65535)
@@ -2133,7 +2130,7 @@ private func interiorStats(_ image: LinearImage) -> (mean: SIMD3<Float>, stdLum:
     let bigPipeline = try FilmPipeline(context: ctx, addons: addons)
     let (bigOut, _) = try bigPipeline.render(ledImg, options: RenderOptions(
         stockID: "big_halo_test",
-        halationScale: 1.0,
+        halationScale: 1.5,
         halationModel: .gaussianMultiBounce,
         gauge: .halfFrame,
         enableDIR: false,

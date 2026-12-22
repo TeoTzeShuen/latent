@@ -8,12 +8,13 @@ struct SpectralExposeUniforms {
     float4 toRec2020Row0;
     float4 toRec2020Row1;
     float4 toRec2020Row2;
-    float4 calGain;   // rgb = per-layer mid-gray calibration gain, w = base-irradiance calibration gain
+    float4 calGain;   // rgb = per-layer mid-gray calibration gain
     uint isBW;
     uint lutRes;
     float exposureGain; // 2^EV
-    uint pad1;
-    float4 halfSensSum; // rgba = 0.5 * sum_i(sensWeighted[i]), including .w for spectral base irradiance
+    uint useHalation;   // 0/1: also compute the light reflected from the film base
+    float4 halfSensSum; // rgb = 0.5 * sum_i(sensWeighted[i])
+    float4 halfBaseSum; // rgb = 0.5 * sum_i(baseWeighted[i])
 };
 
 struct BlurUniforms {
@@ -24,7 +25,6 @@ struct BlurUniforms {
 };
 
 struct CombineOpticsUniforms {
-    float4 halationStrength; // rgb = per-layer reflection strength, w = unused
     float4 bounceWeights;    // xyz = normalized geometric bounce weights (b0, b1, b2), w = useHalation (0/1)
     float4 invHaloGridSize;  // xy = 1.0 / (haloW * scale, haloH * scale), zw = 1.0 / (flareW * scale, flareH * scale)
     float4 mtfCoreWeights;   // rgb = per-channel Frieser core scatter weights, w = useFlare (0/1)
@@ -103,8 +103,10 @@ kernel void spectral_expose(
     texture2d<float, access::read> inTex [[texture(0)]],
     texture2d<float, access::write> expTex [[texture(1)]],
     texture2d_array<float, access::read> rgb2spec [[texture(2)]],
+    texture2d<float, access::write> baseTex [[texture(3)]], // light each layer gets back from the base, before it spreads
     constant SpectralExposeUniforms &u [[buffer(0)]],
     constant float4 *sensWeighted [[buffer(1)]], // 81 entries: sceneIlluminant(lambda) * filmSens_rgb(lambda)
+    constant float4 *baseWeighted [[buffer(2)]], // 81 entries: sensWeighted * baseTransmittance(lambda) * halation strength_rgb
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= expTex.get_width() || gid.y >= expTex.get_height()) {
@@ -124,7 +126,10 @@ kernel void spectral_expose(
 
     float maxC = max(rec.r, max(rec.g, rec.b));
     if (maxC <= 1e-8f) {
-        expTex.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
+        expTex.write(float4(0.0f), gid);
+        if (u.useHalation != 0) {
+            baseTex.write(float4(0.0f), gid);
+        }
         return;
     }
 
@@ -164,36 +169,57 @@ kernel void spectral_expose(
 
     // refl(lambda) = 0.5 + 0.5 * s(lambda), so sum(refl * w) = 0.5 * sum(w) + 0.5 * sum(s * w);
     // the first term is a per-frame constant computed on the CPU.
-    // sensWeighted[i].w holds sceneIlluminant[i] * baseTransmittance[i] for exact spectral halation base irradiance.
-    float4 E4;
+    float3 E;
+    float3 B = float3(0.0f);
     if (u.isBW != 0) {
-        // B&W film has one emulsion layer plus spectral base transmittance (.w).
+        // B&W film has one emulsion layer (x) and one reflection into it (y).
         float2 sumS = float2(0.0f);
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float t = float(i) * (1.0f / 80.0f);
             float p = fma(fma(c.x, t, c.y), t, c.z);
-            float4 sw = sensWeighted[i];
-            sumS = fma(float2(p * rsqrt(1.0f + p * p)), float2(sw.r, sw.w), sumS);
+            sumS = fma(float2(p * rsqrt(1.0f + p * p)), float2(sensWeighted[i].r, baseWeighted[i].r), sumS);
         }
-        float eLayer = fma(0.5f, sumS.x, u.halfSensSum.r);
-        float eBase = fma(0.5f, sumS.y, u.halfSensSum.w);
-        E4 = float4(eLayer, eLayer, eLayer, eBase);
-    } else {
-        float4 sumS = float4(0.0f);
+        E = float3(fma(0.5f, sumS.x, u.halfSensSum.r));
+        B = float3(fma(0.5f, sumS.y, u.halfBaseSum.r));
+    } else if (u.useHalation != 0) {
+        float3 sumS = float3(0.0f);
+        float3 sumB = float3(0.0f);
         for (int i = 0; i < SPECTRAL_BANDS; ++i) {
             float t = float(i) * (1.0f / 80.0f);
             float p = fma(fma(c.x, t, c.y), t, c.z);
-            sumS = fma(float4(p * rsqrt(1.0f + p * p)), sensWeighted[i], sumS);
+            float3 s = float3(p * rsqrt(1.0f + p * p));
+            sumS = fma(s, sensWeighted[i].rgb, sumS);
+            sumB = fma(s, baseWeighted[i].rgb, sumB);
         }
-        E4 = fma(float4(0.5f), sumS, u.halfSensSum);
+        E = fma(float3(0.5f), sumS, u.halfSensSum.rgb);
+        B = fma(float3(0.5f), sumB, u.halfBaseSum.rgb);
+    } else {
+        float3 sumS = float3(0.0f);
+        for (int i = 0; i < SPECTRAL_BANDS; ++i) {
+            float t = float(i) * (1.0f / 80.0f);
+            float p = fma(fma(c.x, t, c.y), t, c.z);
+            sumS = fma(float3(p * rsqrt(1.0f + p * p)), sensWeighted[i].rgb, sumS);
+        }
+        E = fma(float3(0.5f), sumS, u.halfSensSum.rgb);
     }
 
     // Scale by 2*maxC (table solved for max channel = 0.5) and mid-gray calibration gains.
-    E4 *= (2.0f * maxC) * u.calGain;
+    float3 gain = (2.0f * maxC) * u.calGain.rgb;
+    E = max(E * gain, float3(0.0f));
+    if (u.useHalation != 0) {
+        // A characteristic curve is measured on large even patches, so it already contains the light reflected from the
+        // base. Split the calibrated exposure into the share that stays here and the share the halo spreads: they add up
+        // to E again wherever the scene is even, whatever its colour.
+        B = max(B * gain, float3(0.0f));
+        float3 share = E / max(E + B, float3(1e-20f));
+        B = B * share;
+        E = E * share;
+        B = select(float3(0.0f), B, isfinite(B));
+        baseTex.write(float4(min(B, float3(65000.0f)), 1.0f), gid);
+    }
     // Clamp below FP16 max (65504) so blur/halation stages never produce +Inf/NaN blotches.
-    E4 = select(float4(0.0f), E4, isfinite(E4));
-    E4 = clamp(E4, float4(0.0f), float4(65000.0f));
-    expTex.write(E4, gid);
+    E = select(float3(0.0f), E, isfinite(E));
+    expTex.write(float4(min(E, float3(65000.0f)), 1.0f), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,16 +421,15 @@ kernel void combine_optics(
                 uv -= deltaPx * u.invHaloGridSize.xy;
             }
         }
-        // Exact spectral base irradiance E_base (including Carey Lea yellow filter <500 nm absorption)
-        // carried in the .a channel through downsample & halation PSF (Fresnel-TIR FFT or Gaussian bounces).
-        float baseLight = halo1.sample(linSampler, uv).a * u.bounceWeights.x;
+        // Light each layer gets back from the base (halation strength included, see spectral_expose), spread by the
+        // halation PSF (Fresnel-TIR FFT or Gaussian bounces, whose weights add up to 1).
+        exposed += halo1.sample(linSampler, uv).rgb * u.bounceWeights.x;
         if (u.bounceWeights.y > 1e-5f) {
-            baseLight += halo2.sample(linSampler, uv).a * u.bounceWeights.y;
+            exposed += halo2.sample(linSampler, uv).rgb * u.bounceWeights.y;
         }
         if (u.bounceWeights.z > 1e-5f) {
-            baseLight += halo3.sample(linSampler, uv).a * u.bounceWeights.z;
+            exposed += halo3.sample(linSampler, uv).rgb * u.bounceWeights.z;
         }
-        exposed += u.halationStrength.rgb * float3(baseLight);
     }
 
     exposed = select(float3(0.0f), exposed, isfinite(exposed));
@@ -587,9 +612,10 @@ kernel void readout_spectral(
         // Convert printing density above mid-gray into linear positive light.
         float3 expStops = (deltaD / max(u.scanGamma.rgb, float3(0.05f))) * u.scanGamma.w;
         outRGB = 0.18f * exp(2.302585093f * clamp(expStops, float3(-6.0f), float3(4.0f)));
-        // Smooth asymptotic scanner ceiling above ~0.95 to mimic scanner dynamic range gracefully
-        // while keeping midtones/shadows completely linear.
-        outRGB = outRGB / (1.0f + max(outRGB - 0.85f, float3(0.0f)) * 0.18f);
+        // Scanner shoulder: linear up to 0.85, then a hyperbola that leaves with slope 1 and approaches 1.0 slowly enough
+        // to keep +3, +4 and +6 EV apart in a 16-bit file. Nothing exceeds 1.0, so files hold what the screen shows.
+        float3 over = max(outRGB - 0.85f, float3(0.0f));
+        outRGB = min(outRGB, float3(0.85f)) + 0.15f * over / (over + 0.15f);
 
         if (u.mode == 3) {
             // Apply 3D .cube print/scanner LUT using the selected input encoding with exact texel-center alignment.

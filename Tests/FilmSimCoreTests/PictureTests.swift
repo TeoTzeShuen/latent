@@ -150,8 +150,24 @@ func greyCardStaysNeutralWithHalation(stock: String) throws {
     let without = try card(halation: 0)
     #expect(largest(without - (stock == "ektachrome_e100" ? 0.1866 : 0.18)) < 0.001, "\(stock) without halation: \(without)")
     let with = try card(halation: RenderOptions().halationScale)
-    withKnownIssue("H1: halation adds light to flat areas") {
-        #expect(largest(with - without) < 0.001, "\(stock): \(without) became \(with)")
+    #expect(largest(with - without) < 0.001, "\(stock): \(without) became \(with)")
+}
+
+/// The same for any even area: coloured, under light the film is not balanced for, at any strength, with either model.
+@Test(arguments: HalationModel.allCases, ["liminal_640t", "ektachrome_e100", "portra_400", "vision3_500t", "trix_400"])
+func halationLeavesEvenAreasAlone(model: HalationModel, stock: String) throws {
+    let pipeline = try sharedPipeline.get()
+    for color in [SIMD3<Float>(0.18, 0.18, 0.18), SIMD3(0.4, 0.04, 0.03), SIMD3(0.05, 0.3, 0.06), SIMD3(0.04, 0.07, 0.4)] {
+        func card(_ halation: Float) throws -> SIMD3<Float> {
+            center(try pipeline.render(makeImage(300, 200) { _, _ in color }, options: RenderOptions(
+                stockID: stock, whiteBalanceKelvin: 4500, halationScale: halation, halationModel: model, grainMode: .none
+            )).image)
+        }
+        let without = try card(0)
+        for halation: Float in [0.5, 1, 3] {
+            let with = try card(halation)
+            #expect(largest(with - without) < 0.002, "\(color) at \(halation)x: \(without) became \(with)")
+        }
     }
 }
 
@@ -233,28 +249,26 @@ func saturatedPatchesKeepTheirColour(space: WorkingColorSpace) throws {
 // MARK: - Halation
 
 /// The light a small lamp's halo adds 0.8 mm from its centre.
-private func halo(of lamp: SIMD3<Float>) throws -> SIMD3<Float> {
+private func halo(of lamp: SIMD3<Float>, model: HalationModel) throws -> SIMD3<Float> {
     let pipeline = try sharedPipeline.get()
     let scene = makeImage(800, 400) { x, y in
         hypotf(Float(x) - 400, Float(y) - 200) <= 5 ? lamp : SIMD3(repeating: 0.01)
     }
     let lit = try [1, 0].map { scale in
-        pixel(try pipeline.render(scene, options: RenderOptions(halationScale: scale, grainMode: .none)).image, 418, 200)
+        pixel(try pipeline.render(scene, options: RenderOptions(halationScale: scale, halationModel: model, grainMode: .none)).image, 418, 200)
     }
     return lit[0] - lit[1]
 }
 
-@Test func whiteLampHasARedHalo() throws {
-    let glow = try halo(of: SIMD3(100, 100, 100))
+@Test(arguments: HalationModel.allCases) func whiteLampHasARedHalo(model: HalationModel) throws {
+    let glow = try halo(of: SIMD3(100, 100, 100), model: model)
     #expect(glow.x > 0.05 && glow.x > 2 * glow.y && glow.y > glow.z, "\(glow)")
 }
 
-@Test func greenLampHasNoRedHalo() throws {
-    let glow = try halo(of: SIMD3(0, 100, 0))
+@Test(arguments: HalationModel.allCases) func greenLampHasNoRedHalo(model: HalationModel) throws {
+    let glow = try halo(of: SIMD3(0, 100, 0), model: model)
     #expect(glow.y > 0.005, "no halo at all: \(glow)")
-    withKnownIssue("H2: halos ignore the colour of the light") {
-        #expect(glow.x <= glow.y, "\(glow)")
-    }
+    #expect(glow.x <= glow.y, "\(glow)")
 }
 
 // MARK: - Highlights
@@ -270,13 +284,21 @@ func scannerHighlightsStayDistinctBelowOne(stock: String) throws {
     for (darker, brighter) in zip(greys, greys.dropFirst()) {
         #expect(simd_reduce_min(brighter - darker) > 0, "\(darker) then \(brighter)")
     }
-    withKnownIssue("H5: the scanner's shoulder tops out at 5.6") {
-        #expect(simd_reduce_max(greys[12]) <= 1, "\(stock) at +6 EV: \(greys[12])")
-    }
+    #expect(simd_reduce_max(greys[12]) <= 1, "\(stock) at +6 EV: \(greys[12])")
     // As 16-bit files hold them: at least one step of a 10-bit screen apart.
     let filed = [9, 10, 12].map { simd_min(greys[$0], SIMD3(repeating: 1)) }
-    withKnownIssue("H5: +3, +4 and +6 EV are all 1.0 in a 16-bit file") {
-        #expect(min(simd_reduce_min(filed[1] - filed[0]), simd_reduce_min(filed[2] - filed[1])) > 1.0 / 1023, "\(stock): \(filed)")
+    #expect(min(simd_reduce_min(filed[1] - filed[0]), simd_reduce_min(filed[2] - filed[1])) > 1.0 / 1023, "\(stock): \(filed)")
+}
+
+/// The scanner stays within 1.0 at the extremes too: a linear LUT that changes nothing, hard contrast, a coloured lamp.
+@Test(arguments: ScannerProfile.allCases) func scannerNeverExceedsOne(profile: ScannerProfile) throws {
+    let pipeline = try sharedPipeline.get()
+    let lamps = makeImage(64, 64) { x, _ in 400 * (x < 32 ? SIMD3(1, 1, 1) : SIMD3(1, 0.2, 0.02)) }
+    for readout in [ReadoutMode.scanner, .lut(id: "identity")] {
+        let image = try pipeline.render(lamps, options: RenderOptions(
+            stockID: "portra_400", readout: readout, scannerProfile: profile, lutInputSpace: .linear, scanContrast: 2, grainMode: .none
+        )).image
+        #expect(image.pixels.allSatisfy { $0 <= 1 }, "\(readout): \(image.pixels.max() ?? 0)")
     }
 }
 

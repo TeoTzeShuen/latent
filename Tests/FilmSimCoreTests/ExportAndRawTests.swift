@@ -74,11 +74,7 @@ func exportedColoursOpenCorrectlyInAppleSoftware(space: WorkingColorSpace, forma
         for (i, patch) in patches.enumerated() {
             let expected = try convert(patch, from: linearSpace(space), to: target)
             let got = SIMD3(opened[i].x, opened[i].y, opened[i].z)
-            withKnownIssue("M12: 16-bit Rec.2020 exports open too dark in Apple software") {
-                #expect(maxDiff(got, expected) < 0.002, "\(space) \(format) patch \(patch): opened as \(got), expected \(expected)")
-            } when: {
-                space == .linearRec2020 && format != .tiff32
-            }
+            #expect(maxDiff(got, expected) < 0.002, "\(space) \(format) patch \(patch): opened as \(got), expected \(expected)")
         }
     }
 }
@@ -150,6 +146,9 @@ private struct SyntheticDNG {
     var monochrome = false
     /// Camera response to the light the photo was taken in.
     var asShotNeutral = sensitivity
+    var exposureTime: Float = 0.01
+    /// EXIF orientation.
+    var orientation: UInt16 = 1
 
     /// A camera whose pixels see `scene` (linear sRGB) through an RGGB filter.
     init(width: Int, height: Int, samples: Samples = .uint16, scene: (Int, Int) -> SIMD3<Float>) {
@@ -202,8 +201,8 @@ private struct SyntheticDNG {
         short(262, monochrome ? 34892 : 32803) // LinearRaw or CFA
         text(271, "Test"); text(272, "Synth")
         long(273, 0) // strip offset, filled in below
-        short(274, 1); short(277, 1); long(278, height); long(279, strip.count); short(284, 1)
-        rational(33434, [0.01]); rational(33437, [4]) // exposure time, f-number
+        short(274, orientation); short(277, 1); long(278, height); long(279, strip.count); short(284, 1)
+        rational(33434, [exposureTime]); rational(33437, [4]) // exposure time, f-number
         rational(37386, [35]) // focal length
         bytes(50706, [1, 4, 0, 0]); bytes(50707, [1, 4, 0, 0]); text(50708, "Test Synth")
         rational(50714, [0]); long(50717, samples == .uint16 ? 60_000 : 1) // black and white level
@@ -297,11 +296,7 @@ func rawExposureDoesNotDependOnTheBrightestPixel(mode: RawHighlightMode) throws 
     for light: Float in [0.5, 0.8, 1.0] {
         let dng = SyntheticDNG(width: 128, height: 64) { x, _ in SIMD3(repeating: x < 64 ? 0.18 : light) }
         let grey = pixel(try decode(dng, highlights: mode), 32, 32)
-        withKnownIssue("H7: a brightest pixel between 75% and 100% of sensor white becomes the new white") {
-            #expect(maxDiff(grey, SIMD3(repeating: 0.18)) < 0.002, "Light at \(light) of sensor white, \(mode): grey is \(grey)")
-        } when: {
-            light == 0.8 && mode != .gpuBayer
-        }
+        #expect(maxDiff(grey, SIMD3(repeating: 0.18)) < 0.002, "Light at \(light) of sensor white, \(mode): grey is \(grey)")
     }
 }
 
@@ -313,12 +308,8 @@ func monochromeRawKeepsItsTones(mode: RawHighlightMode) throws {
     let row = (0..<512).map { pixel(image, $0, 16) }
     let worst = row.enumerated().map { maxDiff($1, SIMD3(repeating: ramp($0))) }.max()!
     let tones = Set(row.map(\.y)).count
-    withKnownIssue("H8: monochrome RAWs lose nearly all their tones unless highlights are clipped") {
-        #expect(tones == 512, "\(mode): \(tones) of 512 tones left")
-        #expect(worst < 0.001, "\(mode): off by up to \(worst)")
-    } when: {
-        mode != .clip
-    }
+    #expect(tones == 512, "\(mode): \(tones) of 512 tones left")
+    #expect(worst < 0.001, "\(mode): off by up to \(worst)")
 }
 
 @Test(arguments: [SyntheticDNG.Samples.float16, .float24, .float32])
@@ -364,4 +355,95 @@ private func floatDNGKeepsItsScale(samples: SyntheticDNG.Samples) throws {
     #expect(half.width == 96 && half.height == 32)
     #expect(half.metadata.fullWidth == 192 && half.metadata.fullHeight == 64)
     #expect(maxDiff(pixel(half, 8, 16), SIMD3(repeating: 0.18)) < 0.002)
+}
+
+/// Grey-world white balance must not count the clipped quarter of the frame, which has lost its colour.
+@Test(arguments: RawHighlightMode.allCases)
+func autoWhiteBalanceIgnoresClippedPixels(mode: RawHighlightMode) throws {
+    let dng = SyntheticDNG(width: 256, height: 64) { x, _ in SIMD3(repeating: x < 64 ? 4 : 0.2) }
+    let grey = pixel(try decode(dng, wb: .autoWB, highlights: mode), 160, 32)
+    #expect(maxDiff(grey, SIMD3(repeating: 0.2)) < 0.002, "\(mode): 0.2 grey decodes as \(grey)")
+}
+
+// MARK: - Exposure brackets
+
+/// Merges brackets of `scene`, given in linear sRGB at the exposure of the middle frame.
+private func mergeBrackets(
+    stops: [Float], space: WorkingColorSpace = .linearDisplayP3, wb: RawDecodeMode = .cameraWB, highlights: RawHighlightMode = .clip,
+    neutrals: [SIMD3<Float>] = [], orientation: UInt16 = 1, scene: (Int, Int) -> SIMD3<Float>
+) throws -> LinearImage {
+    var merged: LinearImage?
+    try withTempDir { dir in
+        let urls = try stops.enumerated().map { i, ev in
+            var dng = SyntheticDNG(width: 256, height: 192) { x, y in scene(x, y) * powf(2, ev) }
+            dng.exposureTime = 0.01 * powf(2, ev)
+            dng.orientation = orientation
+            if !neutrals.isEmpty { dng.asShotNeutral = neutrals[i] }
+            let url = dir.appendingPathComponent("\(i).dng")
+            try dng.write(to: url)
+            return url
+        }
+        merged = try RawLoader.mergeExposureBrackets(urls: urls, colorSpace: space, decodeMode: wb, highlightMode: highlights)
+    }
+    return try #require(merged)
+}
+
+private let redLamp = SIMD3<Float>(3, 0.15, 0.1)
+
+/// A dark scene with a white lamp and a red one of `size` px. The red one clips a single channel in the middle frame.
+private func nightScene(size: Int = 40) -> (Int, Int) -> SIMD3<Float> {
+    { x, y in
+        if x >= 160, x < 200, y >= 40, y < 80 { return SIMD3(repeating: 3) }
+        if x >= 80 - size / 2, x < 80 + size / 2, y >= 60 - size / 2, y < 60 + size / 2 { return redLamp }
+        return SIMD3(repeating: y < 96 ? 0.01 : 0.04)
+    }
+}
+
+/// With correct EXIF, a coloured lamp must not change the exposure ratio between the frames.
+@Test(arguments: [RawHighlightMode.clip, .reconstruct, .gpuBayer], [12, 40, 72])
+func bracketMergeIsNotMisledByAColouredLamp(mode: RawHighlightMode, size: Int) throws {
+    let merged = try mergeBrackets(stops: [-2, 0, 2], highlights: mode, scene: nightScene(size: size))
+    let white = pixel(merged, 180, 60)
+    #expect(maxDiff(white, SIMD3(repeating: 3)) < 0.03, "\(mode), \(size) px red lamp: the white lamp of 3.0 merges as \(white)")
+    let red = pixel(merged, 80, 60)
+    let expected = try convert(redLamp, from: linearSpace(.linearSRGB), to: linearSpace(.linearDisplayP3))
+    #expect(maxDiff(red, expected) < 0.03, "\(mode), \(size) px red lamp: \(red), expected \(expected)")
+}
+
+/// In Rec.2020 a clipped sRGB red is only 0.63, so the clipping has to be found in the sensor data.
+@Test(arguments: WorkingColorSpace.allCases, [RawHighlightMode.clip, .reconstruct, .gpuBayer])
+func bracketMergeLeavesOutClippedColoursInEveryColourSpace(space: WorkingColorSpace, mode: RawHighlightMode) throws {
+    let merged = try mergeBrackets(stops: [-2, 0, 2], space: space, highlights: mode, scene: nightScene())
+    let red = pixel(merged, 80, 60)
+    let expected = try convert(redLamp, from: linearSpace(.linearSRGB), to: linearSpace(space))
+    #expect(maxDiff(red, expected) < 0.03, "\(space) \(mode): \(red), expected \(expected)")
+}
+
+/// The sensor data has to be turned the way the picture is.
+@Test(arguments: [(1, 80, 60), (3, 175, 131), (6, 131, 80), (8, 60, 175)])
+func bracketMergeFindsClippedColoursInRotatedPhotos(orientation: UInt16, x: Int, y: Int) throws {
+    let merged = try mergeBrackets(stops: [-2, 0, 2], space: .linearRec2020, orientation: orientation, scene: nightScene())
+    let expected = try convert(redLamp, from: linearSpace(.linearSRGB), to: linearSpace(.linearRec2020))
+    for (dx, dy) in [(0, 0), (-14, 0), (14, 0), (0, -14), (0, 14)] {
+        let red = pixel(merged, x + dx, y + dy)
+        #expect(maxDiff(red, expected) < 0.03, "Orientation \(orientation) at \(dx), \(dy): \(red), expected \(expected)")
+    }
+}
+
+/// The camera's white balance changed between the frames, or auto white balance would. The middle frame decides for all.
+@Test(arguments: [RawDecodeMode.cameraWB, .autoWB], [RawHighlightMode.clip, .reconstruct, .gpuBayer])
+func bracketFramesShareTheWhiteBalanceOfTheReference(wb: RawDecodeMode, mode: RawHighlightMode) throws {
+    let neutral = SyntheticDNG.sensitivity
+    // The coloured light clips in the brightest frame, so auto white balance finds another colour there.
+    let merged = try mergeBrackets(
+        stops: [-2, 0, 2], wb: wb, highlights: mode, neutrals: [neutral, neutral, SIMD3(0.6, 1, 0.45)]
+    ) { x, y in x >= 192 ? SIMD3(0.1, 0.5, 0.9) : SIMD3(repeating: y < 96 ? 0.01 : 0.18) }
+    // The same scene without the odd frame.
+    let reference = try mergeBrackets(stops: [-0.01, 0], wb: wb, highlights: mode) { x, y in
+        x >= 192 ? SIMD3(0.1, 0.5, 0.9) : SIMD3(repeating: y < 96 ? 0.01 : 0.18)
+    }
+    for y in [48, 144] {
+        let (got, expected) = (pixel(merged, 100, y), pixel(reference, 100, y))
+        #expect(maxDiff(got / expected, SIMD3(repeating: 1)) < 0.01, "\(wb) \(mode): \(got), expected \(expected)")
+    }
 }

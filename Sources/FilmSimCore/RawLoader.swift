@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
+import simd
 
 public enum RawLoaderError: Error, LocalizedError {
     case initFailed
@@ -39,9 +40,32 @@ public enum RawLoader {
         highlightMode: RawHighlightMode = .clip,
         halfSize: Bool = false
     ) throws -> LinearImage {
+        try decode(url: url, colorSpace: colorSpace, decodeMode: decodeMode, highlightMode: highlightMode, halfSize: halfSize).image
+    }
+
+    /// A decoded file plus what a bracket merge needs to know about its sensor.
+    private struct DecodedFrame {
+        var image: LinearImage
+        /// White balance multipliers the decode applied (R, G, B, second G). nil for float HDR files, one-channel cameras
+        /// and files that already have their white balance baked in.
+        var whiteBalance: SIMD4<Float>?
+        /// See `sensorLevels(of:width:height:)`. Only filled in for a bracket merge.
+        var sensorLevels: [UInt8]?
+    }
+
+    /// `load`, optionally with the white balance multipliers of another frame (`whiteBalance`) and with sensor levels.
+    private static func decode(
+        url: URL,
+        colorSpace: WorkingColorSpace,
+        decodeMode: RawDecodeMode,
+        highlightMode: RawHighlightMode,
+        halfSize: Bool = false,
+        whiteBalance: SIMD4<Float>? = nil,
+        wantsSensorLevels: Bool = false
+    ) throws -> DecodedFrame {
         let ext = url.pathExtension.lowercased()
         if floatHDRExtensions.contains(ext) {
-            return try loadFloatHDRImage(
+            return DecodedFrame(image: try loadFloatHDRImage(
                 url: url,
                 colorSpace: colorSpace,
                 baseMetadata: RawImageMetadata(
@@ -49,7 +73,7 @@ public enum RawLoader {
                     highlightMode: highlightMode,
                     isFloatHDRSource: true
                 )
-            )
+            ))
         }
 
         guard let lr = libraw_init(0) else {
@@ -64,6 +88,9 @@ public enum RawLoader {
         libraw_set_no_auto_bright(lr, 1)
         libraw_set_output_color(lr, colorSpace.libRawOutputColor)
         libraw_set_highlight(lr, highlightMode.libRawCode)
+        // Off: by default LibRaw takes the brightest pixel as white if it lies between 75% and 100% of sensor white,
+        // which makes the exposure of the whole photo depend on that pixel.
+        libraw_set_adjust_maximum_thr(lr, 0)
         switch decodeMode {
         case .cameraWB:
             lr.pointee.params.use_camera_wb = 1
@@ -86,6 +113,22 @@ public enum RawLoader {
         let expectedFullSize = outputSize(of: lr)
         try check(libraw_unpack(lr), stage: "unpack")
 
+        // One channel has nothing to recover clipped highlights from. LibRaw's highlight modes would only squeeze it into a
+        // few 16-bit steps, because they scale by the largest multiplier, which belongs to a channel that isn't there.
+        let isMonochrome = lr.pointee.idata.colors == 1
+        if isMonochrome {
+            libraw_set_highlight(lr, 0)
+        }
+        // After open_file, which picks the colour matrix by white balance mode. `rawdata.color` is what LibRaw restores
+        // `color` from when it starts processing.
+        var decodeMode = decodeMode
+        if let wb = whiteBalance {
+            lr.pointee.rawdata.color.cam_mul = (wb.x, wb.y, wb.z, wb.w)
+            lr.pointee.params.use_camera_wb = 1
+            lr.pointee.params.use_auto_wb = 0
+            decodeMode = .cameraWB
+        }
+
         // Detect floating-point HDR DNGs (e.g. Lightroom 16/32-bit float HDR merge) directly from LibRaw's
         // unpacked buffer without touching ImageIO on integer RAWs, then decode via CoreImage float32
         // without 16-bit integer [0, 1] quantization/clamping.
@@ -97,20 +140,23 @@ public enum RawLoader {
         if isFloatingPointDNG {
             metadata.isFloatHDRSource = true
             if let hdrImage = try? loadFloatHDRImage(url: url, colorSpace: colorSpace, baseMetadata: metadata) {
-                return hdrImage
+                return DecodedFrame(image: hdrImage)
             }
         }
 
         // Phase 5.12: Pure-Metal GPU Bayer Opposed-Color / Guided-Laplacian Highlight Reconstruction
         // on 2x2 Bayer CFA sensors (gracefully falls back to LibRaw reconstruct on linear DNG / X-Trans).
         if highlightMode == .gpuBayer {
-            if let gpuImg = try? decodeGPUBayerHDR(
+            if var frame = try? decodeGPUBayerHDR(
                 lr: lr,
                 colorSpace: colorSpace,
                 decodeMode: decodeMode,
                 metadata: metadata
             ) {
-                return gpuImg
+                if wantsSensorLevels {
+                    frame.sensorLevels = sensorLevels(of: lr, width: frame.image.width, height: frame.image.height)
+                }
+                return frame
             }
         }
 
@@ -121,7 +167,7 @@ public enum RawLoader {
         // headroom inside [0..65535]. Restoring max/min keeps midtones aligned with highlight=0 while
         // unlocking >1.0 linear headroom for film shoulder roll-off and physical halation.
         var headroomScale: Float = 1.0
-        if highlightMode != .clip {
+        if highlightMode != .clip && !isMonochrome {
             let pm = lr.pointee.color.pre_mul
             let vals = [Double(pm.0), Double(pm.1), Double(pm.2)].filter { $0.isFinite && $0 > 1e-6 }
             if let mn = vals.min(), let mx = vals.max(), mx > mn {
@@ -169,7 +215,86 @@ public enum RawLoader {
             metadata.fullHeight = expectedFullSize.height
         }
         image.metadata = metadata
-        return image
+        var frame = DecodedFrame(image: image)
+        if !isMonochrome && lr.pointee.color.as_shot_wb_applied == 0 {
+            let applied = lr.pointee.color.pre_mul
+            frame.whiteBalance = SIMD4(applied.0, applied.1, applied.2, applied.3)
+        }
+        if wantsSensorLevels {
+            frame.sensorLevels = sensorLevels(of: lr, width: image.width, height: image.height)
+        }
+        return frame
+    }
+
+    /// How close the sensor came to clipping around each pixel of the decoded picture: the brightest raw value of any colour
+    /// within 4 pixels (as far as demosaicing spreads a clipped one), 255 = sensor white. The decoded colours can't tell,
+    /// since white balance and the colour matrix move a clipped channel away from 1.0. nil if the raw data isn't laid out
+    /// like the picture (rotated Fuji sensors, for example).
+    private static func sensorLevels(of lr: UnsafeMutablePointer<libraw_data_t>, width: Int, height: Int) -> [UInt8]? {
+        // Field by field: a copy of `rawdata` would not fit on a worker thread's stack.
+        let samples: UnsafePointer<UInt16>
+        let channels: Int
+        if let p = lr.pointee.rawdata.raw_image {
+            (samples, channels) = (UnsafePointer(p), 1)
+        } else if let p = lr.pointee.rawdata.color3_image {
+            (samples, channels) = (UnsafeRawPointer(p).assumingMemoryBound(to: UInt16.self), 3)
+        } else if let p = lr.pointee.rawdata.color4_image {
+            (samples, channels) = (UnsafeRawPointer(p).assumingMemoryBound(to: UInt16.self), 4)
+        } else {
+            return nil
+        }
+        let sizes = lr.pointee.sizes
+        let (w, h, flip) = (Int(sizes.width), Int(sizes.height), Int(sizes.flip))
+        guard flip & 4 != 0 ? (width == h && height == w) : (width == w && height == h) else { return nil }
+        let pitch = Int(sizes.raw_pitch) / MemoryLayout<UInt16>.stride
+        let origin = Int(sizes.top_margin) * pitch + Int(sizes.left_margin) * channels
+        let black = Float(lr.pointee.rawdata.color.black)
+        let scale = 255 / max(Float(lr.pointee.rawdata.color.maximum) - black, 1)
+        let reach = 4
+
+        // Rows write disjoint ranges, so sharing the raw pointers across tasks is race-free.
+        nonisolated(unsafe) let src = samples + origin
+        var level = [UInt8](repeating: 0, count: width * height)
+        level.withUnsafeMutableBufferPointer { buffer in
+            nonisolated(unsafe) let dst = buffer.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: height) { y in
+                for x in 0..<width {
+                    // LibRaw's flip: 4 swaps the axes, 2 mirrors rows, 1 mirrors columns.
+                    var (row, column) = flip & 4 != 0 ? (x, y) : (y, x)
+                    if flip & 2 != 0 { row = h - 1 - row }
+                    if flip & 1 != 0 { column = w - 1 - column }
+                    let p = src + row * pitch + column * channels
+                    var v: UInt16 = 0
+                    for c in 0..<channels { v = max(v, p[c]) }
+                    dst[y * width + x] = UInt8(min(max((Float(v) - black) * scale, 0), 255))
+                }
+            }
+        }
+        // The brightest value within reach, along the rows and then along the columns.
+        for alongRows in [true, false] {
+            level = [UInt8](unsafeUninitializedCapacity: width * height) { buffer, initialized in
+                nonisolated(unsafe) let dst = buffer.baseAddress!
+                level.withUnsafeBufferPointer { source in
+                    nonisolated(unsafe) let source = source.baseAddress!
+                    DispatchQueue.concurrentPerform(iterations: height) { y in
+                        let out = dst + y * width
+                        let own = source + y * width
+                        out.initialize(from: own, count: width)
+                        for d in -reach...reach where d != 0 {
+                            // Only where the neighbour at distance `d` is still in the picture.
+                            if alongRows {
+                                for x in stride(from: max(0, -d), to: min(width, width - d), by: 1) { out[x] = max(out[x], own[x + d]) }
+                            } else if y + d >= 0 && y + d < height {
+                                let neighbour = own + d * width
+                                for x in 0..<width { out[x] = max(out[x], neighbour[x]) }
+                            }
+                        }
+                    }
+                }
+                initialized = width * height
+            }
+        }
+        return level
     }
 
     /// Output dimensions a full (non-half-size) `dcraw_process` produces, from LibRaw's active-area `sizes`
@@ -191,7 +316,7 @@ public enum RawLoader {
         colorSpace: WorkingColorSpace,
         decodeMode: RawDecodeMode,
         metadata: RawImageMetadata
-    ) throws -> LinearImage? {
+    ) throws -> DecodedFrame? {
         let base = UnsafeRawPointer(lr)
         let idataPtr = base.advanced(by: MemoryLayout<libraw_data_t>.offset(of: \.idata)!)
             .assumingMemoryBound(to: libraw_iparams_t.self)
@@ -266,14 +391,33 @@ public enum RawLoader {
                     default: val = px.3
                     }
                     dst[rowOff + x] = val
-                    if decodeMode == .autoWB {
-                        let ci = (c == 3) ? 1 : c
-                        sumCh[ci] += Double(val)
-                        cntCh[ci] += 1.0
-                    }
                 }
             }
             initCount = pixelCount
+        }
+        if decodeMode == .autoWB {
+            // Like LibRaw, leave out every 8x8 block with a clipped pixel: its colour isn't that of the scene.
+            let clipped = maximum - 25
+            for top in stride(from: 0, to: height, by: 8) {
+                for left in stride(from: 0, to: width, by: 8) {
+                    var sum = SIMD3<Double>(0, 0, 0)
+                    var cnt = SIMD3<Double>(0, 0, 0)
+                    var isClipped = false
+                    for y in top..<min(top + 8, height) {
+                        for x in left..<min(left + 8, width) {
+                            let val = cfa[y * width + x]
+                            if Float(val) > clipped { isClipped = true }
+                            let c = Int(shaderPat[(y & 1) * 2 + (x & 1)])
+                            sum[c] += Double(val)
+                            cnt[c] += 1.0
+                        }
+                    }
+                    if !isClipped {
+                        sumCh += sum
+                        cntCh += cnt
+                    }
+                }
+            }
         }
 
         // Resolve white-balance multipliers normalized so min(wb) == 1.0 (matches LibRaw highlight=0 midtone exposure
@@ -293,21 +437,15 @@ public enum RawLoader {
             } else {
                 rawWB = SIMD3<Float>(max(preMulT.0, 1e-4), max(preMulT.1, 1e-4), max(preMulT.2, 1e-4))
             }
-        case .physicalAmbient:
+        case .autoWB where sumCh.min() > 0:
+            let avg = sumCh / cntCh
+            rawWB = SIMD3<Float>(Float(avg.y / avg.x), 1.0, Float(avg.y / avg.z))
+        case .physicalAmbient, .autoWB: // auto without an unclipped block to measure: daylight, like LibRaw
             if preMulT.0 > 1e-4 && preMulT.1 > 1e-4 && preMulT.2 > 1e-4 {
                 rawWB = SIMD3<Float>(preMulT.0, preMulT.1, preMulT.2)
             } else {
                 rawWB = SIMD3<Float>(1, 1, 1)
             }
-        case .autoWB:
-            let avgR = sumCh.x / max(cntCh.x, 1.0)
-            let avgG = sumCh.y / max(cntCh.y, 1.0)
-            let avgB = sumCh.z / max(cntCh.z, 1.0)
-            rawWB = SIMD3<Float>(
-                Float(avgG / max(avgR, 1e-4)),
-                1.0,
-                Float(avgG / max(avgB, 1e-4))
-            )
         }
         let minWB = max(min(rawWB.x, min(rawWB.y, rawWB.z)), 1e-5)
         let wbGain = rawWB / minWB
@@ -322,7 +460,7 @@ public enum RawLoader {
         let camToWork = Spectral.matMul3(srgbToWork, rgbCam)
 
         let reconstructor = try BayerHDRReconstructor.shared()
-        return try reconstructor.reconstruct(
+        let image = try reconstructor.reconstruct(
             cfa: cfa,
             width: width,
             height: height,
@@ -334,10 +472,12 @@ public enum RawLoader {
             colorSpace: colorSpace,
             metadata: metadata
         )
+        return DecodedFrame(image: image, whiteBalance: SIMD4(wbGain.x, wbGain.y, wbGain.z, wbGain.y))
     }
 
     /// Merges 2 or more exposure-bracketed RAW/HDR files into a single unbounded scene-referred float32 HDR `LinearImage`
     /// using EXIF EV ratios verified photometrically across midtones and photon-shot-noise + Hermite anti-clip weighting.
+    /// All frames get the white balance of the reference frame, the middle exposure.
     public static func mergeExposureBrackets(
         urls: [URL],
         colorSpace: WorkingColorSpace = .linearDisplayP3,
@@ -347,14 +487,48 @@ public enum RawLoader {
         guard urls.count >= 2 else {
             throw RawLoaderError.unsupportedFormat("Exposure bracket merge requires at least 2 images (got \(urls.count)).")
         }
-        let images = try urls.map { url in
-            try load(url: url, colorSpace: colorSpace, decodeMode: decodeMode, highlightMode: highlightMode)
+        func decodeFrame(_ url: URL, whiteBalance: SIMD4<Float>? = nil) throws -> DecodedFrame {
+            try decode(
+                url: url, colorSpace: colorSpace, decodeMode: decodeMode, highlightMode: highlightMode,
+                whiteBalance: whiteBalance, wantsSensorLevels: true
+            )
         }
-        return try mergeExposureBrackets(images: images)
+        var frames = try urls.map { try decodeFrame($0) }
+        let reference = exposureOrder(frames.map(\.image)).order[frames.count / 2]
+        if let wb = frames[reference].whiteBalance {
+            for i in frames.indices {
+                guard let own = frames[i].whiteBalance, simd_reduce_max(simd_abs(own / own.y - wb / wb.y)) > 1e-3 else { continue }
+                frames[i] = try decodeFrame(urls[i], whiteBalance: wb)
+            }
+        }
+        return try mergeExposureBrackets(images: frames.map(\.image), sensorLevels: frames.map(\.sensorLevels))
     }
 
     /// Merges 2 or more aligned linear `LinearImage` exposure brackets into an unbounded float32 HDR `LinearImage`.
     public static func mergeExposureBrackets(images: [LinearImage]) throws -> LinearImage {
+        try mergeExposureBrackets(images: images, sensorLevels: images.map { _ in nil })
+    }
+
+    /// Orders brackets from dark to bright. Clipped pixels count as 1.0 instead of being left out: more exposure can then only
+    /// raise the mean. Without them a mostly clipped bracket is judged by its shadows alone and passes for the darkest.
+    private static func exposureOrder(_ images: [LinearImage]) -> (order: [Int], levels: [Double]) {
+        let levels = images.map { img in
+            var sum = 0.0
+            var cnt = 0.0
+            for p in stride(from: 0, to: img.pixelCount, by: max(1, img.pixelCount / 16384)) {
+                let idx = p * 4
+                let y = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
+                if y.isFinite {
+                    sum += min(max(y, 0.0), 1.0)
+                    cnt += 1.0
+                }
+            }
+            return cnt > 0 ? (sum / cnt) : 0.18
+        }
+        return (images.indices.sorted { levels[$0] < levels[$1] }, levels)
+    }
+
+    private static func mergeExposureBrackets(images: [LinearImage], sensorLevels: [[UInt8]?]) throws -> LinearImage {
         guard images.count >= 2 else {
             throw RawLoaderError.unsupportedFormat("Exposure bracket merge requires at least 2 images (got \(images.count)).")
         }
@@ -367,28 +541,11 @@ public enum RawLoader {
             }
         }
 
-        // Order the brackets by exposure to find the middle one, the reference. Clipped pixels count as 1.0 instead of being left
-        // out: more exposure can then only raise the mean. Without them a mostly clipped bracket is judged by its shadows alone
-        // and passes for the darkest.
         let pixelCount = w * h
         let strideStep = max(1, pixelCount / 16384)
-        func exposureLevel(_ img: LinearImage) -> Double {
-            var sum = 0.0
-            var cnt = 0.0
-            for p in stride(from: 0, to: pixelCount, by: strideStep) {
-                let idx = p * 4
-                let y = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
-                if y.isFinite {
-                    sum += min(max(y, 0.0), 1.0)
-                    cnt += 1.0
-                }
-            }
-            return cnt > 0 ? (sum / cnt) : 0.18
-        }
-
-        let levels = images.map(exposureLevel)
-        let sortedIndices = images.indices.sorted { levels[$0] < levels[$1] }
+        let (sortedIndices, levels) = exposureOrder(images)
         let ordered = sortedIndices.map { images[$0] }
+        let sensor = sortedIndices.map { sensorLevels[$0] ?? [] } // empty: unknown
         let refIdx = ordered.count / 2 // middle exposure as 1.0x reference anchor
         let refImg = ordered[refIdx]
 
@@ -401,14 +558,22 @@ public enum RawLoader {
             return Double(t) * (iso / 100.0) / (ap * ap)
         }
 
-        func photometricRatio(_ img: LinearImage, to ref: LinearImage) -> Double? {
+        // Neither a clipped channel nor its surroundings may take part, even if the brightness looks fine: the channel is too
+        // dim in one frame only, so a coloured lamp would give a wrong ratio.
+        func isUsable(_ i: Int, _ p: Int) -> Bool {
+            let px = ordered[i].pixels
+            return max(px[p * 4], px[p * 4 + 1], px[p * 4 + 2]) < 0.75 && (sensor[i].isEmpty || sensor[i][p] < 191)
+        }
+
+        func photometricRatio(_ i: Int) -> Double? {
+            let (img, ref) = (ordered[i], refImg)
             var ratios: [Double] = []
             ratios.reserveCapacity(4096)
             for p in stride(from: 0, to: pixelCount, by: strideStep) {
                 let idx = p * 4
                 let a = 0.2126 * Double(img.pixels[idx]) + 0.7152 * Double(img.pixels[idx + 1]) + 0.0722 * Double(img.pixels[idx + 2])
                 let b = 0.2126 * Double(ref.pixels[idx]) + 0.7152 * Double(ref.pixels[idx + 1]) + 0.0722 * Double(ref.pixels[idx + 2])
-                if a > 0.03 && a < 0.75 && b > 0.03 && b < 0.75 {
+                if a > 0.03 && b > 0.03 && isUsable(i, p) && isUsable(refIdx, p) {
                     ratios.append(a / b)
                 }
             }
@@ -420,7 +585,7 @@ public enum RawLoader {
         let refExif = exifExposureScore(refImg.metadata)
         var relExposures = [Double](repeating: 1.0, count: ordered.count)
         for i in ordered.indices where i != refIdx {
-            let photoR = photometricRatio(ordered[i], to: refImg)
+            let photoR = photometricRatio(i)
             if let r0 = refExif, let ri = exifExposureScore(ordered[i].metadata), r0 > 0, ri > 0 {
                 let exifR = ri / r0
                 if let pr = photoR, abs(log2(max(pr / exifR, 1e-6))) > 0.12 {
@@ -456,7 +621,7 @@ public enum RawLoader {
                     let r = max(0.0, px[idx])
                     let g = max(0.0, px[idx + 1])
                     let bl = max(0.0, px[idx + 2])
-                    let m = max(r, max(g, bl))
+                    let m = max(max(r, max(g, bl)), sensor[b].isEmpty ? 0 : Float(sensor[b][p]) / 255)
                     let clipW: Float
                     if m >= 0.96 {
                         clipW = 0.0

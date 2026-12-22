@@ -16,7 +16,7 @@ struct FFTUniforms {
     uint log2W;
     uint log2H;
     uint padR;       // clamp-to-edge padding radius (px) so boundaries have zero wrap-around or darkening
-    uint pad0;
+    uint pair;       // forward rows: 0 = red and green, 1 = blue. Inverse rows: number of pairs
     float maxRadiusPx; // physical max radius mapped to PSF_LUT_LEN - 1
     float psfNorm;     // 1.0 / exact 2D discrete PSF sum (energy conservation == 1.0)
     float pad1;
@@ -153,6 +153,8 @@ kernel void fft_psf_cols_fwd(
 
 // ---------------------------------------------------------------------------
 // Image 2D Convolution (3 fused SRAM passes: rows fwd -> cols fwd*PSF*inv -> rows inv)
+// The PSF is real and symmetric, so its spectrum is real and one complex transform carries two channels: red in the real
+// part and green in the imaginary part. Blue needs a second transform, run only for stocks whose blue layer halates.
 // ---------------------------------------------------------------------------
 inline int mapPaddedCoord(uint idx, uint imgDim, uint fftDim, uint padR) {
     if (idx < imgDim) {
@@ -184,15 +186,16 @@ kernel void fft_img_rows_fwd(
     int sy = mapPaddedCoord(row, u.imgH, u.fftH, u.padR);
 
     for (uint x = tid; x < N; x += tgSize) {
-        float val = 0.0f;
+        float2 val = float2(0.0f);
         if (sy >= 0) {
             int sx = mapPaddedCoord(x, u.imgW, N, u.padR);
             if (sx >= 0) {
-                val = qBaseTex.read(uint2(uint(sx), uint(sy))).a;
+                float3 base = qBaseTex.read(uint2(uint(sx), uint(sy))).rgb;
+                val = (u.pair == 0) ? base.rg : float2(base.b, 0.0f);
             }
         }
         uint rev = reverse_bits(x) >> shift;
-        buf[rev] = float2(val, 0.0f);
+        buf[rev] = val;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -246,7 +249,7 @@ kernel void fft_img_cols_convolve(
 }
 
 kernel void fft_img_rows_inv(
-    device const float2 *imgBuf [[buffer(0)]],
+    device float2 *imgBuf [[buffer(0)]], // one fftW * fftH plane per pair
     texture2d<float, access::write> haloOutTex [[texture(0)]],
     constant FFTUniforms &u [[buffer(1)]],
     uint row [[threadgroup_position_in_grid]],
@@ -259,19 +262,28 @@ kernel void fft_img_rows_inv(
     threadgroup float2 buf[FFT_MAX_N];
     uint N = u.fftW;
     uint shift = 32u - u.log2W;
-    uint base = row * N;
-
-    for (uint x = tid; x < N; x += tgSize) {
-        uint rev = reverse_bits(x) >> shift;
-        buf[rev] = imgBuf[base + x];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    fft1DInPlace(buf, N, u.log2W, -1.0f, tid, tgSize);
-
+    uint plane = N * u.fftH;
     float invN = 1.0f / float(N);
+
+    for (uint pair = 0; pair < u.pair; ++pair) {
+        uint base = pair * plane + row * N;
+        for (uint x = tid; x < N; x += tgSize) {
+            uint rev = reverse_bits(x) >> shift;
+            buf[rev] = imgBuf[base + x];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        fft1DInPlace(buf, N, u.log2W, -1.0f, tid, tgSize);
+
+        for (uint x = tid; x < u.imgW; x += tgSize) {
+            imgBuf[base + x] = max(float2(0.0f), buf[x] * invN);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+
     for (uint x = tid; x < u.imgW; x += tgSize) {
-        float val = max(0.0f, buf[x].x * invN);
-        haloOutTex.write(float4(0.0f, 0.0f, 0.0f, val), uint2(x, row));
+        float2 rg = imgBuf[row * N + x];
+        float b = (u.pair > 1) ? imgBuf[plane + row * N + x].x : 0.0f;
+        haloOutTex.write(float4(rg, b, 1.0f), uint2(x, row));
     }
 }
