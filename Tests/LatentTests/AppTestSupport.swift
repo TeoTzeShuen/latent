@@ -13,21 +13,33 @@ private let testRoot: URL = {
     return dir
 }()
 
+/// Never written to disk: even a removed suite leaves a file in the user's preferences.
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+}
+
 /// Runs the app's view model on throwaway folders, never on the user's catalog or add-ons.
 @MainActor final class TestApp {
     let dir: URL
     let model: DarkroomViewModel
+    /// What the Export tab remembers.
+    let exportTabDefaults: MemoryDefaults
     var catalogDir: URL { dir.appendingPathComponent("Catalog", isDirectory: true) }
 
     /// `reusing` starts the app again on another instance's folder. `prepare` runs before the app starts, for example to put a catalog there.
     init(reusing other: TestApp? = nil, prepare: (_ catalogDir: URL) throws -> Void = { _ in }) async throws {
+        exportTabDefaults = other?.exportTabDefaults ?? MemoryDefaults()
         dir = other?.dir ?? testRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let catalog = dir.appendingPathComponent("Catalog", isDirectory: true)
         try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
         try prepare(catalog)
         // The view model reads this while it is created, with no suspension in between, so tests can't get each other's folder.
         setenv("LATENT_CATALOG_DIR", catalog.path, 1)
-        model = DarkroomViewModel()
+        model = DarkroomViewModel(exportTabDefaults: exportTabDefaults)
         model.library.lightroomImport = .never
         try await wait("the engine") { self.model.worker != nil }
     }
@@ -66,4 +78,9 @@ private let testRoot: URL = {
             try await Task.sleep(for: .milliseconds(20))
         }
     }
+}
+
+extension DarkroomViewModel {
+    /// Full size, in the format's usual colour space.
+    func startExport(to url: URL, format: ExportFormat) { startExport(to: url, settings: ExportSettings(format: format)) }
 }

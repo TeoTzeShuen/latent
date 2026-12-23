@@ -84,10 +84,12 @@ struct LatentApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(before: .toolbar) {
-                Button("Light Table") { model.library.setTab(.lightTable) }
+                Button("Light Table") { model.library.switchTab(to: .lightTable) }
                     .disabled(model.library.tab == .lightTable)
-                Button("Darkroom") { model.library.setTab(.darkroom) }
+                Button("Darkroom") { model.library.switchTab(to: .darkroom) }
                     .disabled(model.library.tab == .darkroom)
+                Button("Export") { model.library.switchTab(to: .export) }
+                    .disabled(model.library.tab == .export)
                 Toggle("Group by Day", isOn: Binding(
                     get: { model.library.groupByDay }, set: { model.library.groupByDay = $0 }
                 ))
@@ -102,6 +104,7 @@ struct LatentApp: App {
                     model.showInspector.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .control])
+                .disabled(model.library.tab == .export)
 
                 Button(model.showInfoOverlay ? "Hide Render Info" : "Show Render Info") {
                     model.showInfoOverlay.toggle()
@@ -117,6 +120,7 @@ struct LatentApp: App {
                     model.showFilmStrip.toggle()
                 }
                 .keyboardShortcut("f", modifiers: [.command, .option])
+                .disabled(model.library.tab == .export)
 
                 Divider()
             }
@@ -165,29 +169,20 @@ struct LatentApp: App {
                 .keyboardShortcut("d", modifiers: .command)
                 .disabled(model.library.tab != .darkroom || !model.canDevelop)
 
-                Button("Export Image…") {
-                    model.presentExportPanel()
-                }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.library.tab != .darkroom || !model.canDevelop)
+                let export = model.exportCommand
+                Button(export.title) { export.run?() }
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .disabled(export.run == nil)
             }
 
             CommandGroup(replacing: .undoRedo) {
-                let library = model.library
-                let onTable = library.tab == .lightTable
-                // In crop mode ⌘Z steps back inside the session (one drag, ratio, angle or Level).
-                let cropping = model.isCropping
-                Button(cropping ? "Undo Crop Step" : onTable ? library.undoLabel.map { "Undo \($0)" } ?? "Undo" : model.undoMenuTitle) {
-                    cropping ? model.cropUndo() : onTable ? library.undo() : model.undo()
-                }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(cropping ? model.cropSession?.editor.canUndo != true : onTable ? library.undoLabel == nil : !model.canUndo)
-
-                Button(cropping ? "Redo Crop Step" : onTable ? library.redoLabel.map { "Redo \($0)" } ?? "Redo" : model.redoMenuTitle) {
-                    cropping ? model.cropRedo() : onTable ? library.redo() : model.redo()
-                }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(cropping ? model.cropSession?.editor.canRedo != true : onTable ? library.redoLabel == nil : !model.canRedo)
+                let undo = model.undoCommand, redo = model.redoCommand
+                Button(undo.title) { undo.run?() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(undo.run == nil)
+                Button(redo.title) { redo.run?() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(redo.run == nil)
             }
 
             CommandGroup(after: .pasteboard) {
@@ -304,6 +299,42 @@ struct LatentApp: App {
 
         Settings {
             LatentSettingsView(model: model)
+        }
+    }
+}
+
+/// A menu command that depends on the tab. `run` is nil when it is disabled.
+struct TabCommand {
+    let title: String
+    let run: (@MainActor () -> Void)?
+}
+
+extension DarkroomViewModel {
+    /// In crop mode ⌘Z steps back inside the session (one drag, ratio, angle or Level). In the Export tab the change would be out of sight.
+    var undoCommand: TabCommand {
+        if isCropping { return TabCommand(title: "Undo Crop Step", run: cropSession?.editor.canUndo == true ? cropUndo : nil) }
+        return switch library.tab {
+        case .lightTable: TabCommand(title: library.undoLabel.map { "Undo \($0)" } ?? "Undo", run: library.undoLabel == nil ? nil : library.undo)
+        case .darkroom: TabCommand(title: undoMenuTitle, run: canUndo ? undo : nil)
+        case .export: TabCommand(title: "Undo", run: nil)
+        }
+    }
+
+    var redoCommand: TabCommand {
+        if isCropping { return TabCommand(title: "Redo Crop Step", run: cropSession?.editor.canRedo == true ? cropRedo : nil) }
+        return switch library.tab {
+        case .lightTable: TabCommand(title: library.redoLabel.map { "Redo \($0)" } ?? "Redo", run: library.redoLabel == nil ? nil : library.redo)
+        case .darkroom: TabCommand(title: redoMenuTitle, run: canRedo ? redo : nil)
+        case .export: TabCommand(title: "Redo", run: nil)
+        }
+    }
+
+    /// ⇧⌘E: the save dialog for the open photo, or the tab for the selected ones.
+    var exportCommand: TabCommand {
+        switch library.tab {
+        case .darkroom: TabCommand(title: "Export Image…", run: canDevelop ? presentExportPanel : nil)
+        case .lightTable: TabCommand(title: "Export Photos…") { [library] in library.switchTab(to: .export) }
+        case .export: TabCommand(title: "Export Photos…", run: nil)
         }
     }
 }

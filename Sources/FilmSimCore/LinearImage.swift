@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-public enum WorkingColorSpace: String, Sendable, CaseIterable {
+public enum WorkingColorSpace: String, Codable, Sendable, CaseIterable {
     case linearSRGB = "srgb"
     case linearDisplayP3 = "p3"
     case linearRec2020 = "rec2020"

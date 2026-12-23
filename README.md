@@ -88,10 +88,15 @@ python3 scripts/generate_packs.py --list
 
 ## The App
 
-Latent has two tabs. The **Light Table** is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look
-closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. The **Darkroom** (`D`, `G` to go back) edits one
-photo. Photos are never moved or changed. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
-In the Darkroom, `R` crops and tilts the photo (ratios, 90° turns, or drag a line along the horizon to level it); the film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed.
+Latent has three tabs. Your original photos are never moved or changed.
+
+The **Light Table** (`G`) is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
+
+The **Darkroom** (`D`) edits one photo. `R` crops and tilts it (ratios, 90° turns, or drag a line along the horizon to level it). The film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed. `⇧⌘E` exports the open photo.
+
+The **Export** tab (`⇧⌘E` on the Light Table) develops all selected photos at full resolution and saves them to a folder. It can save two versions of each at once, such as a TIFF and a small JPEG. You can keep editing meanwhile: **Develop** goes first, and later edits don't change the running export. Existing files are only replaced if you say so, and photos that failed are listed with the reason and can be tried again.
+
+Both ways of exporting write TIFF (16-bit or 32-bit float), 16-bit PNG or JPEG, at full size or scaled down to a long edge, in Display P3 or sRGB. Capture details are kept, the GPS location only on request.
 
 ## Quick Start
 

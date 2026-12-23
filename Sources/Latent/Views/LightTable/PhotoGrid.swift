@@ -71,7 +71,8 @@ struct PhotoGrid: NSViewRepresentable {
             self.grid = grid
             grid.onDoubleClick = { [weak self] path in
                 guard let self, let id = id(at: path) else { return }
-                model.library.openInDarkroom(id)
+                let library = model.library
+                FloatingTabs.shared.slide(to: .darkroom) { library.openInDarkroom(id) }
             }
             grid.onModifiedClick = { [weak self] path, extend in
                 guard let self, let id = id(at: path) else { return }
@@ -281,7 +282,7 @@ struct PhotoGrid: NSViewRepresentable {
             }
             let missing = library.frame(id)?.isOffline == true
             if missing { add("Locate…") { [model] in model.locateFrame(id) } }
-            add("Open in Darkroom", enabled: !missing) { library.openInDarkroom(id) }
+            add("Open in Darkroom", enabled: !missing) { FloatingTabs.shared.slide(to: .darkroom) { library.openInDarkroom(id) } }
             menu.addItem(.separator())
             add("Pick") { library.setFlag(.pick) }
             add("Reject") { library.setFlag(.reject) }

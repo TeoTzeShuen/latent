@@ -312,6 +312,12 @@ actor RenderWorker {
         return (nil, fullSession, fullImage)
     }
 
+    /// The develop of the open photo, if it is just what a batch wants. Not its session, which the batch would have to share with Develop.
+    func developedImage(frameID: UUID, source: FrameSource, options: RenderOptions, addonsRevision: UInt64) -> LinearImage? {
+        guard activeFrameID == frameID, activeSource?.isSameDecode(as: source) == true else { return nil }
+        return developedCache.cachedImage(frameID: frameID, options: options, addonsRevision: addonsRevision)
+    }
+
     /// Keeps an export's session and developed image for the next Develop or Export, if `source` is still the loaded frame.
     func keepExport(
         frameID: UUID, source: FrameSource, session: FilmRenderSession,
@@ -625,10 +631,23 @@ final class DarkroomViewModel {
 
     // Export state (DarkroomViewModel+Export.swift)
     var exportJob: ExportJob?
-    /// How the last export ended, shown in both tabs. A failure stays until it is dismissed.
+    /// How the last export ended, shown in every tab. A failure stays until it is dismissed.
     var exportNotice: String?
-    var exportFailed = false
     var quitAfterExport: QuitAfterExport?
+    @ObservationIgnored var endings = ExportEndings()
+    /// Replaced in tests, which mustn't quit.
+    @ObservationIgnored var takeQuitStep: @MainActor (QuitStep) -> Void = DarkroomViewModel.take
+
+    // Batch export (BatchExport.swift)
+    /// The running batch, or the last one with its results until it is set to nil. A running one stays: cancel it first.
+    var batch: BatchExport? {
+        didSet {
+            if batch == nil, let oldValue, oldValue.isRunning { batch = oldValue }
+        }
+    }
+    let exportTab: ExportTabModel
+    /// Starts the Develop or single export that waits for the batch's running photo. Only `takeTurn` sets it.
+    var waitingTurn: (@MainActor () -> Void)?
 
     // Proxy cache & batch preview generation
     static let proxyCacheCapacityKey = "proxyCacheCapacity"
@@ -791,7 +810,7 @@ final class DarkroomViewModel {
     private let catalogSaveQueue = DispatchQueue(label: "app.latent.catalog-save", qos: .utility)
     /// The catalog on disk belongs to a newer Latent, is in use by another running copy or can't be read now: never write it.
     private var catalogIsReadOnly = false
-    /// Why changes aren't being saved, for as long as that is so. Shown in both tabs.
+    /// Why changes aren't being saved, for as long as that is so. Shown in every tab.
     private(set) var unsavedReason: String?
     /// False when the catalog wasn't loaded completely: its photos' thumbnails and copies are kept.
     private(set) var canPrunePhotoFiles = false
@@ -840,9 +859,11 @@ final class DarkroomViewModel {
         min(max(proxyCacheCapacity, Self.proxyCacheCapacityRange.lowerBound), Self.proxyCacheCapacityRange.upperBound)
     }
 
-    init() {
+    init(exportTabDefaults: UserDefaults = .standard) {
+        exportTab = ExportTabModel(defaults: exportTabDefaults)
         thumbnails = ThumbnailStore(store: catalogStore)
         library.model = self
+        exportTab.model = self
         reloadAddons(triggerRender: false)
         if let initial = stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first {
             self.stockID = initial.id
@@ -1473,8 +1494,8 @@ final class DarkroomViewModel {
             }
             statusNotice = "Imported \(parts.joined(separator: ", "))\(notes.isEmpty ? "" : " (\(notes.joined(separator: ", ")))")."
         }
-        // The Light Table doesn't show `statusNotice`.
-        if total > 0, library.tab == .lightTable, let notice = statusNotice { library.show(notice) }
+        // Only the Darkroom shows `statusNotice`.
+        if total > 0, library.tab != .darkroom, let notice = statusNotice { library.show(notice) }
     }
 
     func openAddonsFolder() {
@@ -1810,10 +1831,10 @@ final class DarkroomViewModel {
         Task { await worker.unload(generation: generation) }
     }
 
-    /// On the Light Table with another photo in focus the open one is only a step away from being closed: its developed picture
+    /// Outside the Darkroom with another photo in focus the open one is only a step away from being closed: its developed picture
     /// stays, but what another develop of it would start from is freed.
     func releaseFullResolutionIfAway() {
-        guard let worker, let id = activeFrameID, library.tab == .lightTable, library.focusID != id, !isDeveloping else { return }
+        guard let worker, let id = activeFrameID, library.tab != .darkroom, library.focusID != id, !isDeveloping else { return }
         Task { await worker.releaseFullResolution(keepingDeveloped: true) }
     }
 
@@ -1841,7 +1862,7 @@ final class DarkroomViewModel {
             try? await Task.sleep(for: .milliseconds(150))
             guard let self, self.heldCanvas?.id == held.id else { return }
             self.clearDisplayedPhoto()
-            if self.library.tab == .darkroom, self.stripRenderedFor.values.contains(where: { $0.source.frameID != self.activeFrameID }) {
+            if self.library.tab != .lightTable, self.stripRenderedFor.values.contains(where: { $0.source.frameID != self.activeFrameID }) {
                 self.clearFilmStrip()
             }
         }
@@ -2070,7 +2091,7 @@ final class DarkroomViewModel {
                 self.loadedStamp = stamp
                 self.isLoadingFrame = false
                 self.clearDisplayedPhoto()
-                if self.library.tab == .darkroom { self.clearFilmStrip() }
+                if self.library.tab != .lightTable { self.clearFilmStrip() }
                 // The file may have disappeared while the app was running: show it as offline, not a LibRaw error.
                 if let i = self.frames.firstIndex(where: { $0.id == frameID }), self.frames[i].fileRef != nil {
                     if self.frames[i].resolveFileRefs() { self.scheduleCatalogSave() }
@@ -2081,7 +2102,8 @@ final class DarkroomViewModel {
                     }
                 }
                 self.noteUnreadable(frameID, error)
-                self.errorMessage = self.unreadableMessage(frameID, error) ?? "Failed to load frame: \(error.localizedDescription)"
+                self.errorMessage = self.library.frame(frameID).flatMap { self.unreadableMessage($0, error) }
+                    ?? "Failed to load frame: \(error.localizedDescription)"
             }
         }
         requestLeftPreviews()
@@ -2089,8 +2111,8 @@ final class DarkroomViewModel {
 
     /// What to say about a photo whose file the decoder refused; nil for other errors, and for a bracket merge whose files can be
     /// read but don't fit together: those say themselves what is wrong.
-    private func unreadableMessage(_ frameID: UUID, _ error: Error) -> String? {
-        guard let error = error as? RawLoaderError, let frame = library.frame(frameID) else { return nil }
+    func unreadableMessage(_ frame: RollFrame, _ error: Error) -> String? {
+        guard let error = error as? RawLoaderError else { return nil }
         if (frame.bracketURLs?.count ?? 0) >= 2 {
             if case .unsupportedFormat = error { return nil }
             return "A file of “\(frame.name)” can't be read. It may be damaged, or a type Latent doesn't support."
@@ -2528,18 +2550,29 @@ final class DarkroomViewModel {
     // MARK: - Full-Resolution Crystal Develop & Export
 
     func developFullResolution() {
-        guard canDevelop, let worker, let frameID = activeFrameID else { return }
+        guard canDevelop, worker != nil else { return }
         endCropSession(apply: true)
         if reloadOpenPhotoIfOutdated() { return }
+        isDeveloping = true
+        developProgress = 0.0
+        errorMessage = nil
+        statusNotice = nil
+        takeTurn { self.startDevelop() }
+        if let photo = waitsForPhoto { developBannerText = "Starts after \(photo)" }
+    }
+
+    /// With the photo and settings as they are when its turn comes. Opening another photo has cancelled it.
+    private func startDevelop() {
+        guard let worker, let frameID = activeFrameID, isOpenPhotoReady, !reloadOpenPhotoIfOutdated() else {
+            isDeveloping = false
+            if activeFrame?.isOffline == true { errorMessage = "Develop failed: the photo’s file can’t be found." }
+            return advance()
+        }
         let cancelFlag = AtomicCancelFlag()
         let jobToken = UUID()
         activeCancelFlag = cancelFlag
         activeJobToken = jobToken
-        isDeveloping = true
-        developProgress = 0.0
         developBannerText = "Developing silver halide crystals…"
-        errorMessage = nil
-        statusNotice = nil
 
         let opts = currentDevelopOptions
         runningDevelopOptions = opts
@@ -2548,6 +2581,7 @@ final class DarkroomViewModel {
             defer {
                 runningDevelopOptions = nil
                 releaseFullResolutionIfAway()
+                advance()
             }
             do {
                 try await ensureFullImage(
@@ -2630,31 +2664,18 @@ final class DarkroomViewModel {
     private func isCurrentDevelop(_ options: RenderOptions) -> Bool { currentDevelopOptions == options }
 
     func cancelDevelop() {
+        if isDeveloping, waitingTurn != nil {
+            waitingTurn = nil
+            isDeveloping = false
+            statusNotice = "Development cancelled"
+        }
         activeCancelFlag?.cancel()
         activeCancelFlag = nil
     }
 
-    @MainActor
-    private final class SavePanelFormatSync: NSObject {
-        weak var panel: NSSavePanel?
-        weak var popup: NSPopUpButton?
-
-        init(panel: NSSavePanel, popup: NSPopUpButton) {
-            self.panel = panel
-            self.popup = popup
-        }
-
-        @objc func formatChanged(_ sender: NSPopUpButton) {
-            guard let panel else { return }
-            let isPNG = (sender.indexOfSelectedItem == 2)
-            let targetExt = isPNG ? "png" : "tiff"
-            panel.allowedContentTypes = [isPNG ? .png : .tiff]
-
-            let currentName = panel.nameFieldStringValue
-            let stem = (currentName as NSString).deletingPathExtension
-            let updated = stem.isEmpty ? "export.\(targetExt)" : "\(stem).\(targetExt)"
-            panel.nameFieldStringValue = updated
-        }
+    /// "DSC01234_portra400": how the files of the save dialog and of a batch are called, without ending.
+    nonisolated static func exportName(of frame: RollFrame?, film: String) -> String {
+        ExportFiles.baseName(photo: frame?.sourceURL?.deletingPathExtension().lastPathComponent ?? "latent_chart", film: film)
     }
 
     func presentExportPanel() {
@@ -2663,51 +2684,20 @@ final class DarkroomViewModel {
         let panel = NSSavePanel()
         panel.title = "Export Developed Image"
         panel.canCreateDirectories = true
-        panel.allowedContentTypes = [.tiff]
+        let form = ExportSettingsModel(.stored())
+        panel.allowedContentTypes = [form.settings.format.utType]
 
-        let baseName: String
-        if let url = activeFrame?.sourceURL {
-            baseName = url.deletingPathExtension().lastPathComponent
-        } else {
-            baseName = "latent_chart"
-        }
-        panel.nameFieldStringValue = "\(baseName)_\(stockID).tiff"
+        panel.nameFieldStringValue = "\(Self.exportName(of: activeFrame, film: stockID)).\(form.settings.format.fileExtension)"
 
-        // Format picker accessory view (live-syncs NSSavePanel extension & UTType so overwrite confirmation matches final file)
-        let formatPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 250, height: 26), pullsDown: false)
-        formatPopup.addItems(withTitles: [
-            "TIFF 16-bit (Display P3)",
-            "TIFF 32-bit Float (Linear P3)",
-            "PNG 16-bit (Display P3)"
-        ])
-        let formatSync = SavePanelFormatSync(panel: panel, popup: formatPopup)
-        formatPopup.target = formatSync
-        formatPopup.action = #selector(SavePanelFormatSync.formatChanged(_:))
+        // The open panel changes the ending by itself with the type, also for its overwrite question. It ignores a new `nameFieldStringValue`.
+        form.onFormatChange = { [weak panel] in panel?.allowedContentTypes = [$0.utType] }
+        panel.accessoryView = ExportSettingsView.panelAccessory(form)
 
-        let label = NSTextField(labelWithString: "Format:")
-        let stack = NSStackView(views: [label, formatPopup])
-        stack.orientation = .horizontal
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        panel.accessoryView = stack
-
-        let response = withExtendedLifetime(formatSync) {
-            panel.runModal()
-        }
-        guard response == .OK, let outURL = panel.url else { return }
+        guard panel.runModal() == .OK, let outURL = panel.url else { return }
+        let settings = form.finished()
+        settings.store()
         guard activeFrameID == frameID else { return }
-
-        let format: ExportFormat
-        switch formatPopup.indexOfSelectedItem {
-        case 1:
-            format = .tiff32
-        case 2:
-            format = .png16
-        default:
-            format = .tiff16
-        }
-
-        startExport(to: outURL, format: format)
+        startExport(to: outURL, settings: settings)
     }
 
     // MARK: - Histogram
@@ -2852,9 +2842,13 @@ final class DarkroomViewModel {
         return true
     }
 
-    /// The photo the strip previews: the open frame, or the Light Table's focused photo.
+    /// The photo the strip previews: the open frame, or the Light Table's focused photo. The Export tab has no strip.
     var stripFrameID: UUID? {
-        library.tab == .darkroom ? activeFrameID : library.focusID
+        switch library.tab {
+        case .darkroom: activeFrameID
+        case .lightTable: library.focusID
+        case .export: nil
+        }
     }
 
     private var stripBaseOptions: RenderOptions {
@@ -2910,9 +2904,10 @@ final class DarkroomViewModel {
 
     /// Strip click: a stock becomes the frame's stock; a recipe is applied as usual.
     func selectStripItem(_ item: FilmStripItem) {
-        if library.tab == .lightTable {
-            library.applyFilm(item)
-            return
+        switch library.tab {
+        case .lightTable: return library.applyFilm(item)
+        case .export: return
+        case .darkroom: break
         }
         switch item.kind {
         case let .stock(id, _):
@@ -3058,5 +3053,17 @@ final class DarkroomViewModel {
             return String(format: "%.2f s", ms / 1000.0)
         }
         return String(format: "%.1f ms", ms)
+    }
+}
+
+extension FilmStockProfile {
+    /// "Kodak Portra 400" → "Portra 400"; "Liminal 640T (Remjet-Free Tungsten)" → "Liminal 640T".
+    var shortName: String {
+        var name = name
+        if let paren = name.firstIndex(of: "(") {
+            name = String(name[..<paren]).trimmingCharacters(in: .whitespaces)
+        }
+        if name.hasPrefix("Kodak ") { name.removeFirst(6) }
+        return name
     }
 }

@@ -165,11 +165,17 @@ extension DarkroomViewModel {
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.startLibrarySweep() }
+                MainActor.assumeIsolated {
+                    self?.startLibrarySweep()
+                    self?.exportTab.lookForFolderIfOpen()
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.startLibrarySweep(onlyChanged: true) }
+            MainActor.assumeIsolated {
+                self?.startLibrarySweep(onlyChanged: true)
+                self?.exportTab.lookForFolderIfOpen()
+            }
         }
     }
 

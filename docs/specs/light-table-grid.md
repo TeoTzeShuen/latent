@@ -204,7 +204,7 @@ none. "Read Lightroom Flags and Ratings" does the same for photos already added.
   internal disk) and renews what is out of date. Thumbnails of older versions, which don't say what file they show, are kept unless the photo is newer.
 - Locating one missing photo also relinks others from the same old folder that are next to it.
 - TIFFs inside an added folder are skipped (usually exports); they can still be added directly.
-- The minimum window width is 1180 (was 1120), and the Darkroom's zoom slider hides below 1330, so Develop stays visible.
+- The minimum window width is 1180 (was 1120). Below 1420 the Darkroom's toolbar gives up the zoom slider with − and +, and moves Split and Export into the "…" menu, so Develop stays visible (since `batch-export.md`; before the third tab only the slider, below 1330).
 - Return in the search field keeps the search, Escape clears it.
 
 **Not tested:** Increase Contrast, VoiceOver by ear (labels were checked in the accessibility tree), the right-click menu, and XMP flags written

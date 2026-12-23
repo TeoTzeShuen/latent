@@ -285,6 +285,26 @@ public final class AddonLibrary: @unchecked Sendable {
         reload()
     }
 
+    /// What is loaded now, with the same `revision`. It stays like that when this library reloads.
+    public func copy() -> AddonLibrary { AddonLibrary(copying: self) }
+
+    private init(copying other: AddonLibrary) {
+        other.lock.lock()
+        defer { other.lock.unlock() }
+        rootURL = other.rootURL
+        revisionCounter = other.revisionCounter
+        stocksByID = other.stocksByID
+        orderedStockIDs = other.orderedStockIDs
+        papersByID = other.papersByID
+        orderedPaperIDs = other.orderedPaperIDs
+        lutsByID = other.lutsByID
+        orderedLUTIDs = other.orderedLUTIDs
+        recipesByID = other.recipesByID
+        orderedRecipeIDs = other.orderedRecipeIDs
+        warnings = other.warnings
+        parsedLUTs = other.parsedLUTs
+    }
+
     public static func defaultUserAddonsRoot() -> URL {
         if let env = ProcessInfo.processInfo.environment["LATENT_ADDONS_DIR"], !env.isEmpty {
             return URL(fileURLWithPath: (env as NSString).expandingTildeInPath, isDirectory: true)

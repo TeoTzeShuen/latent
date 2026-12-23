@@ -360,6 +360,7 @@ private let synth = "render --synthetic -o x.tiff"
     ("render --synthetic -o x", ["x", ".png, .tif or .tiff"]),
     ("render --synthetic -o x.png --format tiff16", ["x.png", "--format tiff16"]),
     ("render --synthetic -o x.tif --format png16", ["x.tif", "--format png16"]),
+    ("\(synth) --format jpeg", ["Invalid --format (use tiff16, tiff32, png16)"]),
     ("render --synthetic -o folder.png", ["folder.png", "folder"]),
     ("render missing.dng -o x.jpg", ["x.jpg"]),
     ("render photo.tiff -o folder/../photo.tiff", ["replace the input", "photo.tiff"]),

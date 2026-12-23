@@ -9,21 +9,24 @@ struct DarkroomRootView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: sidebarVisibility) {
             Group {
-                if model.library.tab == .lightTable {
-                    LibrarySidebar(model: model)
-                } else {
-                    FrameListSidebar(model: model)
+                switch model.library.tab {
+                case .lightTable, .export: LibrarySidebar(model: model)
+                case .darkroom: FrameListSidebar(model: model)
                 }
             }
             .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 340)
         } detail: {
             Group {
-                if model.library.tab == .lightTable {
+                switch model.library.tab {
+                case .lightTable:
                     LightTableView(model: model)
                         .toolbar { LightTableToolbar(model: model) }
-                } else {
+                case .darkroom:
                     darkroom
                         .toolbar { DarkroomToolbar(model: model) }
+                case .export:
+                    ExportTabView(model: model)
+                        .toolbar { ExportToolbar(model: model) }
                 }
             }
                 .overlay { dropHighlight }
@@ -31,7 +34,7 @@ struct DarkroomRootView: View {
                 .navigationTitle(model.windowTitle)
                 .navigationSubtitle(model.windowSubtitle)
         }
-        .onGeometryChange(for: Bool.self, of: { $0.size.width < 1330 }, action: { model.isWindowNarrow = $0 })
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 1420 }, action: { model.isWindowNarrow = $0 })
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }
@@ -102,7 +105,7 @@ struct DarkroomRootView: View {
                 VStack(spacing: 10) {
                     Text("No photo open")
                         .font(.system(size: 15, weight: .semibold))
-                    Button("Choose One on the Light Table") { model.library.setTab(.lightTable) }
+                    Button("Choose One on the Light Table") { model.library.switchTab(to: .lightTable) }
                 }
             }
 

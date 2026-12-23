@@ -43,13 +43,7 @@ struct CanvasProgressCapsules: View {
             ExportCapsule(model: model)
 
             if model.isDeveloping {
-                ProgressCapsule(
-                    text: model.developBannerText,
-                    fraction: Double(model.developProgress),
-                    showPercent: true,
-                    cancelHelp: "Cancel",
-                    cancel: model.cancelDevelop
-                )
+                DevelopCapsule(model: model)
             } else if model.batchProgress == nil, let notice = model.statusNotice {
                 HStack(spacing: 8) {
                     Text(notice)
@@ -77,38 +71,101 @@ struct CanvasProgressCapsules: View {
     }
 }
 
-/// The running export with its progress and Cancel, then how it ended. In both tabs.
-struct ExportCapsule: View {
-    @Bindable var model: DarkroomViewModel
+struct DevelopCapsule: View {
+    let model: DarkroomViewModel
 
     var body: some View {
-        if let job = model.exportJob {
-            ProgressCapsule(
-                text: "Exporting \(job.fileName)…",
-                fraction: Double(job.progress),
-                showPercent: true,
-                cancelHelp: "Cancel export",
-                cancel: model.cancelExport
-            )
-            .font(.system(size: 11.5))
-        } else if let notice = model.exportNotice {
-            HStack(spacing: 8) {
-                Text(notice)
-                    .lineLimit(3)
-                Button {
-                    model.exportNotice = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(DarkroomTheme.secondaryText)
+        ProgressCapsule(
+            text: model.developBannerText,
+            fraction: Double(model.developProgress),
+            showPercent: model.waitingTurn == nil,
+            cancelHelp: "Cancel",
+            cancel: model.cancelDevelop
+        )
+    }
+}
+
+/// The running batch and single export with their progress and Cancel, then how they ended.
+struct ExportCapsule: View {
+    @Bindable var model: DarkroomViewModel
+    /// Not in the Export tab, where the list shows it.
+    var showsBatch = true
+
+    var body: some View {
+        Group {
+            if showsBatch, let batch = model.batch {
+                if batch.isRunning {
+                    ProgressCapsule(
+                        text: "Exporting \(batch.position) of \(batch.photos.count)",
+                        fraction: batch.fractionDone,
+                        showPercent: false,
+                        cancelHelp: "Cancel export",
+                        cancel: batch.cancel,
+                        open: openTab
+                    )
+                } else if !batch.isEndSeen {
+                    notice(batch.summary, open: openTab) { batch.isEndSeen = true }
                 }
-                .buttonStyle(.borderless)
-                .help("Dismiss")
-                .accessibilityLabel("Dismiss")
             }
-            .font(.system(size: 11.5))
-            .floatingCapsule()
-            .frame(maxWidth: 560)
+            if let job = model.exportJob {
+                let photo = model.waitsForPhoto
+                ProgressCapsule(
+                    text: photo.map { "\(job.fileName) starts after \($0)" } ?? "Exporting \(job.fileName)…",
+                    fraction: Double(job.progress),
+                    showPercent: photo == nil,
+                    cancelHelp: "Cancel export",
+                    cancel: model.cancelExport
+                )
+            } else if let text = model.exportNotice {
+                notice(text) { model.exportNotice = nil }
+            }
         }
+        .font(.system(size: 11.5))
+    }
+
+    private func openTab() { model.library.switchTab(to: .export) }
+
+    private func notice(_ text: String, open: (() -> Void)? = nil, dismiss: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            CapsuleText(text: text, open: open)
+                .lineLimit(3)
+            Button(action: dismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(DarkroomTheme.secondaryText)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss")
+        }
+        .floatingCapsule()
+        .frame(maxWidth: 560)
+    }
+}
+
+/// Text that opens the Export tab when clicked, if `open` is given.
+private struct CapsuleText: View {
+    let text: String
+    let open: (() -> Void)?
+
+    var body: some View {
+        if let open {
+            Button(action: open) {
+                Text(text)
+                    .multilineTextAlignment(.leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open the Export tab")
+        } else {
+            Text(text)
+        }
+    }
+}
+
+extension BatchExport {
+    /// Of the whole batch, with the running photo's develop.
+    var fractionDone: Double {
+        min((Double(photos.count - counts.left) + Double(progress)) / Double(max(photos.count, 1)), 1)
     }
 }
 
@@ -118,10 +175,11 @@ private struct ProgressCapsule: View {
     let showPercent: Bool
     let cancelHelp: String
     let cancel: () -> Void
+    var open: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(text)
+            CapsuleText(text: text, open: open)
                 .lineLimit(1)
             ProgressView(value: min(max(fraction, 0), 1))
                 .progressViewStyle(.linear)

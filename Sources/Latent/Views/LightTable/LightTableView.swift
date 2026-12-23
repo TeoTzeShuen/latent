@@ -14,7 +14,7 @@ struct LightTableView: View {
             .background(Color(nsColor: PhotoCellView.canvasColor))
             .overlay(alignment: .bottom) {
                 VStack(spacing: 2) {
-                    messages
+                    LibraryMessages(model: model)
                     if model.showFilmStrip, !library.isLoupeOpen, library.focusID != nil, !library.selection.isEmpty {
                         FilmStripView(model: model, tab: .lightTable)
                     } else {
@@ -72,10 +72,16 @@ struct LightTableView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
 
-    @ViewBuilder
-    private var messages: some View {
-        ExportCapsule(model: model)
+/// What the Light Table and the Export tab show at the bottom.
+struct LibraryMessages: View {
+    let model: DarkroomViewModel
+    var showsBatch = true
+    private var library: LibraryModel { model.library }
+
+    var body: some View {
+        ExportCapsule(model: model, showsBatch: showsBatch)
         if let warning = model.warningNotice {
             capsule(warning, dismiss: { model.warningNotice = nil })
         }
@@ -226,7 +232,7 @@ struct LightTableToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }.sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
             @Bindable var library = model.library
@@ -293,20 +299,14 @@ struct LightTableToolbar: ToolbarContent {
     }
 }
 
-/// Light Table / Darkroom, in the same place in both tabs.
+/// Light Table / Darkroom / Export, in the same place in every tab. Only the place and the glass: the control is `FloatingTabs`.
+/// The toolbar's own glass would merge with the next item's.
 struct TabSwitch: View {
     let library: LibraryModel
 
     var body: some View {
-        Picker("View", selection: Binding(get: { library.tab }, set: { library.setTab($0) })) {
-            Text("Light Table").tag(LatentTab.lightTable)
-            Text("Darkroom").tag(LatentTab.darkroom)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .tint(DarkroomTheme.amberFill)
-        .fixedSize()
-        .help("Light Table (G) · Darkroom (D)")
-        .accessibilityLabel("View")
+        TabItem(library: library)
+            .glassEffect(.regular, in: Capsule())
+            .padding(.horizontal, 4)
     }
 }

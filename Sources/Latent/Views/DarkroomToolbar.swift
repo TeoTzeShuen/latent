@@ -4,11 +4,13 @@ import SwiftUI
 
 /// The main window's unified toolbar. Leading: (system sidebar toggle), compare, zoom (the window title follows them, as in Photomator).
 /// Trailing: microscopes, history, export, the "…" menu and Develop.
+/// Narrow windows need the room for Develop, which would end up in the overflow menu: there Split and Export are in the "…" menu, and
+/// of the zoom only the presets are left.
 struct DarkroomToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }.sharedBackgroundVisibility(.hidden)
 
         // The sidebar toggle is NavigationSplitView's own button.
         ToolbarItemGroup(placement: .navigation) {
@@ -19,12 +21,14 @@ struct DarkroomToolbar: ToolbarContent {
             .help("Show the unprocessed scan (\\)")
             .disabled(model.isCropping)
 
-            Toggle(isOn: splitBinding) {
-                Label("Split", systemImage: "rectangle.split.2x1")
+            if !model.isWindowNarrow {
+                Toggle(isOn: splitBinding) {
+                    Label("Split", systemImage: "rectangle.split.2x1")
+                }
+                .tint(DarkroomTheme.amberFill)
+                .help("Split before / after (⇧\\)")
+                .disabled(model.isCropping)
             }
-            .tint(DarkroomTheme.amberFill)
-            .help("Split before / after (⇧\\)")
-            .disabled(model.isCropping)
 
             zoomControl
                 .disabled(model.isCropping)
@@ -61,14 +65,16 @@ struct DarkroomToolbar: ToolbarContent {
             }
         }
 
-        ToolbarItem(placement: .primaryAction) {
-            Button {
-                model.presentExportPanel()
-            } label: {
-                Label("Export", systemImage: "square.and.arrow.up")
+        if !model.isWindowNarrow {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.presentExportPanel()
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .help("Export TIFF, PNG or JPEG (⇧⌘E)")
+                .disabled(!model.canDevelop)
             }
-            .help("Export TIFF / PNG (⇧⌘E)")
-            .disabled(!model.canDevelop)
         }
 
         ToolbarItem(placement: .primaryAction) {
@@ -96,33 +102,32 @@ struct DarkroomToolbar: ToolbarContent {
 
     private var zoomControl: some View {
         HStack(spacing: 4) {
-            Button {
-                model.stepZoom(in: false)
-            } label: {
-                Image(systemName: "minus")
-            }
-            .buttonStyle(.borderless)
-            .help("Zoom out")
-            .accessibilityLabel("Zoom out")
-
-            // Narrow windows need the room for Develop, which would end up in the overflow menu.
             if !model.isWindowNarrow {
+                Button {
+                    model.stepZoom(in: false)
+                } label: {
+                    Image(systemName: "minus")
+                }
+                .buttonStyle(.borderless)
+                .help("Zoom out")
+                .accessibilityLabel("Zoom out")
+
                 Slider(value: $model.zoomSliderPosition, in: 0...1)
                     .controlSize(.small)
                     .tint(DarkroomTheme.amber)
                     .frame(width: 90)
                     .help("Zoom")
                     .accessibilityLabel("Zoom")
-            }
 
-            Button {
-                model.stepZoom(in: true)
-            } label: {
-                Image(systemName: "plus")
+                Button {
+                    model.stepZoom(in: true)
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .help("Zoom in")
+                .accessibilityLabel("Zoom in")
             }
-            .buttonStyle(.borderless)
-            .help("Zoom in")
-            .accessibilityLabel("Zoom in")
 
             Menu {
                 Button("Zoom to Fit") { model.resetZoom() }
@@ -143,6 +148,13 @@ struct DarkroomToolbar: ToolbarContent {
 
     private var moreMenu: some View {
         Menu {
+            if model.isWindowNarrow {
+                Button("Export Image…") { model.presentExportPanel() }
+                    .disabled(!model.canDevelop)
+                Toggle("Split Before / After", isOn: splitBinding)
+                    .disabled(model.isCropping)
+                Divider()
+            }
             Button("Copy Settings") { model.copySettings() }
                 .disabled(model.activeFrameID == nil)
             Button(model.copiedFromName.map { "Paste Settings from \($0)" } ?? "Paste Settings") { model.pasteSettings() }
@@ -183,7 +195,9 @@ struct DarkroomToolbar: ToolbarContent {
             }
             .buttonStyle(.glassProminent)
             .tint(DarkroomTheme.amber)
-            .help(model.exportJob == nil ? "Develop the full-resolution crystal render (⌘D)" : "Available when the export is done")
+            .help(model.exportJob != nil ? "Available when the export is done"
+                : model.batch?.isRunning == true ? "Develop after the photo that is being exported (⌘D)"
+                : "Develop the full-resolution crystal render (⌘D)")
             .disabled(!model.canDevelop)
         }
     }
@@ -228,18 +242,33 @@ struct DarkroomToolbar: ToolbarContent {
 }
 
 extension DarkroomViewModel {
-    /// Window title: the active frame's name.
+    /// Window title: the list's name, in the Darkroom the active frame's.
     var windowTitle: String {
-        guard library.tab == .darkroom else { return library.sourceTitle }
-        return activeFrame?.name ?? "Latent"
+        switch library.tab {
+        case .lightTable: library.sourceTitle
+        case .darkroom: activeFrame?.name ?? "Latent"
+        case .export: "Export"
+        }
     }
 
-    /// Window subtitle: size of the picture (after any crop) · stock · readout.
+    /// Window subtitle: how many photos, in the Darkroom size of the picture (after any crop) · stock · readout.
     var windowSubtitle: String {
-        guard library.tab == .darkroom else {
-            let count = library.ids.count, selected = library.selection.count
-            return "\(count) photo\(count == 1 ? "" : "s")" + (selected > 0 ? " · \(selected) selected" : "")
+        switch library.tab {
+        case .lightTable:
+            let selected = library.selection.count
+            return Self.photoCount(library.ids.count) + (selected > 0 ? " · \(selected) selected" : "")
+        case .darkroom:
+            return pictureSubtitle
+        case .export:
+            if let batch { return Self.photoCount(batch.photos.count + batch.leftOut.count) }
+            let selected = library.selection.count, leftOut = selected - exportTab.exportableCount
+            return Self.photoCount(selected) + (leftOut > 0 ? " · \(leftOut) can’t be exported" : "")
         }
+    }
+
+    private static func photoCount(_ count: Int) -> String { "\(count) photo\(count == 1 ? "" : "s")" }
+
+    private var pictureSubtitle: String {
         guard let frame = activeFrame else { return "" }
         var parts: [String] = []
         if let size = frame.croppedSize {

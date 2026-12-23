@@ -1,6 +1,6 @@
 import AppKit
 
-/// Single-letter keys of the Light Table and the culling keys in both tabs. A local event monitor sees them before menus
+/// Single-letter keys of the Light Table, and the culling keys there and in the Darkroom. A local event monitor sees them before menus
 /// and focused controls do, and leaves them alone while text is being typed.
 @MainActor
 enum LibraryKeys {
@@ -8,7 +8,7 @@ enum LibraryKeys {
 
     static func install(_ model: DarkroomViewModel) {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
             MainActor.assumeIsolated { handle(event, model) } ? nil : event
         }
     }
@@ -39,8 +39,11 @@ enum LibraryKeys {
         return true
     }
 
-    /// Returns true when the key was for this monitor, and nothing else should see it.
+    /// Returns true when the key was for this monitor, and nothing else should see it. Clicks only come by so that a tab change that is
+    /// still waiting is done before them.
     static func handle(_ event: NSEvent, _ model: DarkroomViewModel) -> Bool {
+        FloatingTabs.shared.finish()
+        guard event.type == .keyDown else { return false }
         if undoTyping(event) { return true }
         guard let window = event.window, window.identifier?.rawValue.hasPrefix("main") == true,
               window.attachedSheet == nil, NSApp.modalWindow == nil,
@@ -69,12 +72,13 @@ enum LibraryKeys {
     /// What the key does outside crop mode; nil if it isn't handled here.
     private static func action(_ event: NSEvent, _ model: DarkroomViewModel) -> (() -> Void)? {
         let library = model.library
+        if library.tab == .export { return exportAction(event, library) }
         let onTable = library.tab == .lightTable
         switch event.charactersIgnoringModifiers?.lowercased() {
         // Crop: only in the Darkroom (this monitor already leaves text fields alone).
         case "r" where !onTable: return { model.beginCrop() }
-        case "g": return { library.setTab(.lightTable) }
-        case "d": return { library.setTab(.darkroom) }
+        case "g": return { library.switchTab(to: .lightTable) }
+        case "d": return { library.switchTab(to: .darkroom) }
         case "p": return { library.setFlag(.pick) }
         case "x": return { library.setFlag(.reject) }
         case "u": return { library.setFlag(nil) }
@@ -85,6 +89,17 @@ enum LibraryKeys {
         // The microscope's key: nothing to look at in the grid.
         case "m" where onTable: return {}
         default: return onTable ? specialAction(event.keyCode, library) : nil
+        }
+    }
+
+    /// The Export tab: only `G` and `D`. The other keys have nothing to act on there and are kept from beeping.
+    private static func exportAction(_ event: NSEvent, _ library: LibraryModel) -> (() -> Void)? {
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "g": return { library.switchTab(to: .lightTable) }
+        case "d": return { library.switchTab(to: .darkroom) }
+        case let key? where key.count == 1 && "pxu012345rm\\z".contains(key): return {}
+        // delete. Space and return belong to the control that has the keyboard focus.
+        default: return [51, 117].contains(event.keyCode) ? {} : nil
         }
     }
 
@@ -103,7 +118,7 @@ enum LibraryKeys {
         case "r": return { if session.mode == .crop { model.cropDone() } }
         case "h": return { if session.mode == .crop { model.startHorizon() } }
         case "x": return { if session.mode == .crop { session.swapOrientation() } }
-        case "g": return { model.library.setTab(.lightTable) }
+        case "g": return { model.library.switchTab(to: .lightTable) }
         case let k where k.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) || k == "\\": return {}
         default: return nil
         }
@@ -112,7 +127,7 @@ enum LibraryKeys {
     private static func specialAction(_ code: UInt16, _ library: LibraryModel) -> (() -> Void)? {
         switch code {
         case 36, 76: // return, enter
-            return { library.setTab(.darkroom) }
+            return { library.switchTab(to: .darkroom) }
         case 51, 117: // delete
             return { library.removeTargets() }
         case 53: // escape

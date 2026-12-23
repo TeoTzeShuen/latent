@@ -131,7 +131,7 @@ private struct FrameRow: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            thumbnail
+            PhotoThumbnail(image: model.thumbnails.image(frame.id), placeholder: frame.sourceURL == nil ? "checkerboard.rectangle" : "camera.aperture")
                 .frame(width: 46, height: 34)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
                 .opacity(frame.isOffline ? 0.45 : 1)
@@ -169,22 +169,6 @@ private struct FrameRow: View {
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder
-    private var thumbnail: some View {
-        if let image = model.thumbnails.image(frame.id) {
-            Image(decorative: image, scale: 1)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-        } else {
-            ZStack {
-                Color(white: 0.2)
-                Image(systemName: frame.sourceURL == nil ? "checkerboard.rectangle" : "camera.aperture")
-                    .font(.system(size: 14))
-                    .foregroundStyle(DarkroomTheme.secondaryText)
-            }
-        }
-    }
-
     private var subtitle: String {
         if frame.isOffline { return "Offline · Locate…" }
         var parts: [String] = []
@@ -196,18 +180,29 @@ private struct FrameRow: View {
 
     /// The frame's stock: live for the active frame, from its saved edit otherwise.
     private var stockName: String? {
-        if frame.id == model.activeFrameID { return model.activeStock.map(Self.shortName) }
+        if frame.id == model.activeFrameID { return model.activeStock?.shortName }
         guard let id = frame.edit?.settings.stockID else { return nil }
-        return model.stocks.first(where: { $0.id == id }).map(Self.shortName) ?? id
+        return model.stocks.first(where: { $0.id == id })?.shortName ?? id
     }
+}
 
-    /// "Kodak Portra 400" → "Portra 400"; "Liminal 640T (Remjet-Free Tungsten)" → "Liminal 640T".
-    private static func shortName(_ stock: FilmStockProfile) -> String {
-        var name = stock.name
-        if let paren = name.firstIndex(of: "(") {
-            name = String(name[..<paren]).trimmingCharacters(in: .whitespaces)
+/// A list's small thumbnail. Fills its frame.
+struct PhotoThumbnail: View {
+    let image: CGImage?
+    var placeholder = "camera.aperture"
+
+    var body: some View {
+        if let image {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } else {
+            ZStack {
+                Color(white: 0.2)
+                Image(systemName: placeholder)
+                    .font(.system(size: 14))
+                    .foregroundStyle(DarkroomTheme.secondaryText)
+            }
         }
-        if name.hasPrefix("Kodak ") { name.removeFirst(6) }
-        return name
     }
 }

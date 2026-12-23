@@ -5,7 +5,7 @@ import Observation
 import SwiftUI
 
 enum LatentTab: String {
-    case lightTable, darkroom
+    case lightTable, darkroom, export
 }
 
 /// State of the Light Table: which photos are listed, which are selected, rolls, and undoable actions on many photos.
@@ -17,7 +17,9 @@ final class LibraryModel {
 
     // MARK: - View state
 
-    private(set) var tab: LatentTab = LatentTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .lightTable
+    private(set) var tab: LatentTab = LatentTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .lightTable {
+        didSet { FloatingTabs.shared.show(tab) }
+    }
     var source: LibrarySource = .all { didSet { if source != oldValue { refresh() } } }
     var filter = LibraryFilter() { didSet { if filter != oldValue { refresh() } } }
     var sort = LibrarySort(rawValue: UserDefaults.standard.string(forKey: "librarySort") ?? "") ?? .captureTime {
@@ -123,6 +125,7 @@ final class LibraryModel {
             }
         }
         revision &+= 1
+        if tab == .export { model.exportTab.prefillSubfolder() }
     }
 
     /// For changes made elsewhere, which can come in quick runs (slider drags, previews building).
@@ -171,10 +174,13 @@ final class LibraryModel {
     // MARK: - Selection
 
     /// Photos an action applies to: the open one in the Darkroom and the focused one in the loupe, else the whole selection.
+    /// None in the Export tab, which only exports.
     var targets: [UUID] {
-        if tab == .darkroom { return model.activeFrameID.map { [$0] } ?? [] }
-        if isLoupeOpen { return focusID.map { [$0] } ?? [] }
-        return selectedIDs
+        switch tab {
+        case .darkroom: model.activeFrameID.map { [$0] } ?? []
+        case .lightTable: isLoupeOpen ? focusID.map { [$0] } ?? [] : selectedIDs
+        case .export: []
+        }
     }
 
     /// The selection in list order.
@@ -183,7 +189,7 @@ final class LibraryModel {
     func focus(_ id: UUID?) {
         guard id != focusID else { return }
         focusID = id
-        if tab == .lightTable {
+        if tab != .darkroom {
             isZoomed = false
             model.releaseFullResolutionIfAway()
             model.scheduleStripRender(delay: 0.15)
@@ -211,10 +217,19 @@ final class LibraryModel {
 
     // MARK: - Tabs
 
+    /// For clicks, keys and menus: the tab control starts to slide, and the pane follows right after. Code that goes on with the new tab
+    /// calls `setTab`, which is done when it returns.
+    func switchTab(to new: LatentTab) {
+        guard new != tab else { return }
+        FloatingTabs.shared.slide(to: new) { [self] in setTab(new) }
+    }
+
     func setTab(_ new: LatentTab) {
         guard new != tab else { return }
         model.endCropSession(apply: true)
-        if new == .darkroom {
+        let old = tab
+        switch new {
+        case .darkroom:
             isLoupeOpen = false
             tab = new
             if let id = focusID, id != model.activeFrameID {
@@ -222,15 +237,20 @@ final class LibraryModel {
             } else {
                 model.reloadOpenPhotoIfOutdated()
             }
-        } else {
+        case .lightTable, .export:
             model.commitPendingHistory()
             tab = new
-            if let id = model.activeFrameID, ids.contains(id) { select([id], focus: id) }
+            // Between these two the selection stays as it is.
+            if old == .darkroom, let id = model.activeFrameID, ids.contains(id) {
+                if new == .export, selection.contains(id) { focus(id) } else { select([id], focus: id) }
+            }
             model.releaseFullResolutionIfAway()
         }
-        UserDefaults.standard.set(new.rawValue, forKey: "tab")
+        // The Export tab needs a selection, which isn't saved, so the app never starts there.
+        UserDefaults.standard.set((new == .export ? .lightTable : new).rawValue, forKey: "tab")
         model.scheduleStripRender(delay: 0.05)
         refresh()
+        if new == .export { model.exportTab.opened() }
     }
 
     func openInDarkroom(_ id: UUID) {
@@ -560,6 +580,7 @@ final class LibraryModel {
     }
 
     func copyLook() {
+        if tab == .export { return }
         if tab == .darkroom { model.copySettings() } else if let id = targets.count == 1 ? targets.first : focusID {
             model.copySettings(from: id)
             show("Copied settings from \(frame(id)?.name ?? "photo")")

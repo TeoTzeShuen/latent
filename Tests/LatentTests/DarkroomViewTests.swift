@@ -1,6 +1,7 @@
 import AppKit
 import FilmSimCore
 import Foundation
+import SwiftUI
 import Testing
 import simd
 @testable import Latent
@@ -299,6 +300,39 @@ extension WorkSafetyTests {
         model.commitPendingHistory()
         #expect(model.activeFrame?.edit?.settings.shutterSeconds == 0.125)
         #expect(model.undoMenuTitle == "Undo Reciprocity Shutter 1/8 s")
+    }
+
+    // MARK: - Toolbar
+
+    /// At the smallest width of the window, and at the smallest that shows everything. What doesn't fit, Develop first, would go into
+    /// the overflow menu.
+    @Test(arguments: [CGFloat(1180), 1420]) func theToolbarFitsInEveryTab(width: CGFloat) async throws {
+        let app = try await launch()
+        let model = app.model
+        model.showRollSidebar = true
+        try await app.open(try app.photo("DSC01234.tif", width: 600, height: 40))
+        let host = NSHostingView(rootView: DarkroomRootView(model: model).frame(minWidth: 1180, minHeight: 720))
+        host.sceneBridgingOptions = .all
+        let window = NSWindow(
+            contentRect: NSRect(x: -9000, y: -9000, width: width, height: 720), styleMask: [.titled, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.toolbarStyle = .unified
+        window.contentView = host
+        window.setContentSize(NSSize(width: width, height: 720))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        for tab in [LatentTab.darkroom, .lightTable, .export] {
+            model.library.setTab(tab)
+            try await Task.sleep(for: .seconds(1))
+            #expect(window.frame.width == width)
+            #expect(model.isWindowNarrow == (width < 1420))
+            let items = (window.toolbar?.items ?? []).filter { !$0.itemIdentifier.rawValue.contains("splitViewSeparator") }
+            #expect(items.count > 3)
+            #expect(items.filter { !$0.isVisible }.map(\.label) == [], "\(tab)")
+        }
+        model.library.setTab(.lightTable)
     }
 }
 }

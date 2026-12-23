@@ -16,6 +16,9 @@ struct FrameSource: Sendable, Hashable {
         decodeMode == other.decodeMode && highlightMode == other.highlightMode && stamp == other.stamp && (stamp != nil || url == other.url)
     }
 
+    /// Read from the file, so not for the main thread. A merge has the details of its first photo, the test chart none.
+    var captureDetails: CaptureDetails? { (bracketURLs?.first ?? url).map(CaptureDetails.init(of:)) }
+
     private var isBracketMerge: Bool { (bracketURLs?.count ?? 0) >= 2 }
 
     /// Sources that never use the half-size proxy decode (proxy-cache spec section 9): HDR bracket merges (no half-size
@@ -67,7 +70,7 @@ actor RawDecodeQueue {
     /// Full-size decode, as used by Develop / Export.
     func decodeFull(_ source: FrameSource, cancelFlag: AtomicCancelFlag) throws -> LinearImage {
         if cancelFlag.isCancelled { throw FilmPipelineError.cancelled }
-        return try load(source, halfSize: false)
+        return try autoreleasepool { try load(source, halfSize: false) }
     }
 
     private func load(_ source: FrameSource, halfSize: Bool) throws -> LinearImage {

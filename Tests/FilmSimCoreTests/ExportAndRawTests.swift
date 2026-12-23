@@ -7,13 +7,6 @@ import Testing
 
 // MARK: - Helpers
 
-private func withTempDir(_ body: (URL) throws -> Void) throws {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("latent-raw-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    try body(dir)
-}
-
 /// ColorSync's names for the working spaces, written out here so a mix-up in `WorkingColorSpace` can't hide itself.
 private func linearSpace(_ space: WorkingColorSpace) -> CGColorSpace {
     switch space {
@@ -40,42 +33,107 @@ private func maxDiff(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
 
 // MARK: - Export
 
-/// Opens the file the way Preview does, through ImageIO and ColorSync, and compares with the colours that were exported.
+/// Largest difference allowed in linear light. Measured: 0.00004 in 16-bit, 0.00006 in float (ColorSync rounds its matrices differently), and
+/// 0.013 in JPEG at quality 90, which is 1 to 2 of its 255 steps in the light patches.
+private func tolerance(_ format: ExportFormat) -> Float { format == .jpeg ? 0.02 : 0.002 }
+
+/// 32 px wide, so that JPEG's 8 and 16 px blocks don't mix them in the middle.
+private let patchSize = 32
+
+private extension [Float] {
+    func repeated(_ count: Int) -> [Float] { (0..<count).flatMap { _ in self } }
+}
+
+private func patchImage(_ patches: [SIMD3<Float>], colorSpace: WorkingColorSpace) -> LinearImage {
+    let row = patches.flatMap { [$0.x, $0.y, $0.z, 1].repeated(patchSize) }
+    return LinearImage(width: patches.count * patchSize, height: patchSize, colorSpace: colorSpace, pixels: row.repeated(patchSize))
+}
+
+/// Opens the file the way Preview does, through ImageIO and ColorSync, and returns the middle of each patch in the linear `target` space.
+/// Also checks the bit depth and that the embedded profile is the one of `space`.
+private func openPatches(_ url: URL, count: Int, format: ExportFormat, space: WorkingColorSpace, in target: CGColorSpace) throws -> [SIMD3<Float>] {
+    let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+    let cg = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+
+    let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+    let depth = switch format {
+    case .jpeg: 8
+    case .tiff16, .png16: 16
+    case .tiff32: 32
+    }
+    #expect(properties[kCGImagePropertyDepth] as? Int == depth)
+    let profile = try #require(properties[kCGImagePropertyProfileName] as? String, "No embedded profile")
+    let expectedName = switch space {
+    case .linearSRGB: "sRGB"
+    case .linearDisplayP3: "P3"
+    case .linearRec2020: "2020"
+    }
+    #expect(profile.contains(expectedName), "\(space) \(format) is tagged '\(profile)'")
+
+    let width = count * patchSize
+    let context = try #require(CGContext(
+        data: nil, width: width, height: patchSize, bitsPerComponent: 32, bytesPerRow: width * 16, space: target,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    ))
+    context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: patchSize))
+    let opened = try #require(context.data).bindMemory(to: SIMD4<Float>.self, capacity: width * patchSize)
+    return (0..<count).map { i in
+        let p = opened[patchSize / 2 * width + i * patchSize + patchSize / 2]
+        return SIMD3(p.x, p.y, p.z)
+    }
+}
+
 @Test(arguments: WorkingColorSpace.allCases, ExportFormat.allCases)
 func exportedColoursOpenCorrectlyInAppleSoftware(space: WorkingColorSpace, format: ExportFormat) throws {
     let patches: [SIMD3<Float>] = [
         SIMD3(0.18, 0.18, 0.18), SIMD3(0.90, 0.05, 0.02), SIMD3(0.04, 0.80, 0.10),
         SIMD3(0.03, 0.08, 0.85), SIMD3(0.70, 0.30, 0.05), SIMD3(0.01, 0.02, 0.05)
     ]
-    let image = LinearImage(width: patches.count, height: 1, colorSpace: space, pixels: patches.flatMap { [$0.x, $0.y, $0.z, 1] })
     try withTempDir { dir in
-        let url = dir.appendingPathComponent(format == .png16 ? "patches.png" : "patches.tiff")
-        try ImageExporter.export(image, to: url, format: format)
-        let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
-        let cg = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let profile = try #require(properties?[kCGImagePropertyProfileName] as? String, "No embedded profile")
-        let expectedName = switch space {
-        case .linearSRGB: "sRGB"
-        case .linearDisplayP3: "P3"
-        case .linearRec2020: "2020"
-        }
-        #expect(profile.contains(expectedName), "\(space) \(format) is tagged '\(profile)'")
-
+        let url = dir.appendingPathComponent("patches.\(format.fileExtension)")
+        try ImageExporter.export(patchImage(patches, colorSpace: space), to: url, format: format)
         let target = linearSpace(.linearSRGB)
-        let context = try #require(CGContext(
-            data: nil, width: patches.count, height: 1, bitsPerComponent: 32, bytesPerRow: patches.count * 16, space: target,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ))
-        context.draw(cg, in: CGRect(x: 0, y: 0, width: patches.count, height: 1))
-        let opened = try #require(context.data).bindMemory(to: SIMD4<Float>.self, capacity: patches.count)
-
-        for (i, patch) in patches.enumerated() {
+        let opened = try openPatches(url, count: patches.count, format: format, space: space, in: target)
+        for (patch, got) in zip(patches, opened) {
             let expected = try convert(patch, from: linearSpace(space), to: target)
-            let got = SIMD3(opened[i].x, opened[i].y, opened[i].z)
-            #expect(maxDiff(got, expected) < 0.002, "\(space) \(format) patch \(patch): opened as \(got), expected \(expected)")
+            #expect(maxDiff(got, expected) < tolerance(format), "\(space) \(format) patch \(patch): opened as \(got), expected \(expected)")
         }
+    }
+}
+
+/// From a P3 picture, as Latent develops it. The last three patches lie outside sRGB or above white.
+@Test(arguments: ExportFormat.allCases, [WorkingColorSpace.linearDisplayP3, .linearSRGB])
+func exportSettingsConvertTheColours(format: ExportFormat, space: WorkingColorSpace) throws {
+    let patches: [SIMD3<Float>] = [
+        SIMD3(1, 1, 1), SIMD3(0.18, 0.18, 0.18), SIMD3(0.40, 0.30, 0.20), SIMD3(0.01, 0.02, 0.05),
+        SIMD3(0.95, 0.02, 0.02), SIMD3(0.02, 0.90, 0.02), SIMD3(1.80, 1.20, 0.60)
+    ]
+    var settings = ExportSettings(format: format)
+    settings.colorSpace = space
+    try withTempDir { dir in
+        let url = dir.appendingPathComponent("patches.\(format.fileExtension)")
+        try ImageExporter.export(patchImage(patches, colorSpace: .linearDisplayP3), to: url, settings: settings, details: nil)
+        let opened = try openPatches(url, count: patches.count, format: format, space: space, in: linearSpace(space))
+        for (patch, got) in zip(patches, opened) {
+            let unclipped = try convert(patch, from: linearSpace(.linearDisplayP3), to: linearSpace(space))
+            let expected = format == .tiff32 ? unclipped : simd_clamp(unclipped, .zero, .one)
+            #expect(maxDiff(got, expected) < tolerance(format), "\(space) \(format) patch \(patch): opened as \(got), expected \(expected)")
+        }
+        if format == .tiff32 {
+            #expect(opened[6].x > 1.5)
+            #expect((opened[4].y < -0.01 && opened[5].x < -0.01) == (space == .linearSRGB))
+        }
+    }
+}
+
+@Test(arguments: [ExportFormat.tiff16, .tiff32, .png16])
+func fullSizeP3SettingsWriteTheSameFileAsBefore(format: ExportFormat) throws {
+    let image = RawLoader.makeSyntheticChart(width: 90, height: 60, colorSpace: .linearDisplayP3)
+    try withTempDir { dir in
+        let (plain, withSettings) = (dir.appendingPathComponent("plain"), dir.appendingPathComponent("settings"))
+        try ImageExporter.export(image, to: plain, format: format)
+        try ImageExporter.export(image, to: withSettings, settings: ExportSettings(format: format), details: nil)
+        #expect(try Data(contentsOf: plain) == Data(contentsOf: withSettings))
     }
 }
 

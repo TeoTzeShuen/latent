@@ -462,7 +462,7 @@ do {
                 guard let sv = UInt32(v) else { throw CLIError("Invalid --seed value '\(v)' (must be 0...\(UInt32.max))") }
                 options.seed = sv
             case "--format":
-                guard let f = ExportFormat(rawValue: v) else { throw CLIError("Invalid --format (use tiff16, tiff32, png16)") }
+                guard let f = ExportFormat(rawValue: v), f != .jpeg else { throw CLIError("Invalid --format (use tiff16, tiff32, png16)") }
                 requestedFormat = f
             case "--space":
                 guard let cs = WorkingColorSpace(rawValue: v) else { throw CLIError("Invalid --space (use srgb, p3, rec2020)") }

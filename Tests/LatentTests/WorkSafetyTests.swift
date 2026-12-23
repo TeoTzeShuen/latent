@@ -264,7 +264,7 @@ import Testing
     @Test func quittingDuringAnExportAsks() async throws {
         let app = try await launch()
         let model = app.model
-        func mustNotAsk(_ job: ExportJob) -> QuitChoice { Issue.record("Asked without an export"); return .stay }
+        func mustNotAsk(_ question: QuitQuestion) -> QuitChoice { Issue.record("Asked without an export"); return .stay }
         #expect(model.shouldTerminate(ask: mustNotAsk) == .terminateNow)
         try await app.open(try app.photo("a.tif", width: 1500, height: 1000))
         model.developFullResolution()

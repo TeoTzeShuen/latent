@@ -58,7 +58,7 @@ enum JPEGXLDNG {
     }
 }
 
-/// As much of the TIFF format as `JPEGXLDNG` needs.
+/// As much of the TIFF format as `JPEGXLDNG` and `CaptureDetails` need.
 struct TIFF {
     struct Entry {
         var tag: Int

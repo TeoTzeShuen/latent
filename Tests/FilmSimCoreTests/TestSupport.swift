@@ -10,6 +10,13 @@ func makeTestContext() throws -> MetalContext {
 let coreAddons = AddonLibrary(userAddonsRoot: FileManager.default.temporaryDirectory
     .appendingPathComponent("latent-no-addons-\(UUID().uuidString)", isDirectory: true))
 
+func withTempDir(_ body: (URL) throws -> Void) throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("latent-raw-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try body(dir)
+}
+
 /// A photo in `samples/`, which is not in git. Tests that need one use `.enabled(if: sampleExists(...))`, so a fresh clone shows them as skipped.
 func sampleURL(_ name: String) -> URL {
     URL(fileURLWithPath: #filePath)
