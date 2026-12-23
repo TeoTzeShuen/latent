@@ -3,23 +3,25 @@ import Foundation
 import Testing
 @testable import Latent
 
+/// One folder for all app tests of a run, deleted when the run ends. What a crash or a late background save leaves behind goes at the
+/// start of the next run.
+private let testRoot: URL = {
+    let dir = try! ScratchFolder.make("latent-app-tests")
+    // `AddonLibrary.shared` reads this once, so all tests share one add-ons folder.
+    setenv("LATENT_ADDONS_DIR", dir.appendingPathComponent("Addons").path, 1)
+    atexit { try? FileManager.default.removeItem(at: testRoot) }
+    return dir
+}()
+
 /// Runs the app's view model on throwaway folders, never on the user's catalog or add-ons.
 @MainActor final class TestApp {
-    private static let root: URL = {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("latent-app-tests-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // `AddonLibrary.shared` reads this once, so all tests share one add-ons folder.
-        setenv("LATENT_ADDONS_DIR", dir.appendingPathComponent("Addons").path, 1)
-        return dir
-    }()
-
     let dir: URL
     let model: DarkroomViewModel
     var catalogDir: URL { dir.appendingPathComponent("Catalog", isDirectory: true) }
 
     /// `reusing` starts the app again on another instance's folder. `prepare` runs before the app starts, for example to put a catalog there.
     init(reusing other: TestApp? = nil, prepare: (_ catalogDir: URL) throws -> Void = { _ in }) async throws {
-        dir = other?.dir ?? Self.root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        dir = other?.dir ?? testRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let catalog = dir.appendingPathComponent("Catalog", isDirectory: true)
         try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
         try prepare(catalog)
