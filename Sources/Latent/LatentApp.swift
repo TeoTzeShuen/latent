@@ -11,6 +11,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
     }
     var onShouldTerminate: (() -> NSApplication.TerminateReply)?
     var onWillTerminate: (() -> Void)?
+    var quitsWithLastWindow: (() -> Bool)?
     private var pendingOpenURLs: [URL] = []
 
     private func drainPendingOpenURLs() {
@@ -44,7 +45,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        quitsWithLastWindow?() ?? true
     }
 
     /// A bare `swift run` binary has no icon of its own. Never set one in the .app: it would replace the Liquid Glass icon
@@ -75,9 +76,8 @@ struct LatentApp: App {
                         model.importFiles(urls: urls, fromFinder: true)
                     }
                     appDelegate.onShouldTerminate = { model.shouldTerminate() }
-                    appDelegate.onWillTerminate = {
-                        model.saveCatalogNow()
-                    }
+                    appDelegate.onWillTerminate = { model.saveCatalogIfChangedSinceQuitting() }
+                    appDelegate.quitsWithLastWindow = { model.quitsWithLastWindow }
                 }
         }
         .defaultSize(width: 1460, height: 920)
@@ -190,6 +190,13 @@ struct LatentApp: App {
                 .disabled(cropping ? model.cropSession?.editor.canRedo != true : onTable ? library.redoLabel == nil : !model.canRedo)
             }
 
+            CommandGroup(after: .pasteboard) {
+                Divider()
+                Button("Find") { LibraryKeys.focusSearch() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(model.library.tab != .lightTable)
+            }
+
             CommandMenu("Photo") {
                 let library = model.library
                 let none = library.targets.isEmpty
@@ -213,6 +220,8 @@ struct LatentApp: App {
             }
 
             CommandMenu("Darkroom") {
+                // These act on the Darkroom's canvas. On the Light Table \ and Z are the loupe's, handled by LibraryKeys.
+                let noCanvas = model.library.tab != .darkroom || model.isCropping
                 // The R key itself is handled by LibraryKeys, which also keeps it out of text fields and the Light Table.
                 Button(model.isCropping ? "Done Cropping" : "Crop & Tilt") {
                     model.isCropping ? model.endCropSession(apply: true) : model.beginCrop()
@@ -226,19 +235,19 @@ struct LatentApp: App {
                     model.toggleMicroscope()
                 }
                 .keyboardShortcut("m", modifiers: [])
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
 
                 Button("Toggle Before / After") {
                     model.toggleBeforeAfter()
                 }
                 .keyboardShortcut("\\", modifiers: [])
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
 
                 Button("Split Compare") {
                     model.compareMode = (model.compareMode == .split) ? .after : .split
                 }
                 .keyboardShortcut("\\", modifiers: .shift)
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
 
                 Divider()
 
@@ -277,19 +286,19 @@ struct LatentApp: App {
                     model.resetZoom()
                 }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
 
                 Button("Zoom 100%") {
                     model.setZoom(pixelScale: 1)
                 }
                 .keyboardShortcut("1", modifiers: .command)
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
 
                 Button("Zoom 200%") {
                     model.setZoom(pixelScale: 2)
                 }
                 .keyboardShortcut("2", modifiers: .command)
-                .disabled(model.isCropping)
+                .disabled(noCanvas)
             }
         }
 

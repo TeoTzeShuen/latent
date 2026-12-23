@@ -331,29 +331,57 @@ final class LibraryModel {
 
     func undo() {
         guard let step = undoSteps.popLast() else { return }
-        let (done, skipped) = apply(step.change, forward: false)
-        if let done { redoSteps.append(Step(label: step.label, change: done)) }
-        show([done == nil ? nil : "Undid: \(step.label)", leftAlone(skipped)].compactMap { $0 }.joined(separator: ". "))
+        let (done, note) = apply(step.change, forward: false)
+        var label = step.label
+        if case let .removal(frames, _) = step.change, case let .removal(back, _) = done, back.count < frames.count {
+            label = "Removed\(subject(back.map(\.1.id)))"
+        }
+        if let done { redoSteps.append(Step(label: label, change: done)) }
+        show([done == nil ? nil : "Undid: \(label)", note].compactMap { $0 }.joined(separator: ". "))
     }
 
     func redo() {
         guard let step = redoSteps.popLast() else { return }
-        let (done, skipped) = apply(step.change, forward: true)
+        let (done, note) = apply(step.change, forward: true)
         if let done { undoSteps.append(Step(label: step.label, change: done)) }
-        show([done == nil ? nil : step.label, leftAlone(skipped)].compactMap { $0 }.joined(separator: ". "), canUndo: done != nil)
+        show([done == nil ? nil : step.label, note].compactMap { $0 }.joined(separator: ". "), canUndo: done != nil)
     }
 
-    private func leftAlone(_ ids: [UUID]) -> String? {
+    private func leftAlone(_ ids: [UUID], _ reason: String = "newer changes") -> String? {
         if ids.isEmpty { return nil }
-        if ids.count == 1 { return "\(frame(ids[0])?.name ?? "1 photo") has newer changes and was left alone" }
-        return "\(ids.count) photos have newer changes and were left alone"
+        if ids.count == 1 { return "\(frame(ids[0])?.name ?? "1 photo") has \(reason) and was left alone" }
+        return "\(ids.count) photos have \(reason) and were left alone"
     }
 
-    /// Returns what was changed (nil if nothing), for the opposite direction, and the photos left alone because their look was
-    /// changed after this step, in the Darkroom or from its sidebar: the older look would overwrite the newer one and its history.
-    private func apply(_ change: Change, forward: Bool) -> (done: Change?, skipped: [UUID]) {
+    /// Gives a photo that was added again what it lacks itself from the removed one: look, flag, stars. Returns what it got.
+    private func giveBack(_ old: RollFrame, to id: UUID) -> [String] {
+        // Closing it may apply an open crop, and then it has a look of its own.
+        if id == model.activeFrameID, old.edit != nil, frame(id)?.edit == nil { model.releaseActiveFrame() }
+        guard let i = index(of: id) else { return [] }
+        var got: [String] = []
+        if model.frames[i].edit == nil, old.edit != nil {
+            model.frames[i].edit = old.edit
+            model.frames[i].history = old.history
+            model.requestPreviews([id])
+            got.append("settings")
+        }
+        if model.frames[i].flag == nil, old.flag != nil {
+            model.frames[i].flag = old.flag
+            got.append("flag")
+        }
+        if model.frames[i].rating == 0, old.rating > 0 {
+            model.frames[i].rating = old.rating
+            got.append("stars")
+        }
+        return got
+    }
+
+    /// Returns what was changed (nil if nothing), for the opposite direction, and what to say about the photos left alone because
+    /// their look was changed after this step, in the Darkroom or from its sidebar: the older look would overwrite the newer one
+    /// and its history. For a removal, about those whose file has been added again: they stay instead of the removed ones.
+    private func apply(_ change: Change, forward: Bool) -> (done: Change?, note: String?) {
         var done: Change? = change
-        var skipped: [UUID] = []
+        var note: String?
         model.commitPendingHistory()
         switch change {
         case let .marks(before, after):
@@ -364,9 +392,10 @@ final class LibraryModel {
             }
         case let .look(before, after):
             let expected = forward ? before : after
-            skipped = expected.compactMap { id, look in
+            let skipped = expected.compactMap { id, look in
                 frame(id).flatMap { Look(edit: $0.edit, history: $0.history) == look ? nil : id }
             }
+            note = leftAlone(skipped)
             let looks = (forward ? after : before).filter { !skipped.contains($0.key) }
             done = looks.isEmpty ? nil : .look(
                 before: before.filter { looks[$0.key] != nil }, after: after.filter { looks[$0.key] != nil }
@@ -387,13 +416,34 @@ final class LibraryModel {
                 done = .removal(frames: model.frames.enumerated().filter { gone.contains($1.id) }.map { ($0, $1) }, rollsBefore: rolls)
                 delete(gone)
             } else {
-                for (i, frame) in frames { model.frames.insert(frame, at: min(i, model.frames.count)) }
+                let here = model.photosByPath
+                var addedAgain: [UUID: UUID] = [:]
+                for (_, frame) in frames where frame.bracketRefs == nil {
+                    if let path = frame.sourceURL?.standardizedFileURL.path { addedAgain[frame.id] = here[path] }
+                }
+                let back = frames.filter { addedAgain[$0.1.id] == nil }
+                for (i, frame) in back { model.frames.insert(frame, at: min(i, model.frames.count)) }
                 rolls = rollsBefore
+                for i in rolls.indices { rolls[i].frameIDs = rolls[i].frameIDs.map { addedAgain[$0] ?? $0 } }
+                var got: [UUID: [String]] = [:]
+                for (_, frame) in frames {
+                    if let id = addedAgain[frame.id] { got[id, default: []] += giveBack(frame, to: id) }
+                }
+                let helped = got.filter { !$0.value.isEmpty }
+                let again: String? = switch helped.count {
+                case 0: nil
+                case 1: "\(frame(helped.first!.key)?.name ?? "1 photo") has been added again and got its earlier "
+                    + helped.first!.value.formatted(.list(type: .and)) + " back"
+                default: "\(helped.count) photos have been added again and got earlier settings, flags or stars back"
+                }
+                let alone = leftAlone(got.filter { $0.value.isEmpty }.map(\.key), "been added again")
+                note = again == nil && alone == nil ? nil : [again, alone].compactMap { $0 }.joined(separator: ". ")
+                done = back.isEmpty ? nil : .removal(frames: back, rollsBefore: rolls)
             }
         }
         refresh()
         model.scheduleCatalogSave()
-        return (done, skipped)
+        return (done, note)
     }
 
     // MARK: - Flags and stars
@@ -463,7 +513,13 @@ final class LibraryModel {
         let ids = targets
         var before: [UUID: Look] = [:]
         var after: [UUID: Look] = [:]
-        if let active = model.activeFrameID, ids.contains(active) { model.releaseActiveFrame() }
+        if let active = model.activeFrameID, ids.contains(active) {
+            model.endCropSession(apply: true)
+            model.commitPendingHistory()
+            // The open photo stays open, with its developed picture, if this is the look it has.
+            let old = frame(active)?.edit ?? model.defaultFrameEdit()
+            if change(old) != old { model.releaseActiveFrame() }
+        }
         for id in ids {
             guard let i = index(of: id) else { continue }
             let old = model.frames[i].edit ?? model.defaultFrameEdit()
@@ -517,7 +573,7 @@ final class LibraryModel {
         setLooks(withoutExposure ? "Paste Settings Without Exposure" : "Paste Settings") {
             withoutExposure ? copied.pastedWithoutExposureAndWB(onto: $0) : copied.pasted(onto: $0)
         }
-        if let reopen { model.selectFrame(reopen) }
+        if let reopen, model.activeFrameID == nil { model.selectFrame(reopen) }
     }
 
     func resetLook() {

@@ -97,7 +97,7 @@ extension WorkSafetyTests {
         let model = app.model
         let worker = try #require(model.worker)
         let a = try await app.open(try app.photo("a.tif"))
-        let b = try await app.open(try app.photo("b.tif", width: 60, height: 40))
+        let b = try await app.open(try app.photo("b.tif", width: 600, height: 40))
         /// What the worker has of photo a: the developed picture, and with other settings the session it was made in.
         func held() async throws -> (developed: LinearImage?, session: FilmRenderSession?) {
             let frame = try #require(model.library.frame(a))
@@ -275,7 +275,7 @@ extension WorkSafetyTests {
     @Test func photosPassedInTheLoupeAreNotDecoded() async throws {
         let app = try await launch()
         let model = app.model
-        let urls = try [big(in: app)] + (1..<8).map { try app.photo("\($0).tif", width: 60, height: 40) }
+        let urls = try [big(in: app)] + (1..<8).map { try app.photo("\($0).tif", width: 600, height: 40) }
         model.importFiles(urls: urls)
         try await app.wait("the photos") { model.library.ids.count == 8 }
         let ids = try await undecoded(urls, in: app)
@@ -297,7 +297,7 @@ extension WorkSafetyTests {
         let app = try await launch()
         let model = app.model
         let big = try big(in: app)
-        let urls = try ["a.tif", "b.tif", "c.tif"].map { try app.photo($0, width: 60, height: 40) }
+        let urls = try ["a.tif", "b.tif", "c.tif"].map { try app.photo($0, width: 600, height: 40) }
         model.importFiles(urls: [big] + urls)
         try await app.wait("the photos") { model.library.ids.count == 4 }
         let ids = try await undecoded([big] + urls, in: app)

@@ -62,7 +62,8 @@ and the 3D window compared with `docs/specs/ui-overhaul/baseline/`, and a hand-t
 - Sections: Print & Scan; Exposure & Light; Halation (switch); DIR Couplers (switch); Development (push/pull, exhaustion,
   reciprocity); Grain (switch = preview grain Fast/Off). Each header: title, ↺ (resets that section to defaults, one history
   step), chevron. Collapsed state on the model, persisted. Footer: Reset All + "…".
-- Halation switch: off sets the strength to 0 and remembers the previous value on the model (not in the recipe); on restores it.
+- Halation switch: off sets the strength to 0, and so does dragging it to 0; on restores the last strength in the photo's history.
+  Its rows stay usable while it is off.
   DIR switch = `enableDIR`. Grain switch = `previewGrainMode`.
 - Slider: `NSViewRepresentable` around `NSSlider` with a custom `NSSliderCell` (thin track, small knob, no tick marks, optional
   gradient track), native keyboard and accessibility, double-click label to reset. Gradient tracks: Exposure dark→light, Scene

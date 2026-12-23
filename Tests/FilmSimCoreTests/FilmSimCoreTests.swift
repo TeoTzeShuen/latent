@@ -248,7 +248,7 @@ import Testing
 @Test func granularityOrderingMatchesStockPhysics() throws {
     let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
-    let gray = makeUniformImage(width: 384, height: 256, value: 0.18)
+    let gray = makeUniformImage(width: 1536, height: 64, value: 0.18) // a strip: the cost follows the film area
 
     func measureStd(_ stockID: String) throws -> Float {
         let (out, _) = try pipeline.render(
@@ -271,7 +271,7 @@ import Testing
 @Test func grainScalesPhysicallyWithFilmGauge() throws {
     let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
-    let gray = makeUniformImage(width: 384, height: 256, value: 0.18)
+    let gray = makeUniformImage(width: 1536, height: 64, value: 0.18) // a strip: the cost follows the film area
 
     func measureGauge(_ gauge: FilmGauge) throws -> Float {
         let (out, _) = try pipeline.render(
@@ -292,7 +292,7 @@ import Testing
 @Test func crystalSeedIsBitExactDeterministic() throws {
     let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
-    let gray = makeUniformImage(width: 128, height: 16, value: 0.18) // a strip: the cost follows the film area
+    let gray = makeUniformImage(width: 1024, height: 16, value: 0.18) // a wide strip: the cost follows the film area
 
     let optsA = RenderOptions(stockID: "vision3_500t", readout: .scanner, halationScale: 0.0, grainMode: .crystal, seed: 1337)
     let optsB = RenderOptions(stockID: "vision3_500t", readout: .scanner, halationScale: 0.0, grainMode: .crystal, seed: 1338)
@@ -1168,7 +1168,7 @@ import Testing
 
     let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: addons)
-    let gray = makeUniformImage(width: 64, height: 64, value: 0.18)
+    let gray = makeUniformImage(width: 1024, height: 16, value: 0.18) // a strip: the cost follows the film area
 
     // Zero-crystal stock must bypass grain instead of blacking out in both .crystal and .fast modes.
     let (macroRef, _) = try pipeline.render(
@@ -3095,8 +3095,8 @@ func slidesAndPrintsEndAtWhite(contrast: Float) throws {
             "E-6 reversal must render positive polarity (bright input -> clear bright slide, dark input -> dense shadow)")
 
     // Bright highlight (1.8) vs midtone (0.18) crystal grain: highlights on slide film have minimal dye clouds!
-    let hiPatch = makeUniformImage(width: 128, height: 128, value: 1.8)
-    let midPatch = makeUniformImage(width: 128, height: 128, value: 0.18)
+    let hiPatch = makeUniformImage(width: 1024, height: 32, value: 1.8) // strips: the cost follows the film area
+    let midPatch = makeUniformImage(width: 1024, height: 32, value: 0.18)
     let (hiGrain, _) = try pipeline.render(hiPatch, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, seed: 42))
     let (midGrain, _) = try pipeline.render(midPatch, options: RenderOptions(stockID: "ektachrome_e100", halationScale: 0.0, enableDIR: false, grainMode: .crystal, grainScale: 1.5, seed: 42))
     let hiRelStd = interiorStats(hiGrain).stdLum / max(interiorStats(hiGrain).mean.y, 1e-4)

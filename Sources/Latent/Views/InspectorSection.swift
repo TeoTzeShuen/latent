@@ -146,14 +146,12 @@ enum InspectorStyle {
 struct InspectorSectionCard<Content: View>: View {
     @Bindable var model: DarkroomViewModel
     let section: InspectorSection
+    /// The switch leaves the rows alone: Grain's is about the preview only, and Halation's Strength can also turn it on again.
     var isOn: Binding<Bool>? = nil
-    /// When the switch is off, dim and disable the rows (Halation). Grain's switch is preview-only, so it keeps them live.
-    var switchDisablesContent: Bool = true
     var hasContent: Bool = true
     @ViewBuilder let content: () -> Content
 
     private var collapsed: Bool { model.isCollapsed(section) }
-    private var contentDisabled: Bool { switchDisablesContent && !(isOn?.wrappedValue ?? true) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -162,8 +160,6 @@ struct InspectorSectionCard<Content: View>: View {
                 VStack(alignment: .leading, spacing: 10) {
                     content()
                 }
-                .disabled(contentDisabled)
-                .opacity(contentDisabled ? 0.45 : 1.0)
             }
         }
         .padding(.horizontal, 11)

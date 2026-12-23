@@ -138,6 +138,17 @@ extension DarkroomViewModel {
         }
     }
 
+    /// Remembers a photo whose file the decoder refused, so that nothing goes on waiting for its picture. Not one that has gone
+    /// missing or was still being written, and not after an error of another kind.
+    func noteUnreadable(_ id: UUID, _ error: Error) {
+        guard error is RawLoaderError, let i = library.index(of: id) else { return }
+        let stamp = frames[i].fileStamp
+        _ = frames[i].resolveFileRefs()
+        library.scheduleRefresh()
+        if !frames[i].isOffline, frames[i].fileStamp == stamp { previewFailures.insert(id) }
+        library.redrawCells([id])
+    }
+
     // MARK: - Decoded copies
 
     private func source(of frame: RollFrame) -> (key: ProxyCacheKey, source: FrameSource)? {
@@ -189,8 +200,13 @@ extension DarkroomViewModel {
         guard let frame = await checkedFrame(id), !frame.isOffline, let key = source(of: frame)?.key else { return nil }
         if let small = await gridSource(of: id) { return (key, small.image) }
         // Its preview is being built, which makes the copy too.
-        guard !queuedPreviews.contains(id), let decoded = try? await decodeProxy(id) else { return nil }
-        return (key, await saveGridSource(from: decoded, frame: frame).image)
+        guard !queuedPreviews.contains(id) else { return nil }
+        do {
+            return (key, await saveGridSource(from: try await decodeProxy(id), frame: frame).image)
+        } catch {
+            noteUnreadable(id, error)
+            return nil
+        }
     }
 
     // MARK: - Loupe
@@ -222,6 +238,7 @@ extension DarkroomViewModel {
                 : try await worker.makeUnprocessedImage(proxy, exposureEV: edit.settings.exposureEV, crop: edit.crop)
             return await Task.detached(priority: .userInitiated) { ThumbnailStore.decode(data) }.value
         } catch {
+            noteUnreadable(id, error)
             return nil
         }
     }

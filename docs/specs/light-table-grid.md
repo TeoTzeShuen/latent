@@ -91,7 +91,9 @@ photo in the loupe, also side by side.
 | Space | Loupe on/off | ⇧⌘C / ⇧⌘V / ⇧⌘R | Copy / paste / reset settings |
 | Esc | Leave loupe, then deselect | ⌥⇧⌘V | Paste without exposure and white balance |
 | ⌘Z / ⇧⌘Z | Undo / redo | ⌫ | Remove from roll, or from the catalog |
+| ⌘F | Search by file name | | |
 
+- A held key acts once; only the arrow keys repeat.
 - Single-letter keys must not fire while typing in search or a roll name. `M` and `\` keep their Darkroom meaning there.
 - ⌘D stays Develop and only works in the Darkroom.
 - With several photos selected, Darkroom opens the focused one.

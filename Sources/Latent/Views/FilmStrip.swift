@@ -181,7 +181,7 @@ struct FilmStripView: View {
                 } else {
                     Rectangle()
                         .fill(Color(white: 0.17))
-                        .overlay(ProgressView().controlSize(.mini).opacity(model.stripFrameID == nil ? 0 : 1))
+                        .overlay(ProgressView().controlSize(.mini).opacity(model.isStripThumbnailComing(item) ? 1 : 0))
                 }
                 Text(item.title)
                     .font(.system(size: 9.5, weight: .medium))

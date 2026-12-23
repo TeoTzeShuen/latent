@@ -228,11 +228,119 @@ public struct LatentCatalog: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Reading a catalog that doesn't decode as a whole
+
+private extension KeyedDecodingContainer {
+    /// The value, or nil if it is absent or can't be read; `lost` lists what can't be read.
+    func salvage<T: Decodable>(_ type: T.Type, _ key: Key, _ lost: inout Set<String>) -> T? {
+        do {
+            return try decodeIfPresent(type, forKey: key)
+        } catch {
+            lost.insert(key.stringValue)
+            return nil
+        }
+    }
+}
+
+/// A photo without the parts that can't be read. Only one without a readable ID or file is left out.
+private struct SalvagedFrame: Decodable {
+    private enum Key: String, CodingKey {
+        case id, name, file, brackets, addedAt, fullWidth, fullHeight, edit, history, flag, rating, importID, capture, previewKey
+    }
+
+    var frame: CatalogFrame?
+    var name: String?
+    var lost: Set<String> = []
+
+    init(from decoder: Decoder) {
+        guard let c = try? decoder.container(keyedBy: Key.self) else { return }
+        let file = c.salvage(CatalogFileRef.self, .file, &lost)
+        name = c.salvage(String.self, .name, &lost) ?? file.map { ($0.path as NSString).lastPathComponent }
+        guard let id = c.salvage(UUID.self, .id, &lost), let file, let name else { return }
+        frame = CatalogFrame(
+            id: id, name: name, file: file,
+            brackets: c.salvage([CatalogFileRef].self, .brackets, &lost),
+            addedAt: c.salvage(Date.self, .addedAt, &lost) ?? Date(),
+            fullWidth: c.salvage(Int.self, .fullWidth, &lost) ?? 0,
+            fullHeight: c.salvage(Int.self, .fullHeight, &lost) ?? 0,
+            edit: c.salvage(CatalogFrameEdit.self, .edit, &lost),
+            history: c.salvage(EditHistory.self, .history, &lost),
+            flag: c.salvage(PhotoFlag.self, .flag, &lost),
+            rating: c.salvage(Int.self, .rating, &lost),
+            importID: c.salvage(UUID.self, .importID, &lost),
+            capture: c.salvage(CaptureInfo.self, .capture, &lost),
+            previewKey: c.salvage(String.self, .previewKey, &lost)
+        )
+    }
+}
+
+/// A roll with the photos that can be read. Only one without a readable ID is left out.
+private struct SalvagedRoll: Decodable {
+    private enum Key: String, CodingKey { case id, name, frameIDs }
+    private struct PhotoID: Decodable {
+        var id: UUID?
+        init(from decoder: Decoder) { id = try? UUID(from: decoder) }
+    }
+
+    var roll: CatalogRoll?
+    var name: String?
+    var isWhole = false
+
+    init(from decoder: Decoder) {
+        guard let c = try? decoder.container(keyedBy: Key.self) else { return }
+        var lost: Set<String> = []
+        name = c.salvage(String.self, .name, &lost)
+        let photos = c.salvage([PhotoID].self, .frameIDs, &lost) ?? []
+        guard let id = c.salvage(UUID.self, .id, &lost) else { return }
+        roll = CatalogRoll(id: id, name: name ?? "Roll", frameIDs: photos.compactMap(\.id))
+        isWhole = lost.isEmpty && photos.allSatisfy { $0.id != nil }
+    }
+}
+
+private struct SalvagedCatalog: Decodable {
+    var catalog = LatentCatalog()
+    var warnings: [String] = []
+
+    private enum Key: String, CodingKey { case activeFrameID, frames, rolls }
+
+    /// Throws if there is no list of photos, or none of them can be read: then the backup is the better choice.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        let frames = try c.decode([SalvagedFrame].self, forKey: .frames)
+        catalog.frames = frames.compactMap(\.frame)
+        guard frames.isEmpty || !catalog.frames.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .frames, in: c, debugDescription: "No photo can be read")
+        }
+        var lost: Set<String> = []
+        catalog.activeFrameID = c.salvage(UUID.self, .activeFrameID, &lost)
+        let rolls = c.salvage([SalvagedRoll].self, .rolls, &lost) ?? []
+        let ids = Set(catalog.frames.map(\.id))
+        catalog.rolls = rolls.compactMap(\.roll).map { roll in
+            CatalogRoll(id: roll.id, name: roll.name, frameIDs: roll.frameIDs.filter(ids.contains))
+        }
+
+        func warn(_ text: String, _ names: [String?]) {
+            if !names.isEmpty { warnings.append("\(text): \(CatalogStore.list(names)).") }
+        }
+        let kept = frames.filter { $0.frame != nil }
+        warn("Photos that couldn't be read were left out", frames.filter { $0.frame == nil }.map(\.name))
+        warn("Saved settings couldn't be read and were reset for", kept.filter { $0.lost.contains("edit") }.map(\.name))
+        warn("The history couldn't be read and was reset for", kept.filter { $0.lost.contains("history") }.map(\.name))
+        warn("Other details, such as the flag or stars, couldn't be read for",
+             kept.filter { !$0.lost.subtracting(["edit", "history"]).isEmpty }.map(\.name))
+        warn("Rolls that couldn't be read were left out", rolls.filter { $0.roll == nil }.map(\.name))
+        warn("Parts of these rolls couldn't be read", rolls.filter { $0.roll != nil && !$0.isWhole }.map(\.name))
+        if lost.contains("rolls") { warnings.append("The rolls couldn't be read.") }
+        if warnings.isEmpty { warnings.append("A part of the catalog couldn't be read.") }
+    }
+}
+
 public struct CatalogLoadResult: Sendable {
     public var catalog: LatentCatalog
     /// Human-readable; shown in the UI.
     public var warning: String?
-    /// The file was written by a newer Latent: saving it from here would drop what this version doesn't know about.
+    /// The file on disk must stay as it is: a newer Latent wrote it and saving from here would drop what this version doesn't know
+    /// about, or it can't be read now, or no copy of a damaged one could be kept.
     public var isReadOnly: Bool
 
     public init(catalog: LatentCatalog, warning: String? = nil, isReadOnly: Bool = false) {
@@ -312,7 +420,7 @@ public struct CatalogStore: Sendable {
     /// Reads the catalog while another running copy of Latent has it reserved. Changes nothing on disk.
     public func loadReadOnly() -> CatalogLoadResult {
         let files = [catalogURL, backupURL].lazy.compactMap { try? Data(contentsOf: $0) }
-        var result = files.compactMap { Self.decoded($0, warnings: []) }.first ?? loadLegacy()
+        var result = files.compactMap { Self.decoded($0, warnings: [])?.result }.first ?? loadLegacy()
         let reason = "Another copy of Latent is already open. Changes made here won't be saved. To save, quit both and open one."
         result.warning = [reason, result.warning].compactMap { $0 }.joined(separator: " ")
         result.isReadOnly = true
@@ -320,32 +428,41 @@ public struct CatalogStore: Sendable {
     }
 
     public func load() -> CatalogLoadResult {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: catalogURL.path) else {
+        let data: Data?
+        do {
+            data = try Self.contents(of: catalogURL)
+        } catch {
+            return openWithoutSaving("Latent couldn't read its catalog. \(error.localizedDescription)")
+        }
+        guard let data else {
             // Moved aside as damaged by a launch that never got to save, or deleted by hand. On a first run there is no backup.
-            if let data = try? Data(contentsOf: backupURL),
-               let result = Self.decoded(data, warnings: ["The catalog file was missing and has been restored from backup."]) {
-                return result
+            do {
+                return try loadBackup("The catalog file was missing and has been restored from backup.") ?? loadLegacy()
+            } catch {
+                return openWithoutSaving("The catalog file is missing and its backup couldn't be read. \(error.localizedDescription)")
             }
-            return loadLegacy()
         }
 
-        if let data = try? Data(contentsOf: catalogURL), let result = Self.decoded(data, warnings: []) {
-            if !result.isReadOnly { try? data.write(to: backupURL, options: .atomic) }
-            return result
+        if let reading = Self.decoded(data, warnings: []) {
+            if reading.isComplete, !reading.result.isReadOnly { try? data.write(to: backupURL, options: .atomic) }
+            // One from a newer Latent says so itself.
+            let isDamaged = !reading.isComplete && !reading.result.isReadOnly
+            return keepingOriginal(data, of: reading, after: isDamaged ? "Parts of the catalog were damaged." : nil)
         }
 
-        // catalog.json is unreadable or corrupt: move it aside so a later save can't overwrite it.
-        let asideNote: String
-        if let aside = moveCorruptCatalogAside() {
-            asideNote = "The damaged file was kept as \(aside.lastPathComponent)."
-        } else {
-            asideNote = "The damaged file could not be moved aside."
+        // The catalog is damaged: move it aside so a later save can't overwrite it.
+        let aside = corruptURL()
+        do {
+            try FileManager.default.moveItem(at: catalogURL, to: aside)
+        } catch {
+            return openWithoutSaving("The catalog is damaged and couldn't be moved aside. \(error.localizedDescription)")
         }
+        let asideNote = "The damaged file was kept as \(aside.lastPathComponent)."
 
-        if let data = try? Data(contentsOf: backupURL),
-           let result = Self.decoded(data, warnings: ["The catalog was damaged and has been restored from backup. \(asideNote)"]) {
-            return result
+        do {
+            if let result = try loadBackup("The catalog was damaged and has been restored from backup. \(asideNote)") { return result }
+        } catch {
+            return openWithoutSaving("The catalog was damaged and its backup couldn't be read. \(error.localizedDescription) \(asideNote)")
         }
         let legacy = loadLegacy()
         if !legacy.catalog.frames.isEmpty {
@@ -360,20 +477,74 @@ public struct CatalogStore: Sendable {
         )
     }
 
+    /// nil: there is no such file. Any other error says nothing about what is in it.
+    private static func contents(of url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    /// nil: there is no backup, or it is damaged. Throws if it can't be read.
+    private func loadBackup(_ warning: String) throws -> CatalogLoadResult? {
+        guard let data = try Self.contents(of: backupURL) else { return nil }
+        return Self.decoded(data, warnings: []).map { keepingOriginal(data, of: $0, after: warning) }
+    }
+
+    /// The files stay as they are: nothing is saved, and the last backup is shown if it can be read.
+    private func openWithoutSaving(_ reason: String) -> CatalogLoadResult {
+        let backup = (try? Data(contentsOf: backupURL)).flatMap { Self.decoded($0, warnings: [])?.result }
+        var result = backup ?? loadLegacy()
+        let shown = backup != nil ? "This is the last backup." : result.catalog.frames.isEmpty ? nil : "This is an older catalog."
+        result.warning = [reason, "Changes made here won't be saved.", shown, result.warning].compactMap { $0 }.joined(separator: " ")
+        result.isReadOnly = true
+        return result
+    }
+
+    /// Keeps `data` as a copy if not all of it is in the catalog that was read from it, since the next save leaves that out for good.
+    /// The warning says `what` happened and where the copy is before it lists photos: the window cuts off a long text.
+    private func keepingOriginal(_ data: Data, of reading: Reading, after what: String?) -> CatalogLoadResult {
+        var result = reading.result
+        var kept: String?
+        if !reading.isComplete, !result.isReadOnly {
+            do {
+                kept = "The original file was kept as \(try keepCopy(data).lastPathComponent)."
+            } catch {
+                kept = "Changes made here won't be saved, because no copy of the damaged catalog could be kept. \(error.localizedDescription)"
+                result.isReadOnly = true
+            }
+        }
+        let parts = [what, kept, result.warning].compactMap { $0 }
+        result.warning = parts.isEmpty ? nil : parts.joined(separator: " ")
+        return result
+    }
+
     private struct SchemaProbe: Decodable { let schemaVersion: Int }
 
-    /// The catalog in `data` (the main file or its backup); nil if it can't be read. One from a newer Latent is read-only.
-    private static func decoded(_ data: Data, warnings: [String]) -> CatalogLoadResult? {
+    /// `isComplete`: everything in the file is in the catalog.
+    private struct Reading { var result: CatalogLoadResult; var isComplete: Bool }
+
+    /// The catalog in `data` (the main file or its backup), without what can't be read; nil if that is all of it. One from a newer
+    /// Latent is read-only.
+    private static func decoded(_ data: Data, warnings: [String]) -> Reading? {
         let decoder = makeDecoder()
-        let catalog = try? decoder.decode(LatentCatalog.self, from: data)
+        let whole = try? decoder.decode(LatentCatalog.self, from: data)
+        let salvaged = whole == nil ? try? decoder.decode(SalvagedCatalog.self, from: data) : nil
+        let catalog = whole ?? salvaged?.catalog
+        let lost = salvaged?.warnings ?? []
         if let version = (try? decoder.decode(SchemaProbe.self, from: data))?.schemaVersion,
            version > LatentCatalog.currentSchemaVersion {
             let warning = "This catalog was saved by a newer version of Latent. Changes made here won't be saved."
-            var result = validated(catalog ?? .empty, warnings: warnings + [warning])
-            result.isReadOnly = true
-            return result
+            var reading = validated(catalog ?? .empty, warnings: warnings + [warning] + lost)
+            reading.result.isReadOnly = true
+            return reading
         }
-        return catalog.map { validated($0, warnings: warnings) }
+        return catalog.map {
+            var reading = validated($0, warnings: warnings + lost)
+            if salvaged != nil { reading.isComplete = false }
+            return reading
+        }
     }
 
     /// Reads a schema 1 catalog without touching its files.
@@ -381,15 +552,14 @@ public struct CatalogStore: Sendable {
         guard FileManager.default.fileExists(atPath: legacyCatalogURL.path) else {
             return CatalogLoadResult(catalog: .empty)
         }
-        let decoder = Self.makeDecoder()
         for (url, warnings) in [
             (legacyCatalogURL, []),
             (legacyBackupURL, ["The previous catalog was damaged; its backup was used."]),
         ] {
             if let data = try? Data(contentsOf: url),
-               var catalog = try? decoder.decode(LatentCatalog.self, from: data) {
-                catalog.schemaVersion = LatentCatalog.currentSchemaVersion
-                return Self.validated(catalog, warnings: warnings)
+               var result = Self.decoded(data, warnings: warnings)?.result {
+                result.catalog.schemaVersion = LatentCatalog.currentSchemaVersion
+                return result
             }
         }
         return CatalogLoadResult(
@@ -426,7 +596,7 @@ public struct CatalogStore: Sendable {
     public func canPrune(after result: CatalogLoadResult) -> Bool {
         let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
         return !result.isReadOnly && result.warning == nil && files?.contains(catalogURL.lastPathComponent) == true
-            && files?.contains { $0.hasPrefix("catalog.corrupt-") } == false
+            && files?.contains { $0.hasPrefix(Self.corruptPrefix) } == false
     }
 
     /// Deletes `*.jpg` files in Previews/ whose name isn't a kept UUID. Touches nothing else.
@@ -442,31 +612,79 @@ public struct CatalogStore: Sendable {
 
     // MARK: - Private
 
-    private func moveCorruptCatalogAside() -> URL? {
-        let fm = FileManager.default
+    private static let corruptPrefix = "catalog.corrupt-"
+
+    /// An unused name for a damaged catalog. `canPrune` knows it by its start.
+    private func corruptURL() -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = formatter.string(from: Date())
-        var target = directory.appendingPathComponent("catalog.corrupt-\(stamp).json")
+        var target = directory.appendingPathComponent("\(Self.corruptPrefix)\(stamp).json")
         var n = 1
-        while fm.fileExists(atPath: target.path) {
+        while FileManager.default.fileExists(atPath: target.path) {
             n += 1
-            target = directory.appendingPathComponent("catalog.corrupt-\(stamp)-\(n).json")
+            target = directory.appendingPathComponent("\(Self.corruptPrefix)\(stamp)-\(n).json")
         }
-        do {
-            try fm.moveItem(at: catalogURL, to: target)
-            return target
-        } catch {
-            return nil
+        return target
+    }
+
+    /// Launches that end without saving read the same file again, and one copy of it is enough.
+    private func keepCopy(_ data: Data) throws -> URL {
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+        if let same = files.first(where: {
+            $0.lastPathComponent.hasPrefix(Self.corruptPrefix)
+                && (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize == data.count && (try? Data(contentsOf: $0)) == data
+        }) {
+            return same
         }
+        let copy = corruptURL()
+        try data.write(to: copy, options: .atomic)
+        return copy
+    }
+
+    /// "a.dng, b.dng and 3 more"; nil = no name could be read.
+    static func list(_ names: [String?]) -> String {
+        let known = names.compactMap { $0 }
+        let shown = known.prefix(5).joined(separator: ", ")
+        let rest = names.count - min(known.count, 5)
+        if rest == 0 { return shown }
+        return shown.isEmpty ? "\(rest) without a name" : "\(shown) and \(rest) more"
+    }
+
+    /// The same photo twice under one ID is kept once; a different photo under that ID gets its own.
+    private static func separateDuplicates(_ catalog: inout LatentCatalog) -> (dropped: [String], renumbered: [String]) {
+        func paths(_ frame: CatalogFrame) -> [String] {
+            ([frame.file] + (frame.brackets ?? [])).map { URL(fileURLWithPath: $0.path).standardizedFileURL.path }
+        }
+        var seen: [UUID: [CatalogFrame]] = [:]
+        var dropped: [String] = []
+        var renumbered: [String] = []
+        catalog.frames = catalog.frames.compactMap { frame in
+            let others = seen[frame.id] ?? []
+            if others.contains(where: { paths($0) == paths(frame) }) {
+                dropped.append(frame.name)
+                return nil
+            }
+            seen[frame.id] = others + [frame]
+            guard !others.isEmpty else { return frame }
+            var frame = frame
+            frame.id = UUID()
+            // The saved thumbnail is the first one's.
+            frame.previewKey = nil
+            renumbered.append(frame.name)
+            return frame
+        }
+        return (dropped, renumbered)
     }
 
     /// Frames whose edit fails validation keep their place but lose the edit (falls back to defaults). An invalid crop is
     /// dropped on its own: the rest of the edit (and of each history step) is kept.
-    private static func validated(_ catalog: LatentCatalog, warnings: [String]) -> CatalogLoadResult {
+    private static func validated(_ catalog: LatentCatalog, warnings: [String]) -> Reading {
         var catalog = catalog
         var warnings = warnings
+        let before = warnings.count
+        let (dropped, renumbered) = separateDuplicates(&catalog)
         var reset: [String] = []
         var historyReset: [String] = []
         var cropDropped: [String] = []
@@ -490,15 +708,24 @@ public struct CatalogStore: Sendable {
             }
             if droppedCrop { cropDropped.append(catalog.frames[i].name) }
         }
+        if !dropped.isEmpty {
+            warnings.append("Photos listed twice were kept once: \(list(dropped)).")
+        }
+        if !renumbered.isEmpty {
+            warnings.append("Photos mixed up with another one were separated from it: \(list(renumbered)).")
+        }
         if !reset.isEmpty {
-            warnings.append("Invalid saved settings were reset to defaults for: \(reset.joined(separator: ", ")).")
+            warnings.append("Invalid saved settings were reset to defaults for: \(list(reset)).")
         }
         if !historyReset.isEmpty {
-            warnings.append("History was reset for: \(historyReset.joined(separator: ", ")).")
+            warnings.append("History was reset for: \(list(historyReset)).")
         }
         if !cropDropped.isEmpty {
-            warnings.append("An invalid crop was removed from: \(cropDropped.joined(separator: ", ")).")
+            warnings.append("An invalid crop was removed from: \(list(cropDropped)).")
         }
-        return CatalogLoadResult(catalog: catalog, warning: warnings.isEmpty ? nil : warnings.joined(separator: " "))
+        return Reading(
+            result: CatalogLoadResult(catalog: catalog, warning: warnings.isEmpty ? nil : warnings.joined(separator: " ")),
+            isComplete: warnings.count == before
+        )
     }
 }

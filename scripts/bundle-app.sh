@@ -33,6 +33,20 @@ APP_NAME="Latent"
 BUNDLE_ID="com.latent.filmsimulation"
 VERSION="0.3.0"
 BUILD_NUM="1"
+INSTALL_DIR="/Applications"
+INSTALLED_APP="$INSTALL_DIR/${APP_NAME}.app"
+
+# By path: a copy running from dist/ or elsewhere doesn't matter.
+refuse_while_running() {
+    if ps -axww -o comm= | grep -Fx "$INSTALLED_APP/Contents/MacOS/$APP_NAME" >/dev/null; then
+        echo "Error: $INSTALLED_APP is running. Quit it, then run this again. Nothing was installed." >&2
+        exit 1
+    fi
+}
+
+if [[ "$DO_INSTALL" -eq 1 ]]; then
+    refuse_while_running
+fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building release binary (swift build -c release --product $APP_NAME)..."
@@ -175,8 +189,25 @@ codesign --force --deep --sign - "$APP_DIR"
 echo "==> Created $APP_DIR"
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then
-    echo "==> Installing to /Applications/${APP_NAME}.app..."
-    rm -rf "/Applications/${APP_NAME}.app"
-    cp -R "$APP_DIR" "/Applications/${APP_NAME}.app"
-    echo "==> Installed /Applications/${APP_NAME}.app"
+    echo "==> Installing to $INSTALLED_APP..."
+    # The new app is copied next to the old one first, so a failed copy changes nothing and the swap is two renames.
+    STAGING="$(mktemp -d "$INSTALL_DIR/.${APP_NAME}-install.XXXXXX")"
+    # Runs however the script ends: puts the old app back if the new one didn't get there.
+    finish_install() {
+        if [[ -e "$STAGING/old.app" && ! -e "$INSTALLED_APP" ]] && ! mv "$STAGING/old.app" "$INSTALLED_APP"; then
+            echo "Error: could not put the old app back. It is in $STAGING/old.app." >&2
+            return
+        fi
+        rm -rf "$STAGING"
+    }
+    trap finish_install EXIT
+    trap 'exit 130' INT TERM HUP
+    cp -R "$APP_DIR" "$STAGING/new.app"
+    # The build takes minutes; the app may have been opened meanwhile.
+    refuse_while_running
+    if [[ -e "$INSTALLED_APP" ]]; then
+        mv "$INSTALLED_APP" "$STAGING/old.app"
+    fi
+    mv "$STAGING/new.app" "$INSTALLED_APP"
+    echo "==> Installed $INSTALLED_APP"
 fi

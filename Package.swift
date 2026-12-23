@@ -70,6 +70,11 @@ let package = Package(
             name: "LatentTests",
             dependencies: ["Latent", "FilmSimCore"],
             swiftSettings: testSwiftSettings
+        ),
+        .testTarget(
+            name: "CommandLineTests",
+            dependencies: ["filmsim-cli", "FilmSimCore"],
+            swiftSettings: testSwiftSettings
         )
     ]
 )

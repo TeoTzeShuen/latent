@@ -141,25 +141,41 @@ extension DarkroomViewModel {
         case .ifExported where exported:
             NSApp.terminate(nil)
         case .ifExported where failed:
-            // The window may be closed, so the notice alone could go unseen.
+            // The window may be closed, so the notice alone could go unseen. It comes back first: closing the alert as the last
+            // window would quit.
+            Self.showMainWindow()
             let alert = NSAlert()
             alert.messageText = "The export failed, so Latent is still open"
             alert.informativeText = notice
             alert.runModal()
-        default:
+        case .ifExported:
+            Self.showMainWindow()
+        case nil:
             break
         }
     }
 
     // MARK: - Quitting
 
-    /// Asks first when an export is running. A develop is only shown, never saved, so it needs no question.
-    func shouldTerminate(ask: @MainActor (ExportJob) -> QuitChoice = DarkroomViewModel.askAboutExport) -> NSApplication.TerminateReply {
-        guard let job = exportJob else { return .terminateNow }
+    /// Not once the app is to quit after the export: the question itself is the last window if the main one is closed, and closing
+    /// it would ask again.
+    var quitsWithLastWindow: Bool { quitAfterExport == nil }
+
+    /// Asks first when an export is running, and when the last save fails. A develop is only shown, never saved, so it needs
+    /// no question.
+    func shouldTerminate(
+        ask: @MainActor (ExportJob) -> QuitChoice = DarkroomViewModel.askAboutExport,
+        quitUnsaved: @MainActor (_ failure: String) -> Bool = DarkroomViewModel.askToQuitUnsaved
+    ) -> NSApplication.TerminateReply {
+        // Reading only, nothing is saved anyway, and the notice in the window has said so all along.
+        func mayQuit() -> Bool { saveCatalogNow().map(quitUnsaved) ?? true }
+        guard let job = exportJob else { return mayQuit() ? .terminateNow : .terminateCancel }
         let choice = ask(job)
         // The export goes on while the question is open, and may have ended.
         guard exportJob != nil else {
-            return choice == .stay || (choice == .finishExport && exportFailed) ? .terminateCancel : .terminateNow
+            let stays = choice == .stay || (choice == .finishExport && exportFailed)
+            if stays { Self.showMainWindow() }
+            return stays || !mayQuit() ? .terminateCancel : .terminateNow
         }
         switch choice {
         case .finishExport:
@@ -167,6 +183,10 @@ extension DarkroomViewModel {
             quitAfterExport = .ifExported
             return .terminateCancel
         case .cancelExport:
+            // Saved first: the export goes on if the user would rather stay. It mustn't quit by itself during the question.
+            quitAfterExport = nil
+            guard mayQuit() else { return .terminateCancel }
+            guard exportJob != nil else { return .terminateNow }
             cancelExport()
             // Wait for it to stop, so a file that is just being written isn't left half done.
             quitAfterExport = .always
@@ -175,6 +195,24 @@ extension DarkroomViewModel {
             quitAfterExport = nil
             return .terminateCancel
         }
+    }
+
+    private static func askToQuitUnsaved(_ failure: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Your latest changes couldn’t be saved"
+        alert.informativeText = "\(failure)\n\nIf you quit now, they are lost."
+        alert.addButton(withTitle: "Don’t Quit")
+        alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+        guard alert.runModal() != .alertSecondButtonReturn else { return true }
+        showMainWindow()
+        return false
+    }
+
+    /// Brings the window back if closing it is what made the app quit. Without it the alert was the last window, and closing that
+    /// quits, and asks, again.
+    static func showMainWindow(_ window: NSWindow? = NSApplication.shared.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }) {
+        guard let window, !window.isVisible, !window.isMiniaturized else { return }
+        window.makeKeyAndOrderFront(nil)
     }
 
     private static func askAboutExport(_ job: ExportJob) -> QuitChoice {

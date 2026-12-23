@@ -22,7 +22,7 @@ struct LatentSlider: NSViewRepresentable {
     var accessibilityLabel: String = ""
     /// e.g. "+0.30 EV"; if nil VoiceOver reads the number.
     var accessibilityValueText: String? = nil
-    /// Called with true when a mouse drag on the slider starts and false when it ends (not for key presses).
+    /// Called with true when a mouse drag on the slider starts and false when it ends or the slider goes away (not for key presses).
     var onDragChange: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
@@ -131,13 +131,24 @@ final class LatentNSSlider: NSSlider {
         onDragChange?(true)
         showGlassKnob()
         defer {
-            isDragging = false
-            onDragChange?(false)
+            endDrag()
             glassKnob?.removeFromSuperview()
             glassKnob = nil
             needsDisplay = true
         }
         super.mouseDown(with: event) // blocks in the tracking loop until mouse up
+    }
+
+    /// The slider went away during its drag.
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { endDrag() }
+    }
+
+    private func endDrag() {
+        guard isDragging else { return }
+        isDragging = false
+        onDragChange?(false)
     }
 
     // MARK: Glass knob

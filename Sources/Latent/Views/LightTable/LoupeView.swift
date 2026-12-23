@@ -154,6 +154,8 @@ private struct LoupePhoto: View {
                 Text("File missing").foregroundStyle(DarkroomTheme.secondaryText)
                 Button("Locate…") { model.locateFrame(id) }
             }
+        } else if model.previewFailures.contains(id) {
+            Text("Can't be read").foregroundStyle(DarkroomTheme.secondaryText)
         } else {
             ProgressView().controlSize(.small)
         }

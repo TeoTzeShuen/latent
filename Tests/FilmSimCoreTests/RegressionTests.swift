@@ -257,19 +257,19 @@ private func catalog(named name: String) -> LatentCatalog {
 // MARK: - Micro-DIR
 
 @Test(arguments: [GrainMode.crystal, .fast]) func microDIRLeavesNoTileGrid(mode: GrainMode) throws {
-    let size = 1024
+    let (width, height) = (4096, 256) // a strip: the cost follows the film area
     let out = try makePipeline().render(
-        makeGray(width: size, height: size),
+        makeGray(width: width, height: height),
         options: RenderOptions(stockID: "portra_400", halationScale: 0, grainMode: mode, microDirStrength: 1, seed: 42)
     ).image
-    func green(_ x: Int, _ y: Int) -> Double { Double(out.pixels[(y * size + x) * 4 + 1]) }
+    func green(_ x: Int, _ y: Int) -> Double { Double(out.pixels[(y * width + x) * 4 + 1]) }
     var mean = 0.0
-    for y in 0..<size { for x in 0..<size { mean += green(x, y) } }
-    mean /= Double(size * size)
+    for y in 0..<height { for x in 0..<width { mean += green(x, y) } }
+    mean /= Double(width * height)
     // By column within the 16 px tile: variance, and covariance with the next column.
     var variance = [Double](repeating: 0, count: 16), next = variance
-    for y in 0..<size {
-        for x in 16..<(size - 16) {
+    for y in 0..<height {
+        for x in 16..<(width - 16) {
             let v = green(x, y) - mean
             variance[x % 16] += v * v
             next[x % 16] += v * (green(x + 1, y) - mean)

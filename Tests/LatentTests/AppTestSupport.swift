@@ -30,7 +30,8 @@ import Testing
         try await wait("the engine") { self.model.worker != nil }
     }
 
-    /// A small synthetic photo in the test's folder.
+    /// A small synthetic photo in the test's folder. Not smaller than 600 px: every pixel is then so much film that its grain takes
+    /// seconds. For less, make it a strip.
     func photo(_ name: String, width: Int = 600, height: Int = 400) throws -> URL {
         let url = dir.appendingPathComponent(name)
         try ImageExporter.export(RawLoader.makeSyntheticChart(width: width, height: height, colorSpace: .linearDisplayP3), to: url)

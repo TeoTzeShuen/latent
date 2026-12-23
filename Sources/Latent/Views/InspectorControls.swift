@@ -10,6 +10,8 @@ struct SliderRow: View {
     let defaultValue: Float
     var track: LatentSliderTrack = .fill
     var fillOrigin: Float? = nil
+    /// See `LatentSlider.onDragChange`. A slider of the photo's edit passes `sliderDragChanged`, so that one drag is one undo step.
+    var onDragChange: ((Bool) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -32,7 +34,8 @@ struct SliderRow: View {
                 track: track,
                 fillOrigin: fillOrigin,
                 accessibilityLabel: label,
-                accessibilityValueText: valueText
+                accessibilityValueText: valueText,
+                onDragChange: onDragChange
             )
             .frame(height: 18)
         }

@@ -62,30 +62,36 @@ struct DarkroomRootView: View {
         }
     }
 
-    @ViewBuilder
     private var errorBanner: some View {
-        if let err = model.errorMessage {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.octagon.fill")
-                    .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
-                Text(err)
-                    .lineLimit(3)
-                Button {
-                    model.errorMessage = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.borderless)
-                .help("Dismiss")
-                .accessibilityLabel("Dismiss")
-            }
-            .font(.system(size: 11.5))
-            .floatingCapsule()
-            .frame(maxWidth: 620)
-            .padding(.top, 12)
-            .padding(.horizontal, 16)
+        VStack(spacing: 8) {
+            // Names photos and files, so it can be long.
+            if let warning = model.catalogWarning { banner(warning, lines: 8) { model.catalogWarning = nil } }
+            if let err = model.errorMessage { banner(err, lines: 3) { model.errorMessage = nil } }
         }
+        .padding(.top, 12)
+        .padding(.horizontal, 16)
+    }
+
+    private func banner(_ text: String, lines: Int, dismiss: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
+            Text(text)
+                .lineLimit(lines)
+            Button(action: dismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss")
+        }
+        .font(.system(size: 11.5))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        // A capsule for one line; its ends would cut into the text of many.
+        .floatingBackground(RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: 620)
     }
 
     private var darkroom: some View {

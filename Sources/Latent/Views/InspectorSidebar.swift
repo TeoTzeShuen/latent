@@ -185,7 +185,8 @@ struct InspectorSidebar: View {
                     value: $model.enlargerFlare,
                     range: 0.0...0.05,
                     step: 0.002,
-                    defaultValue: 0.0
+                    defaultValue: 0.0,
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
 
                 SliderRow(
@@ -194,7 +195,8 @@ struct InspectorSidebar: View {
                     value: $model.enlargerMtfSigmaMm,
                     range: 0.0...0.04,
                     step: 0.002,
-                    defaultValue: 0.0
+                    defaultValue: 0.0,
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
             } else if model.activeStock?.kind == .colorReversal {
                 InspectorRow(label: "Light Table") {
@@ -218,7 +220,8 @@ struct InspectorSidebar: View {
                     value: $model.callierSpecularity,
                     range: 0.0...1.0,
                     step: 0.05,
-                    defaultValue: 0.0
+                    defaultValue: 0.0,
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
             }
 
@@ -247,7 +250,8 @@ struct InspectorSidebar: View {
                 range: -4.0...4.0,
                 step: 0.05,
                 defaultValue: 0.0,
-                track: .gradient([NSColor(white: 0.10, alpha: 1), NSColor(white: 0.95, alpha: 1)])
+                track: .gradient([NSColor(white: 0.10, alpha: 1), NSColor(white: 0.95, alpha: 1)]),
+                onDragChange: { model.sliderDragChanged($0) }
             )
 
             if model.activeFrame?.sourceURL != nil {
@@ -334,7 +338,8 @@ struct InspectorSidebar: View {
                             NSColor(red: 0.95, green: 0.62, blue: 0.25, alpha: 1),
                             NSColor(white: 0.90, alpha: 1),
                             NSColor(red: 0.38, green: 0.60, blue: 0.95, alpha: 1)
-                        ])
+                        ]),
+                        onDragChange: { model.sliderDragChanged($0) }
                     )
 
                     // Δuv: negative is magenta, positive is green.
@@ -349,7 +354,8 @@ struct InspectorSidebar: View {
                             NSColor(red: 0.84, green: 0.40, blue: 0.80, alpha: 1),
                             NSColor(white: 0.90, alpha: 1),
                             NSColor(red: 0.30, green: 0.72, blue: 0.36, alpha: 1)
-                        ])
+                        ]),
+                        onDragChange: { model.sliderDragChanged($0) }
                     )
                 }
             }
@@ -371,7 +377,8 @@ struct InspectorSidebar: View {
                     range: 0.60...1.50,
                     step: 0.02,
                     defaultValue: 1.0,
-                    fillOrigin: 1.0
+                    fillOrigin: 1.0,
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
             }
         }
@@ -387,7 +394,8 @@ struct InspectorSidebar: View {
                 value: $model.halationScale,
                 range: 0.0...2.5,
                 step: 0.05,
-                defaultValue: 1.0
+                defaultValue: 1.0,
+                onDragChange: { model.sliderDragChanged($0) }
             )
 
             Picker("Halation PSF", selection: $model.halationModel) {
@@ -422,7 +430,8 @@ struct InspectorSidebar: View {
                 range: -2.0...3.0,
                 step: 0.25,
                 defaultValue: 0.0,
-                fillOrigin: 0.0
+                fillOrigin: 0.0,
+                onDragChange: { model.sliderDragChanged($0) }
             )
 
             SliderRow(
@@ -431,7 +440,8 @@ struct InspectorSidebar: View {
                 value: $model.developerExhaustion,
                 range: 0.0...1.0,
                 step: 0.05,
-                defaultValue: 0.0
+                defaultValue: 0.0,
+                onDragChange: { model.sliderDragChanged($0) }
             )
 
             let exifShutterLabel: String = {
@@ -451,23 +461,23 @@ struct InspectorSidebar: View {
                     ),
                     range: 0...Float(ShutterTime.steps.count - 1),
                     step: 1,
-                    defaultValue: Float(ShutterTime.nearestStep(to: 1))
+                    defaultValue: Float(ShutterTime.nearestStep(to: 1)),
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
             }
         }
     }
 
     private var grainSection: some View {
-        InspectorSectionCard(
-            model: model, section: .grain, isOn: $model.previewGrainEnabled, switchDisablesContent: false
-        ) {
+        InspectorSectionCard(model: model, section: .grain, isOn: $model.previewGrainEnabled) {
             SliderRow(
                 label: "Grain Scale",
                 valueText: String(format: "%.2f×", model.grainScale),
                 value: $model.grainScale,
                 range: 0.0...2.0,
                 step: 0.05,
-                defaultValue: 1.0
+                defaultValue: 1.0,
+                onDragChange: { model.sliderDragChanged($0) }
             )
 
             if model.activeStock?.kind != .bwNegative {
@@ -477,7 +487,8 @@ struct InspectorSidebar: View {
                     value: $model.microDirStrength,
                     range: 0.0...1.0,
                     step: 0.05,
-                    defaultValue: 0.0
+                    defaultValue: 0.0,
+                    onDragChange: { model.sliderDragChanged($0) }
                 )
             }
 

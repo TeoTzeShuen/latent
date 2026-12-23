@@ -136,13 +136,14 @@ Run `swift run filmsim-cli --help` for the full list.
 | `--scanner status_m\|apd\|adx16\|gaussian` | Virtual scanner spectral response |
 | `--decode-wb camera\|auto\|ambient` | RAW white balance; `ambient` keeps the real light color for the film to react to |
 | `--highlights clip\|unclip\|blend\|reconstruct\|gpu-bayer` | RAW highlight headroom mode (default: `reconstruct`, like the app) |
-| `--wb`, `--duv`, `--illuminant`, `--filter` | Scene light (Kelvin, tint, measured CIE lamp SPDs) and on-lens conversion filters |
-| `--halation-model fresnel_fft\|gaussian`, `--chief-ray-tilt` | Halation PSF model |
+| `--wb`, `--duv`, `--illuminant`, `--filter` | Scene light and on-lens conversion filters. The light is either a Kelvin value with a tint, or a measured CIE lamp with `--illuminant`, not both. `--wb raw` takes the photo's as-shot light and can't be used with `--decode-wb ambient` |
+| `--halation-model fresnel_fft\|gaussian`, `--chief-ray-tilt`, `--no-chief-ray-tilt` | Halation PSF model |
+| `--dir`, `--no-dir` | DIR interlayer couplers on (default) or off |
 | `--shutter`, `--push-pull` | Reciprocity failure (auto from EXIF) and push/pull development |
-| `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation (default: `fast`; the app develops and exports with `crystal`) |
+| `--grain-mode none\|fast\|crystal`, `--grain-scale`, `--seed` | Grain simulation (default: `fast`; the app develops and exports with `crystal`, and `microscope` always uses it) |
 | `--gauge half\|35mm\|120\|4x5` | Physical film format for optics and grain scaling |
-| `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format |
-| `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags (`--wb auto` and `--wb raw` also drop the recipe's tint) |
+| `--space srgb\|p3\|rec2020`, `--format tiff16\|tiff32\|png16` | Working color space and output format. Without `--format`, a `.png` file gets `png16` and a `.tif` or `.tiff` file `tiff16`; `merge` always writes a 32-bit float TIFF |
+| `--recipe <id\|path>` | Apply a saved `.latentrecipe`, then override with other flags (`--wb` and `--duv` replace the recipe's lamp; `--wb auto` and `--wb raw` also drop its tint) |
 
 E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render as a projected slide, with no negative inversion. Printed on paper (`print2383`, `print_ra4`), they come out as a negative, because both papers are made for negatives.
 

@@ -735,6 +735,7 @@ final class DarkroomViewModel {
     /// About the preview only: no part of the photo's edit, and Develop and Export don't look at it.
     var previewGrainMode: GrainMode = .fast {
         didSet {
+            guard previewGrainMode != oldValue else { return }
             suppressEditCapture = true
             onParameterChanged()
             suppressEditCapture = false
@@ -788,24 +789,32 @@ final class DarkroomViewModel {
     let gridSources = GridSourceStore(directory: DarkroomViewModel.gridSourceDirectory())
     /// Encodes and writes the catalog off the main thread, one save at a time.
     private let catalogSaveQueue = DispatchQueue(label: "app.latent.catalog-save", qos: .utility)
-    /// The catalog on disk belongs to a newer Latent or is in use by another running copy: never write it.
+    /// The catalog on disk belongs to a newer Latent, is in use by another running copy or can't be read now: never write it.
     private var catalogIsReadOnly = false
     /// Why changes aren't being saved, for as long as that is so. Shown in both tabs.
     private(set) var unsavedReason: String?
     /// False when the catalog wasn't loaded completely: its photos' thumbnails and copies are kept.
     private(set) var canPrunePhotoFiles = false
     private var catalogSaveTask: Task<Void, Never>?
+    /// What the last save on quit wrote, or tried to.
+    @ObservationIgnored private var catalogAtQuit: LatentCatalog?
     private var thumbnailTask: Task<Void, Never>?
-    /// Coalesces a burst of edits (a slider drag) into one history step: fires 0.5 s after the last change.
+    /// The open photo, while its thumbnail is waiting for an update.
+    private var outdatedThumbnailID: UUID?
+    /// Photos that were left before their thumbnail was updated. It is made once the next photo is loaded.
+    private var leftPreviewIDs: [UUID] = []
+    /// Coalesces a burst of edits (arrow keys on a slider) into one history step: fires 0.5 s after the last change.
     private var historyCommitTask: Task<Void, Never>?
+    /// An inspector slider is being dragged: its history step waits for the mouse to be released, however long it rests.
+    private var isDraggingSlider = false
     /// Frame whose live edit has changed since its last recorded history step.
     private var historyPendingFrameID: UUID?
     /// Label for the next capture, set by explicit actions (recipe, as-shot WB) so they record their own step.
     var pendingExplicitHistoryLabel: String?
     /// Active frame ID from the loaded catalog, kept until the first frame selection so an early quit doesn't lose it.
     var restoredActiveFrameID: UUID?
-    /// Catalog load warning, shown once the first frame is selected (selectFrame clears errorMessage).
-    private var catalogLoadWarning: String?
+    /// What went wrong when the catalog was loaded. Stays until it is dismissed, unlike `errorMessage`, which opening a photo clears.
+    var catalogWarning: String?
     private var isLoadingLoopActive: Bool = false
     private var pendingLoadFrameID: UUID?
     private var loadGeneration: UInt64 = 0
@@ -888,8 +897,8 @@ final class DarkroomViewModel {
         restoredActiveFrameID = result.catalog.activeFrameID
         if result.isReadOnly {
             unsavedReason = result.warning
-        } else if let warning = result.warning {
-            catalogLoadWarning = warning
+        } else {
+            catalogWarning = result.warning
         }
         if refreshedAny {
             scheduleCatalogSave()
@@ -917,29 +926,62 @@ final class DarkroomViewModel {
     private func scheduleThumbnailUpdate() {
         thumbnailTask?.cancel()
         guard let frameID = activeFrameID else { return }
+        outdatedThumbnailID = frameID
         thumbnailTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(1))
             } catch {
                 return
             }
+            self?.outdatedThumbnailID = nil
             self?.requestPreviews([frameID])
         }
     }
 
-    /// Saves and waits for the file to be written (on quit).
-    func saveCatalogNow() {
-        // Quitting applies an open crop; the periodic saves must not end a session.
-        endCropSession(apply: true)
-        saveCatalog(wait: true)
+    private func requestLeftPreviews() {
+        requestPreviews(leftPreviewIDs)
+        leftPreviewIDs.removeAll()
     }
 
-    private func saveCatalog(wait: Bool) {
+    /// Saves and waits for the file to be written (on quit). Returns why that failed.
+    @discardableResult func saveCatalogNow() -> String? {
+        // Quitting applies an open crop; the periodic saves must not end a session.
+        endCropSession(apply: true)
+        let failure = saveCatalog(wait: true)
+        catalogAtQuit = currentCatalog()
+        return failure
+    }
+
+    /// The last resort when the app ends: saves only what has changed since `shouldTerminate` saved, and doesn't try again
+    /// what the user chose to give up.
+    func saveCatalogIfChangedSinceQuitting() {
+        endCropSession(apply: true)
+        commitPendingHistory()
+        if currentCatalog() != catalogAtQuit { saveCatalogNow() }
+    }
+
+    @discardableResult private func saveCatalog(wait: Bool) -> String? {
         // Only on quit: a periodic save in the middle of a slider drag must not split it into several history steps.
         // An edit saved ahead of its history is put right by `restoreCatalog`.
         if wait { commitPendingHistory() }
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
+        guard !catalogIsReadOnly else { return nil }
+        let catalog = currentCatalog()
+        let store = catalogStore
+        let write: @Sendable () -> String? = { [weak self] in
+            var failure: String?
+            do { try store.save(catalog) } catch { failure = error.localizedDescription }
+            let reason = failure.map { "Changes are not being saved: \($0)" }
+            Task { @MainActor in self?.unsavedReason = reason }
+            return failure
+        }
+        if wait { return catalogSaveQueue.sync(execute: write) }
+        catalogSaveQueue.async { _ = write() }
+        return nil
+    }
+
+    private func currentCatalog() -> LatentCatalog {
         let persisted: [CatalogFrame] = frames.compactMap { frame in
             guard frame.sourceURL != nil, let fileRef = frame.fileRef else { return nil }
             return CatalogFrame(
@@ -962,19 +1004,7 @@ final class DarkroomViewModel {
         let activeID = (activeFrameID ?? restoredActiveFrameID).flatMap { id in
             persisted.contains(where: { $0.id == id }) ? id : nil
         }
-        guard !catalogIsReadOnly else { return }
-        let catalog = LatentCatalog(activeFrameID: activeID, frames: persisted, rolls: library.rolls)
-        let store = catalogStore
-        catalogSaveQueue.async { [weak self] in
-            do {
-                try store.save(catalog)
-                Task { @MainActor in self?.unsavedReason = nil }
-            } catch {
-                let message = "Changes are not being saved: \(error.localizedDescription)"
-                Task { @MainActor in self?.unsavedReason = message }
-            }
-        }
-        if wait { catalogSaveQueue.sync {} }
+        return LatentCatalog(activeFrameID: activeID, frames: persisted, rolls: library.rolls)
     }
 
     private func captureActiveFrameEdit(label: String? = nil) {
@@ -988,6 +1018,7 @@ final class DarkroomViewModel {
         ensureHistory(at: idx)
         let newEdit = currentFrameEdit()
         frames[idx].edit = newEdit
+        outdatedThumbnailID = id
         if let explicitLabel {
             if frames[idx].history?.record(newEdit, label: explicitLabel) == true {
                 scheduleCatalogSave()
@@ -995,6 +1026,7 @@ final class DarkroomViewModel {
         } else {
             historyPendingFrameID = id
             historyCommitTask?.cancel()
+            guard !isDraggingSlider else { return scheduleCatalogSave() }
             historyCommitTask = Task { [weak self] in
                 do {
                     try await Task.sleep(for: .milliseconds(500))
@@ -1005,6 +1037,12 @@ final class DarkroomViewModel {
             }
         }
         scheduleCatalogSave()
+    }
+
+    /// A drag on an inspector slider that changes the photo starts or ends. It is one history step of its own.
+    func sliderDragChanged(_ dragging: Bool) {
+        commitPendingHistory()
+        isDraggingSlider = dragging
     }
 
     /// First change on a frame: the state before it becomes the history baseline ("Import" = defaults when the
@@ -1188,6 +1226,7 @@ final class DarkroomViewModel {
         statusNotice = nil
         applyFrameEdit(edit)
         let addonNotice = statusNotice
+        outdatedThumbnailID = id
         let modesChanged = oldDecode != edit.decodeMode || oldHighlight != edit.highlightMode
         if cropOnly {
             // Only the uniforms move; the histogram, strip and thumbnail still follow.
@@ -1206,11 +1245,8 @@ final class DarkroomViewModel {
     }
 
     func currentFrameEdit() -> CatalogFrameEdit {
-        var settings = captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil)
-        settings.stockID = missingStockID ?? stockID
-        settings.readout = missingReadout ?? readout
-        return CatalogFrameEdit(
-            settings: settings,
+        CatalogFrameEdit(
+            settings: captureRecipe(id: "frame-edit", name: "Frame Edit", author: nil),
             decodeMode: decodeMode,
             highlightMode: highlightMode,
             crop: crop
@@ -1404,7 +1440,8 @@ final class DarkroomViewModel {
             if let recipe = recipeToApply { applyRecipe(recipe) }
             if let sid = stockToSelect { stockID = sid }
             if let r = readoutToSelect { readout = r }
-        } else if repaired || replacesOpenLook {
+        }
+        if repaired || replacesOpenLook {
             suppressEditCapture = true
             onParameterChanged()
             suppressEditCapture = false
@@ -1471,10 +1508,10 @@ final class DarkroomViewModel {
         suppressParameterRender = false
 
         errorMessage = nil
-        statusNotice = "Applied recipe '\(recipe.name)'."
         pendingExplicitHistoryLabel = "Recipe: \(recipe.name)"
         onParameterChanged()
         pendingExplicitHistoryLabel = nil
+        statusNotice = "Applied recipe '\(recipe.name)'."
     }
 
     /// Assigns every darkroom parameter from `recipe`. The caller suppresses parameter renders.
@@ -1533,18 +1570,24 @@ final class DarkroomViewModel {
             return
         }
 
-        let panel = NSSavePanel()
-        panel.title = "Save Darkroom Recipe"
+        let panel = Self.addonSavePanel(title: "Save Darkroom Recipe", fileName: suggestedRecipeFileName)
         panel.directoryURL = AddonLibrary.shared.recipesDirectory
-        let baseName = "\(stockID)_recipe"
-        panel.nameFieldStringValue = "\(baseName).latentrecipe"
-        if let type = UTType(filenameExtension: "latentrecipe") {
-            panel.allowedContentTypes = [type]
-        }
-
         guard panel.runModal() == .OK, let url = panel.url else { return }
         saveRecipe(to: url)
     }
+
+    static func addonSavePanel(title: String, fileName: String) -> NSSavePanel {
+        let panel = NSSavePanel()
+        panel.title = title
+        // The type before the name. macOS doesn't know our endings, and adds one to a name that is already there, even if it has it.
+        if let type = UTType(filenameExtension: (fileName as NSString).pathExtension) {
+            panel.allowedContentTypes = [type]
+        }
+        panel.nameFieldStringValue = fileName
+        return panel
+    }
+
+    var suggestedRecipeFileName: String { "\(missingStockID ?? stockID)_recipe.latentrecipe" }
 
     func saveRecipe(to url: URL) {
         let stem = url.deletingPathExtension().lastPathComponent
@@ -1569,14 +1612,15 @@ final class DarkroomViewModel {
         }
     }
 
+    /// The current settings, with the photo's own film and readout when stand-ins are shown for them.
     private func captureRecipe(id: String, name: String, author: String?) -> DarkroomRecipe {
         DarkroomRecipe(
             schemaVersion: 1,
             id: id,
             name: name,
             author: author,
-            stockID: stockID,
-            readout: readout,
+            stockID: missingStockID ?? stockID,
+            readout: missingReadout ?? readout,
             gauge: gauge,
             exposureEV: exposureEV,
             whiteBalanceKelvin: useNativeWB ? nil : manualKelvin,
@@ -1604,12 +1648,7 @@ final class DarkroomViewModel {
     }
 
     func exportStockTemplate(stockID: String) {
-        let panel = NSSavePanel()
-        panel.title = "Export Film Stock Template"
-        panel.nameFieldStringValue = "\(stockID)_custom.latentstock"
-        if let type = UTType(filenameExtension: "latentstock") {
-            panel.allowedContentTypes = [type]
-        }
+        let panel = Self.addonSavePanel(title: "Export Film Stock Template", fileName: "\(stockID)_custom.latentstock")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try AddonLibrary.shared.exportStockTemplate(from: stockID, to: url)
@@ -1742,10 +1781,6 @@ final class DarkroomViewModel {
             library.engineReady()
             startLibrarySweep()
             watchForFileChanges()
-            if let warning = catalogLoadWarning {
-                errorMessage = warning
-                catalogLoadWarning = nil
-            }
         } catch {
             self.errorMessage = "Metal initialization failed: \(error.localizedDescription)"
         }
@@ -1895,6 +1930,12 @@ final class DarkroomViewModel {
             scheduleCatalogSave()
         }
         if frameID != activeFrameID { holdCanvas() }
+        if let last = outdatedThumbnailID, last != frameID {
+            // The timer is about to be this photo's.
+            thumbnailTask?.cancel()
+            outdatedThumbnailID = nil
+            leftPreviewIDs.append(last)
+        }
         // The outgoing frame's edit is already current (captured on every change); swap in the incoming one
         // before the load starts, which reads decodeMode / highlightMode / the render options.
         applyFrameEdit(frames[idx].edit ?? defaultFrameEdit())
@@ -1915,6 +1956,7 @@ final class DarkroomViewModel {
             clearDisplayedPhoto()
             clearFilmStrip()
             errorMessage = "File not found: \(frames[idx].sourceURL?.path ?? frames[idx].name)"
+            requestLeftPreviews()
             return
         }
         isLoadingFrame = true
@@ -2007,6 +2049,7 @@ final class DarkroomViewModel {
                 self.displayedAfterTexture = payload.afterTex
                 self.lastMetrics = payload.metrics
                 self.isLoadingFrame = false
+                self.previewFailures.remove(frameID)
                 self.keepMicroscopeInsideCrop()
 
                 if self.currentPreviewOptions != opts {
@@ -2037,9 +2080,22 @@ final class DarkroomViewModel {
                         continue
                     }
                 }
-                self.errorMessage = "Failed to load frame: \(error.localizedDescription)"
+                self.noteUnreadable(frameID, error)
+                self.errorMessage = self.unreadableMessage(frameID, error) ?? "Failed to load frame: \(error.localizedDescription)"
             }
         }
+        requestLeftPreviews()
+    }
+
+    /// What to say about a photo whose file the decoder refused; nil for other errors, and for a bracket merge whose files can be
+    /// read but don't fit together: those say themselves what is wrong.
+    private func unreadableMessage(_ frameID: UUID, _ error: Error) -> String? {
+        guard let error = error as? RawLoaderError, let frame = library.frame(frameID) else { return nil }
+        if (frame.bracketURLs?.count ?? 0) >= 2 {
+            if case .unsupportedFormat = error { return nil }
+            return "A file of “\(frame.name)” can't be read. It may be damaged, or a type Latent doesn't support."
+        }
+        return "“\(frame.name)” can't be read. It may be damaged, or a type Latent doesn't support."
     }
 
     /// Decodes `source` into an editing proxy off the render worker, showing the "Decoding linear RAW…" overlay.
@@ -2213,7 +2269,15 @@ final class DarkroomViewModel {
     private func onParameterChanged() {
         guard !suppressParameterRender else { return }
         if !suppressEditCapture {
+            let before = activeFrame.flatMap { batchRenderOptions(for: $0.edit ?? defaultFrameEdit()) }
             captureActiveFrameEdit()
+            var now = currentPreviewOptions
+            now.grainMode = .none
+            // The same film again, or a reset of what is at its default already: the picture on screen, or being developed, stays.
+            if before == now {
+                scheduleThumbnailUpdate()
+                return
+            }
         }
         if let running = runningDevelopOptions, !isCurrentDevelop(running) { cancelDevelop() }
         showingFullRes = false
@@ -2780,6 +2844,14 @@ final class DarkroomViewModel {
         }
     }
 
+    /// Whether a thumbnail that isn't there yet is still coming: not for a photo that is missing or can't be read, and not for a
+    /// recipe whose film, paper or LUT isn't installed.
+    func isStripThumbnailComing(_ item: FilmStripItem) -> Bool {
+        guard let id = stripFrameID, let frame = library.frame(id), !frame.isOffline, !previewFailures.contains(id) else { return false }
+        if case let .recipe(recipe, _) = item.kind { return missingAddonDescriptions(for: recipe).isEmpty }
+        return true
+    }
+
     /// The photo the strip previews: the open frame, or the Light Table's focused photo.
     var stripFrameID: UUID? {
         library.tab == .darkroom ? activeFrameID : library.focusID
@@ -2881,19 +2953,17 @@ final class DarkroomViewModel {
         applyEditAsStep(edit, to: id, label: "Reset \(section.title)", notice: "Reset \(section.title).")
     }
 
-    /// Halation strength to restore when the Halation switch is turned back on (UI memory only, not saved).
-    private var halationScaleBeforeOff: Float = 1.0
-
-    /// The Halation section's switch: off sets the strength to 0, on restores the last strength.
+    /// The Halation section's switch: off sets the strength to 0, on restores the last strength the photo's history has.
     var halationEnabled: Bool {
         get { halationScale > 0.001 }
         set {
+            guard newValue != halationEnabled else { return }
             if newValue {
-                guard halationScale <= 0.001 else { return }
-                halationScale = halationScaleBeforeOff > 0.001 ? halationScaleBeforeOff : 1.0
+                let settled = activeHistorySteps.prefix(activeHistoryCursor + 1).map(\.edit.settings.halationScale)
+                halationScale = settled.last { $0 > 0.001 } ?? 1.0
             } else {
-                guard halationScale > 0.001 else { return }
-                halationScaleBeforeOff = halationScale
+                // A strength that was only just set is one to come back to.
+                commitPendingHistory()
                 halationScale = 0.0
             }
         }

@@ -77,11 +77,17 @@ extension DarkroomViewModel {
         return (photos, addons)
     }
 
-    private func addPhotos(_ urls: [URL], fromFinder: Bool) {
-        var known: [String: UUID] = [:]
+    /// The photo each file belongs to. A merged photo is a different one from its first file, so it isn't here.
+    var photosByPath: [String: UUID] {
+        var photos: [String: UUID] = [:]
         for frame in frames where frame.bracketRefs == nil {
-            if let path = frame.sourceURL?.standardizedFileURL.path { known[path] = frame.id }
+            if let path = frame.sourceURL?.standardizedFileURL.path { photos[path] = frame.id }
         }
+        return photos
+    }
+
+    private func addPhotos(_ urls: [URL], fromFinder: Bool) {
+        var known = photosByPath
         let importID = UUID()
         let now = Date()
         var added: [UUID] = []
@@ -251,13 +257,16 @@ extension DarkroomViewModel {
     }
 
     /// After one missing photo was located at `chosen`: other missing photos from the same old folder that are now next to
-    /// it are found too.
+    /// it are found too, unless the file there is already in the catalog.
     func relinkSiblings(of chosen: URL, oldFolder: String) {
         let newFolder = chosen.deletingLastPathComponent()
+        var known = photosByPath
         var found = 0
         for i in frames.indices where frames[i].isOffline && frames[i].bracketRefs == nil && frames[i].folderPath == oldFolder {
             let candidate = newFolder.appendingPathComponent(((frames[i].fileRef?.path ?? "") as NSString).lastPathComponent)
-            guard FileManager.default.fileExists(atPath: candidate.path) else { continue }
+            let path = candidate.standardizedFileURL.path
+            guard known[path] == nil || known[path] == frames[i].id, FileManager.default.fileExists(atPath: path) else { continue }
+            known[path] = frames[i].id
             frames[i].fileRef = CatalogFileRef(url: candidate)
             _ = frames[i].resolveFileRefs()
             found += 1

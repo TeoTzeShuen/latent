@@ -17,7 +17,7 @@ import Testing
 
     /// Photos on the Light Table, in the order of `names`.
     private func table(_ names: [String], in app: TestApp) async throws -> [UUID] {
-        app.model.importFiles(urls: try names.map { try app.photo($0, width: 60, height: 40) })
+        app.model.importFiles(urls: try names.map { try app.photo($0, width: 600, height: 40) })
         try await app.wait("the photos") { app.model.frames.count == names.count && app.model.library.ids.count == names.count }
         let library = app.model.library
         library.setTab(.lightTable)
@@ -144,7 +144,7 @@ import Testing
         #expect(model.histogram == nil)
         #expect(model.stripThumbnails.isEmpty)
         #expect(model.activeFullSize == (0, 0))
-        #expect(model.errorMessage?.hasPrefix("Failed to load frame") == true)
+        #expect(model.errorMessage?.hasPrefix("“bad.dng” can't be read") == true)
         #expect(!model.canCrop)
         #expect(!model.canDevelop)
         let error = model.errorMessage

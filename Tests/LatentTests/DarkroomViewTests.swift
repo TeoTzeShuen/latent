@@ -25,7 +25,7 @@ extension WorkSafetyTests {
     }
 
     private func table(_ count: Int, in app: TestApp) async throws -> [UUID] {
-        app.model.importFiles(urls: try (0..<count).map { try app.photo("\($0).tif", width: 60, height: 40) })
+        app.model.importFiles(urls: try (0..<count).map { try app.photo("\($0).tif", width: 600, height: 40) })
         let library = app.model.library
         try await app.wait("the photos") { library.ids.count == count }
         library.setTab(.lightTable)
@@ -146,7 +146,7 @@ extension WorkSafetyTests {
     @Test func developChangesNeitherTheZoomNorItsPercentage() async throws {
         let app = try await launch()
         let model = app.model
-        try await app.open(try app.photo("a.tif", width: 3000, height: 2000))
+        try await app.open(try app.photo("a.tif", width: 3000, height: 200))
         model.grainScale = 0
         model.viewportSize = CGSize(width: 600, height: 400)
         model.setZoom(pixelScale: 1)
@@ -287,7 +287,7 @@ extension WorkSafetyTests {
     @Test func aSavedShutterTimeIsKeptAndNamedInTheHistory() async throws {
         let app = try await launch()
         let model = app.model
-        let id = try await app.open(try app.photo("a.tif", width: 60, height: 40))
+        let id = try await app.open(try app.photo("a.tif", width: 600, height: 40))
         var edit = model.defaultFrameEdit()
         edit.settings.shutterSeconds = 47.5
         model.frames[try #require(model.library.index(of: id))].edit = edit
