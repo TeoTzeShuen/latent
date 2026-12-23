@@ -113,7 +113,16 @@ public enum RawLoader {
         try check(libraw_open_file(lr, url.path), stage: "open_file")
         var metadata = extractMetadata(from: lr, decodeMode: decodeMode, highlightMode: highlightMode)
         let expectedFullSize = outputSize(of: lr)
-        try check(libraw_unpack(lr), stage: "unpack")
+        // Before `unpack`, which can't read these and forgets everything about the file when it fails.
+        let jpegXL = lr.pointee.idata.dng_version != 0 ? JPEGXLDNG.decode(url: url) : nil
+        if jpegXL == nil {
+            try check(libraw_unpack(lr), stage: "unpack")
+        } else {
+            // `unpack` would fill this in.
+            withUnsafeMutablePointer(to: &lr.pointee.color) { source in
+                withUnsafeMutablePointer(to: &lr.pointee.rawdata.color) { $0.update(from: source, count: 1) }
+            }
+        }
 
         // One channel has nothing to recover clipped highlights from. LibRaw's highlight modes would only squeeze it into a
         // few 16-bit steps, because they scale by the largest multiplier, which belongs to a channel that isn't there.
@@ -131,6 +140,15 @@ public enum RawLoader {
             decodeMode = .cameraWB
         }
 
+        if let jpegXL {
+            metadata.isFloatHDRSource = jpegXL.isFloat
+            return try jpegXL.pixels.withUnsafeBufferPointer { pixels in
+                try decodeFloatDNG(
+                    lr: lr, samples: pixels.baseAddress!, channels: 4, unpackedSize: (jpegXL.width, jpegXL.height), colorSpace: colorSpace,
+                    decodeMode: decodeMode, fullSize: expectedFullSize, metadata: metadata
+                )
+            }
+        }
         if let raw = floatSamples(of: lr) {
             metadata.isFloatHDRSource = true
             return try decodeFloatDNG(
@@ -495,46 +513,56 @@ public enum RawLoader {
 
     /// Decodes a 16, 24 or 32-bit floating-point DNG, such as an HDR merge. The file's WhiteLevel becomes 1.0 and values above it
     /// are kept, so there is nothing for the highlight modes to do. Apart from that, white balance and colours follow LibRaw's
-    /// processing of integer files.
+    /// processing of integer files. A float file's BaselineExposure counts too: Lightroom stores its HDR merges dark and says there by
+    /// how much.
+    ///
+    /// `unpackedSize`: the samples are a `JPEGXLDNG` picture of that size instead of LibRaw's.
     private static func decodeFloatDNG(
         lr: UnsafeMutablePointer<libraw_data_t>,
         samples: UnsafePointer<Float>,
         channels: Int,
+        unpackedSize: (width: Int, height: Int)? = nil,
         colorSpace: WorkingColorSpace,
         decodeMode: RawDecodeMode,
         fullSize: (width: Int, height: Int),
         metadata: RawImageMetadata
     ) throws -> DecodedFrame {
         let colors = Int(lr.pointee.idata.colors)
-        let isMosaic = lr.pointee.idata.filters != 0
-        guard colors == 1 || colors == 3, channels == (isMosaic ? 1 : colors) else {
+        let isMosaic = unpackedSize == nil && lr.pointee.idata.filters != 0
+        guard colors == 1 || colors == 3, unpackedSize != nil || channels == (isMosaic ? 1 : colors) else {
             throw RawLoaderError.unsupportedFormat("floating-point DNG with \(colors) colors and \(channels) channels")
         }
         let sizes = lr.pointee.sizes
-        let (w, h, flip) = (Int(sizes.width), Int(sizes.height), Int(sizes.flip))
-        let (rawWidth, rawHeight) = (Int(sizes.raw_width), Int(sizes.raw_height))
-        let (top, left) = (Int(sizes.top_margin), Int(sizes.left_margin))
+        let flip = Int(sizes.flip)
+        let (w, h) = unpackedSize ?? (Int(sizes.width), Int(sizes.height))
+        let (rawWidth, rawHeight) = unpackedSize ?? (Int(sizes.raw_width), Int(sizes.raw_height))
+        let (top, left) = unpackedSize == nil ? (Int(sizes.top_margin), Int(sizes.left_margin)) : (0, 0)
         guard w > 0, h > 0, top + h <= rawHeight, left + w <= rawWidth else {
             throw RawLoaderError.unsupportedFormat("floating-point DNG with an active area outside the image")
         }
 
-        // Black levels as written in the file: LibRaw's own fields round them to integers.
-        let blacks = latent_dng_black_levels(lr)!
-        let commonBlack = lr.pointee.rawdata.color.dng_levels.dng_fblack
-        let (blackRows, blackColumns) = (max(Int(blacks[4]), 1), max(Int(blacks[5]), 1))
-        let blackCount = blackRows * blackColumns * channels
-        guard blackCount <= Int(LIBRAW_CBLACK_SIZE) - 6 else {
-            throw RawLoaderError.unsupportedFormat("floating-point DNG with a \(blackRows)x\(blackColumns) black level pattern")
-        }
-        let black: [Float] = (0..<blackCount).map { commonBlack + blacks[$0 % channels] + blacks[6 + $0] }
-        // WhiteLevel is 1.0 if the file has none.
-        let whiteLevel = lr.pointee.rawdata.color.dng_levels.dng_whitelevel
-        let scale: [Float] = try (0..<channels).map { c in
-            let level = [whiteLevel.0, whiteLevel.1, whiteLevel.2][c]
-            let highestBlack = stride(from: c, to: blackCount, by: channels).map { black[$0] }.max()!
-            let range = Float(level > 0 ? level : max(whiteLevel.0, 1)) - highestBlack
-            guard range > 0 else { throw RawLoaderError.unsupportedFormat("floating-point DNG with black level above white level") }
-            return 1 / range
+        // Black levels as written in the file: LibRaw's own fields round them to integers. macOS has applied them already.
+        var (blackRows, blackColumns) = (1, 1)
+        var black = [Float](repeating: 0, count: channels)
+        var scale = [Float](repeating: 1, count: channels)
+        if unpackedSize == nil {
+            let blacks = latent_dng_black_levels(lr)!
+            let commonBlack = lr.pointee.rawdata.color.dng_levels.dng_fblack
+            (blackRows, blackColumns) = (max(Int(blacks[4]), 1), max(Int(blacks[5]), 1))
+            let blackCount = blackRows * blackColumns * channels
+            guard blackCount <= Int(LIBRAW_CBLACK_SIZE) - 6 else {
+                throw RawLoaderError.unsupportedFormat("floating-point DNG with a \(blackRows)x\(blackColumns) black level pattern")
+            }
+            black = (0..<blackCount).map { commonBlack + blacks[$0 % channels] + blacks[6 + $0] }
+            // WhiteLevel is 1.0 if the file has none.
+            let whiteLevel = lr.pointee.rawdata.color.dng_levels.dng_whitelevel
+            scale = try (0..<channels).map { c in
+                let level = [whiteLevel.0, whiteLevel.1, whiteLevel.2][c]
+                let highestBlack = stride(from: c, to: blackCount, by: channels).map { black[$0] }.max()!
+                let range = Float(level > 0 ? level : max(whiteLevel.0, 1)) - highestBlack
+                guard range > 0 else { throw RawLoaderError.unsupportedFormat("floating-point DNG with black level above white level") }
+                return 1 / range
+            }
         }
         /// Sensor value with black at 0 and white at 1.
         func sample(_ row: Int, _ column: Int, _ c: Int) -> Float {
@@ -563,7 +591,7 @@ public enum RawLoader {
                         var (blockSum, blockCount, peak) = (SIMD3<Double>(), SIMD3<Double>(), Float(0))
                         for row in blockTop..<min(blockTop + 8, h) {
                             for column in blockLeft..<min(blockLeft + 8, w) {
-                                for c in 0..<channels {
+                                for c in 0..<min(channels, 3) {
                                     let v = sample(row, column, c)
                                     let color = isMosaic ? filter[(row % 24) * 24 + column % 24] : c
                                     blockSum[color] += Double(v)
@@ -599,7 +627,7 @@ public enum RawLoader {
                     for x in 0..<width {
                         let (row, column) = sensorPosition(x: x, y: y, sensorWidth: w, sensorHeight: h, flip: flip)
                         let i = (y * width + x) * 4
-                        for c in 0..<3 { dst[i + c] = sample(row, column, channels == 3 ? c : 0) * gain[c] }
+                        for c in 0..<3 { dst[i + c] = sample(row, column, channels == 1 ? 0 : c) * gain[c] }
                         dst[i + 3] = 1
                     }
                 }
@@ -610,7 +638,10 @@ public enum RawLoader {
 
         // One channel has no colour matrix.
         let matrix = colors == 3 ? cameraToWorkingMatrix(lr.pointee.rawdata.color.rgb_cam, colorSpace) : nil
-        let m = matrix ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        // LibRaw's value for a file without the tag is -999.
+        let baseline = metadata.isFloatHDRSource ? lr.pointee.color.dng_levels.baseline_exposure : 0
+        let exposure = abs(baseline) < 20 ? exp2(baseline) : 1
+        let m = (matrix ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]).map { $0 * exposure }
         var peak: Float = 0
         image.pixels.withUnsafeMutableBufferPointer { px in
             for i in stride(from: 0, to: px.count, by: 4) {
@@ -623,7 +654,7 @@ public enum RawLoader {
         }
         var metadata = metadata
         metadata.peakLinearValue = peak
-        if fullSize.width != image.width || fullSize.height != image.height {
+        if unpackedSize == nil, fullSize.width != image.width || fullSize.height != image.height {
             metadata.fullWidth = fullSize.width
             metadata.fullHeight = fullSize.height
         }

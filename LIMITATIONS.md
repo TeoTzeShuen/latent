@@ -20,7 +20,8 @@ Modern color negative stocks (such as Vision3 500T or Portra 400) retain 5–7+ 
 - **Real headroom:** Merge an exposure bracket with `filmsim-cli merge <bracket1> <bracket2> … -o merged.tiff`, or feed an unclipped float EXR, TIFF or DNG. Merging doesn't align the frames or remove ghosts, so use a tripod and a still subject.
 - With clipped single-frame input, bright specular sources (sun, bare bulbs, headlights) arrive clipped, so roll-off and halation are weaker than on real film.
 - **Portra 400 has no highlight shoulder:** Its curve data ends about 6.6 stops above middle gray while still rising, so brighter light is cut off flat instead of rolling off. Its dye curves are estimated from the datasheet's neutral and D-min curves.
-- **DNG BaselineExposure is ignored:** This tag asks the RAW converter to brighten or darken the photo by a fixed amount (an iPhone DNG we tested carries −0.77 EV). Latent exposes the film from the sensor values alone, so such a file can look brighter or darker than in other RAW converters. Correct it with **Exposure** or `--ev`.
+- **DNG BaselineExposure only counts in floating-point DNGs:** This tag asks the RAW converter to brighten or darken the photo by a fixed amount. Lightroom's HDR merges need it, because they are stored darker than they should look (a merge we tested by 1.97 EV). In all other DNGs Latent ignores it and exposes the film from the sensor values alone, so such a file can look brighter or darker than in other RAW converters (an iPhone DNG we tested carries −0.77 EV). Correct it with **Exposure** or `--ev`.
+- **JPEG XL DNGs are unpacked by macOS:** LibRaw can't read them. Tested with an HDR merge from Lightroom Classic 16; other JPEG XL DNGs, such as compressed iPhone ProRAW, are untested.
 
 ## 3. Camera White Balance Pre-Neutralization
 

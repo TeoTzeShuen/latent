@@ -367,7 +367,7 @@ Running one daylight RAW through three different chemistries (C-41 colour negati
 - **Slides.** They bypass the scanner response, and `.cube` LUTs get sRGB input even when Cineon or ADX10 is chosen.
 - **Grain.** It is fitted at one density and rises with density in every stock. All photos share one crystal pattern unless the seed is changed.
 - **Highlights.** `gpu-bayer` works on 2×2 Bayer sensors only; other files fall back to `reconstruct` without a message.
-- **Colours and exposure.** Colours outside Rec.2020 are clipped to it, and the DNG BaselineExposure tag is ignored.
+- **Colours and exposure.** Colours outside Rec.2020 are clipped to it, and the DNG BaselineExposure tag is ignored except in floating-point DNGs.
 
 ## Summary of pipeline stages and implementation
 

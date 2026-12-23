@@ -172,6 +172,8 @@ private struct SyntheticDNG {
     var exposureTime: Float = 0.01
     /// EXIF orientation.
     var orientation: UInt16 = 1
+    /// BaselineExposure in EV, nil for a file without the tag.
+    var baselineExposure: Float?
 
     /// A camera whose pixels see `scene` (linear sRGB) through an RGGB filter, or all three colours if `linear`.
     init(width: Int, height: Int, samples: Samples = .uint16, linear: Bool = false, scene: (Int, Int) -> SIMD3<Float>) {
@@ -234,6 +236,7 @@ private struct SyntheticDNG {
         bytes(50706, [1, 4, 0, 0]); bytes(50707, [1, 4, 0, 0]); text(50708, "Test Synth")
         rational(50714, [black * Float(whiteLevel)]); long(50717, whiteLevel)
         if samples != .uint16 { short(339, 3) }
+        if let baselineExposure { rational(50730, signed: true, [baselineExposure]) }
         if compressed { short(317, 3) }
         if !monochrome {
             if !linear { short(33421, 2, 2); bytes(33422, [0, 1, 1, 2]); bytes(50710, [0, 1, 2]); short(50711, 1) }
@@ -403,6 +406,76 @@ func floatDNGKeepsShadowsNextToABrightLight(mode: RawHighlightMode, linear: Bool
     for (i, level) in levels.enumerated() {
         let got = pixel(image, i * 64 + 32, 32)
         #expect(maxDiff(got / level, SIMD3(repeating: 1)) < 0.005, "\(mode): \(level) decodes as \(got)")
+    }
+}
+
+/// Lightroom's HDR merges are stored dark, with the missing stops in BaselineExposure. In a camera's own RAW the tag is a matter
+/// of taste and stays ignored.
+@Test(arguments: [SyntheticDNG.Samples.uint16, .float16], [Float(1.97), -0.77])
+private func baselineExposureCountsInFloatDNGsOnly(samples: SyntheticDNG.Samples, ev: Float) throws {
+    var dng = SyntheticDNG(width: 64, height: 64, samples: samples) { _, _ in SIMD3(repeating: 0.05) }
+    dng.baselineExposure = ev
+    let expected = samples == .uint16 ? 0.05 : 0.05 * exp2(ev)
+    #expect(maxDiff(pixel(try decode(dng), 32, 32), SIMD3(repeating: expected)) < 0.001)
+}
+
+// MARK: - JPEG XL
+
+/// Made with samples/hdr-bracket-test/make_bracket.py: three exposures of one chart, and what Lightroom Classic 16 merged them to.
+private let lightroomMerge = "hdr-bracket-test/bracket_1_minus2-HDR.dng"
+private let middleBracket = "hdr-bracket-test/bracket_2_zero.dng"
+
+/// The mean of 40x40 px around `x`, `y` of the chart.
+private func patch(_ image: LinearImage, _ x: Int, _ y: Int) -> SIMD3<Float> {
+    var sum = SIMD3<Float>()
+    for dy in -20..<20 { for dx in -20..<20 { sum += pixel(image, x + dx, y + dy) } }
+    return sum / 1600
+}
+
+@Test(.enabled(if: sampleExists(lightroomMerge)), arguments: RawHighlightMode.allCases)
+func lightroomHDRMergeOpensAtTheRightBrightness(mode: RawHighlightMode) throws {
+    let image = try RawLoader.load(url: sampleURL(lightroomMerge), highlightMode: mode, halfSize: true)
+    try #require(image.width == 3000 && image.height == 2000)
+    #expect(image.metadata.isFloatHDRSource && image.metadata.fullWidth == nil)
+    for (i, ev) in (-7...4).enumerated() {
+        let grey = patch(image, 216 + 233 * i, 420)
+        let off = simd_float3(log2(grey.x), log2(grey.y), log2(grey.z)) - log2(0.18 * exp2(Float(ev)))
+        #expect(simd_reduce_max(simd_abs(off)) < 0.1, "\(mode), grey patch \(ev) EV: off by \(off) EV")
+    }
+}
+
+/// Same colours as the RAW it was made from, whatever the white balance mode and working space.
+@Test(.enabled(if: sampleExists(lightroomMerge) && sampleExists(middleBracket)), arguments: [RawDecodeMode.cameraWB, .physicalAmbient], WorkingColorSpace.allCases)
+func lightroomHDRMergeKeepsTheColoursOfItsRAWs(wb: RawDecodeMode, space: WorkingColorSpace) throws {
+    let merged = try RawLoader.load(url: sampleURL(lightroomMerge), colorSpace: space, decodeMode: wb)
+    let single = try RawLoader.load(url: sampleURL(middleBracket), colorSpace: space, decodeMode: wb)
+    for i in 0..<12 {
+        let (got, want) = (patch(merged, 216 + 233 * i, 870), patch(single, 216 + 233 * i, 870))
+        #expect(maxDiff(got, want) < 0.03 * simd_reduce_max(want) + 0.002, "\(wb) \(space), colour \(i): \(got), in the RAW \(want)")
+    }
+}
+
+/// Orientation, and values above the file's white, tried on the same file with single tags changed.
+@Test(.enabled(if: sampleExists(lightroomMerge)))
+func jpegXLDNGIsTurnedAndKeepsValuesAboveWhite() throws {
+    var file = try Data(contentsOf: sampleURL(lightroomMerge))
+    let tiff = try #require(TIFF(file))
+    let main = try #require(tiff.directory(at: tiff.firstDirectory))
+    let orientation = try #require(main.first { $0.tag == 274 })
+    let subdirectories = tiff.integers(try #require(main.first { $0.tag == 330 }))
+    let picture = try #require(tiff.directory(at: subdirectories[0]))
+    let white = try #require(picture.first { $0.tag == 50717 })
+    try #require(tiff.isLittleEndian && tiff.integers(white) == [32768, 32768, 32768])
+    file[orientation.offset] = 6 // 90 degrees clockwise
+    let size = white.type == 3 ? 2 : 4
+    for c in 0..<3 { file[white.offset + c * size + 1] = 0x40 } // 0x8000 -> 0x4000, so everything is twice as bright
+    try withTempDir { dir in
+        let url = dir.appendingPathComponent("turned.dng")
+        try file.write(to: url)
+        let image = try RawLoader.load(url: url)
+        try #require(image.width == 2000 && image.height == 3000)
+        let brightest = patch(image, 2000 - 1 - 420, 216 + 233 * 11)
+        #expect(maxDiff(brightest / 5.76, .one) < 0.07, "+4 EV patch: \(brightest)")
     }
 }
 
