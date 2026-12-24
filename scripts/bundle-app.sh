@@ -36,7 +36,7 @@ done
 APP_NAME="Latent"
 MCP_NAME="latent-mcp"
 BUNDLE_ID="com.latent.filmsimulation"
-VERSION="1.0.0-rc.1"
+VERSION="1.0.0"
 BUILD_NUM="1"
 MIN_MACOS="26.0"
 INSTALL_DIR="/Applications"
