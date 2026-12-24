@@ -133,7 +133,7 @@ Catalog schema 2. All additions are optional, so schema 1 files load unchanged.
 
 - `CatalogFrame`: `flag` (pick / reject), `rating` (1–5), `importID`, and `capture` (date, camera, lens, ISO, shutter, aperture, focal
   length). Existing frames get `capture` filled in the background; ImageIO returned the capture date for all 21 photos tried.
-- `LatentCatalog`: `rolls`, each with id, name and ordered frame ids.
+- `LatentCatalog`: `rolls`, each with id, name and frame ids.
 - Schema 4 (2026-12-24) adds `comment` to `CatalogFrame`: its text and its author (user or agent).
 - Previews grow from 256 to 640 px on the long edge (27–97 KB each in testing). Old ones are shown until replaced.
 
