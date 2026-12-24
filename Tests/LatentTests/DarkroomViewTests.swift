@@ -100,6 +100,30 @@ extension WorkSafetyTests {
         try await app.wait("the Light Table's strip", seconds: 5) { model.stripThumbnails[film] !== old }
     }
 
+    // MARK: - Collapsing the strip's groups
+
+    @Test func aCollapsedStripGroupKeepsOnlyItsTag() async throws {
+        let app = try await launch()
+        let model = app.model
+        let before = model.collapsedStripGroups
+        defer { model.collapsedStripGroups = before }
+        model.collapsedStripGroups = []
+        let strip = FilmStripView(model: model, tab: .darkroom)
+        let open = strip.elements.map(\.id)
+        let group = try #require(model.filmStripItems.first).group
+        let films = model.filmStripItems.filter { $0.group == group }.map(\.id)
+
+        model.collapsedStripGroups = [group.tag]
+        #expect(strip.elements.map(\.id) == open.filter { !films.contains($0) })
+        guard case let .tag(_, collapsedItems) = strip.elements.first else { Issue.record("no tag"); return }
+        #expect(collapsedItems?.map(\.id) == films)
+
+        // The next start remembers it.
+        #expect(try await TestApp(reusing: app).model.collapsedStripGroups == [group.tag])
+        model.collapsedStripGroups = []
+        #expect(strip.elements.map(\.id) == open)
+    }
+
     // MARK: - M42
 
     @Test func sideBySideALookChangeIsForTheFocusedPhoto() async throws {

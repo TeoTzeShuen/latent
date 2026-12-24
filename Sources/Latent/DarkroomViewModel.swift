@@ -2736,6 +2736,11 @@ final class DarkroomViewModel {
     var showFilmStrip: Bool = (UserDefaults.standard.object(forKey: DarkroomViewModel.showFilmStripKey) as? Bool) ?? true {
         didSet { UserDefaults.standard.set(showFilmStrip, forKey: Self.showFilmStripKey) }
     }
+    static let collapsedStripGroupsKey = "collapsedFilmStripGroups"
+    /// Tags of the strip's collapsed groups, for both tabs, persisted across launches.
+    var collapsedStripGroups: Set<String> = Set(UserDefaults.standard.stringArray(forKey: DarkroomViewModel.collapsedStripGroupsKey) ?? []) {
+        didSet { UserDefaults.standard.set(Array(collapsedStripGroups).sorted(), forKey: Self.collapsedStripGroupsKey) }
+    }
     /// Rendered strip thumbnails by `FilmStripItem.id`; a stale image stays until its replacement arrives.
     var stripThumbnails: [String: NSImage] = [:]
     private var stripRenderedFor: [String: (source: ProxyCacheKey, options: RenderOptions, crop: FrameCrop?)] = [:]

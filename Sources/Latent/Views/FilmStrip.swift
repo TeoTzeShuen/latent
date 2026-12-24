@@ -42,6 +42,7 @@ struct FilmStripItem: Identifiable {
 }
 
 /// Bottom strip of film stocks and recipes, each rendered from the active frame (Photomator's preset strip).
+/// A click on a group's tag collapses the group to that tag.
 struct FilmStripView: View {
     @Bindable var model: DarkroomViewModel
     let tab: LatentTab
@@ -56,25 +57,28 @@ struct FilmStripView: View {
     private static let trayShape = RoundedRectangle(cornerRadius: corner + trayPadding)
 
     /// Flattened so `LazyHStack` can track each thumbnail's visibility on its own.
-    private enum Element: Identifiable {
-        case tag(FilmStripItem.Group)
+    enum Element: Identifiable {
+        /// `collapsedItems` is nil while the group is open.
+        case tag(FilmStripItem.Group, collapsedItems: [FilmStripItem]?)
         case item(FilmStripItem, isLastInGroup: Bool)
 
         var id: String {
             switch self {
-            case let .tag(group): return "tag:\(group.title)"
+            case let .tag(group, _): return "tag:\(group.title)"
             case let .item(item, _): return item.id
             }
         }
     }
 
-    private var elements: [Element] {
+    var elements: [Element] {
         let items = model.filmStripItems
         var out: [Element] = []
         for (i, item) in items.enumerated() {
+            let isCollapsed = model.collapsedStripGroups.contains(item.group.tag)
             if i == 0 || items[i - 1].group != item.group {
-                out.append(.tag(item.group))
+                out.append(.tag(item.group, collapsedItems: isCollapsed ? items.filter { $0.group == item.group } : nil))
             }
+            guard !isCollapsed else { continue }
             let isLast = i == items.count - 1 || items[i + 1].group != item.group
             out.append(.item(item, isLastInGroup: isLast))
         }
@@ -85,7 +89,7 @@ struct FilmStripView: View {
     private var contentWidth: CGFloat {
         elements.reduce(2 * Self.trayPadding - Self.groupGap) { width, element in
             switch element {
-            case .tag: return width + Self.tagWidth
+            case let .tag(_, collapsed): return width + Self.tagWidth + (collapsed == nil ? 0 : Self.groupGap)
             case let .item(_, isLast): return width + Self.cellWidth + (isLast ? Self.groupGap : 0)
             }
         }
@@ -119,8 +123,9 @@ struct FilmStripView: View {
             LazyHStack(spacing: 0) {
                 ForEach(elements) { element in
                     switch element {
-                    case let .tag(group):
-                        tagView(group)
+                    case let .tag(group, collapsedItems):
+                        tagView(group, collapsedItems: collapsedItems)
+                            .padding(.trailing, collapsedItems == nil ? 0 : Self.groupGap)
                     case let .item(item, isLast):
                         cell(item)
                             .clipShape(
@@ -147,23 +152,46 @@ struct FilmStripView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func tagView(_ group: FilmStripItem.Group) -> some View {
-        Text(group.tag)
-            .font(.system(size: 10, weight: .bold))
-            .tracking(0.6)
+    private func tagView(_ group: FilmStripItem.Group, collapsedItems: [FilmStripItem]?) -> some View {
+        let isCollapsed = collapsedItems != nil
+        let trailing = isCollapsed ? Self.corner : 0
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: Self.corner, bottomLeadingRadius: Self.corner,
+            bottomTrailingRadius: trailing, topTrailingRadius: trailing
+        )
+        // The film in use must not vanish without a trace.
+        let hidesSelection = collapsedItems?.contains(where: isSelected) ?? false
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) { _ = model.collapsedStripGroups.formSymmetricDifference([group.tag]) }
+        } label: {
+            VStack(spacing: 0) {
+                Text(group.tag)
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(0.6)
+                    .fixedSize()
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: Self.tagWidth)
+                    .frame(maxHeight: .infinity)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 7, weight: .bold))
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 180))
+                    .padding(.bottom, 5)
+            }
             .foregroundStyle(.black.opacity(0.85))
-            .fixedSize()
-            .rotationEffect(.degrees(-90))
             .frame(width: Self.tagWidth, height: Self.cellHeight)
             .background(group.tagColor)
-            .clipShape(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: Self.corner, bottomLeadingRadius: Self.corner,
-                    bottomTrailingRadius: 0, topTrailingRadius: 0
-                )
-            )
-            .help(group.title)
-            .accessibilityLabel(group.title)
+            .clipShape(shape)
+            .overlay {
+                if hidesSelection {
+                    shape.strokeBorder(.black, lineWidth: 3.5)
+                    shape.strokeBorder(DarkroomTheme.amber, lineWidth: 2.5)
+                }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .help(isCollapsed ? "Expand \(group.title)" : "Collapse \(group.title)")
+        .accessibilityLabel(isCollapsed ? "Expand \(group.title)" : "Collapse \(group.title)")
     }
 
     private func cell(_ item: FilmStripItem) -> some View {
@@ -185,14 +213,16 @@ struct FilmStripView: View {
                 }
                 Text(item.title)
                     .font(.system(size: 9.5, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    // Film names often differ only at the end.
+                    .lineLimit(2)
+                    .truncationMode(.middle)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 5)
                     .padding(.top, 10)
                     .padding(.bottom, 3)
                     .frame(width: Self.cellWidth, alignment: .leading)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                    // Full strength before the bottom, so that the upper of two lines reads on a bright photo.
+                    .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.6)))
             }
             .frame(width: Self.cellWidth, height: Self.cellHeight)
             .overlay(
