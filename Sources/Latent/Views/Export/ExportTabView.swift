@@ -131,7 +131,7 @@ struct ExportToolbar: ToolbarContent {
     private var tab: ExportTabModel { model.exportTab }
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }.sharedBackgroundVisibility(.hidden)
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library, isNarrow: model.isWindowNarrow) }.sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .primaryAction) { exportButton }
     }

@@ -151,8 +151,8 @@ E1 is useful by itself.
 - "Leave Out" takes the photos out of the selection. It is missing when no photo has a film, because nothing would be left.
 - The tab has settings of its own, apart from the save dialog's. The subfolder isn't remembered; it follows the roll that is shown.
 - The Light Table's sidebar is shown here too. Undo is off, because the change would be out of sight.
-- With three tabs the Darkroom's toolbar is too wide for small windows: below 1420 points Split and Export are in its "…" menu, and only
-  the zoom presets are left of the zoom control.
+- With three tabs the Darkroom's toolbar is too wide for small windows: below 1420 points the tabs are icons, and below 1290 only the zoom
+  presets are left of the zoom control.
 - A reason for leaving out a photo names a missing add-on by its ID: neither the catalog nor a recipe holds its name.
 - A disk that doesn't support `fsync`, such as some network ones, no longer makes an export fail.
 

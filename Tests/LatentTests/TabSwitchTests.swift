@@ -26,7 +26,7 @@ extension WorkSafetyTests {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.identifier = NSUserInterfaceItemIdentifier("main-tabs")
-        window.contentView?.addSubview(TabItem.Spot(frame: NSRect(origin: .zero, size: FloatingTabs.size)))
+        window.contentView?.addSubview(TabItem.Spot(frame: NSRect(origin: .zero, size: FloatingTabs.size(narrow: false))))
         return window
     }
 

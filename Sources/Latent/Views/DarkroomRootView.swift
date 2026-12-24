@@ -35,6 +35,7 @@ struct DarkroomRootView: View {
                 .navigationSubtitle(model.windowSubtitle)
         }
         .onGeometryChange(for: Bool.self, of: { $0.size.width < 1420 }, action: { model.isWindowNarrow = $0 })
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 1290 }, action: { model.isWindowTight = $0 })
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }

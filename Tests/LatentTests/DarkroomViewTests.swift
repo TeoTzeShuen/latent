@@ -328,9 +328,9 @@ extension WorkSafetyTests {
 
     // MARK: - Toolbar
 
-    /// At the smallest width of the window, and at the smallest that shows everything. What doesn't fit, Develop first, would go into
+    /// At the smallest width of the window, the smallest with the zoom slider, and the smallest with words for tabs. What doesn't fit, Develop first, would go into
     /// the overflow menu.
-    @Test(arguments: [CGFloat(1180), 1420]) func theToolbarFitsInEveryTab(width: CGFloat) async throws {
+    @Test(arguments: [CGFloat(1180), 1290, 1420]) func theToolbarFitsInEveryTab(width: CGFloat) async throws {
         let app = try await launch()
         let model = app.model
         model.showRollSidebar = true
@@ -352,6 +352,8 @@ extension WorkSafetyTests {
             try await Task.sleep(for: .seconds(1))
             #expect(window.frame.width == width)
             #expect(model.isWindowNarrow == (width < 1420))
+            #expect(model.isWindowTight == (width < 1290))
+            #expect(FloatingTabs.shared.frame.width == (width < 1420 ? 134 : 266))
             let items = (window.toolbar?.items ?? []).filter { !$0.itemIdentifier.rawValue.contains("splitViewSeparator") }
             #expect(items.count > 3)
             #expect(items.filter { !$0.isVisible }.map(\.label) == [], "\(tab)")

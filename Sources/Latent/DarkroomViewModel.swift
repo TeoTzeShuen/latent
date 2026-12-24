@@ -574,6 +574,8 @@ final class DarkroomViewModel {
     }
     var isDropTargeted: Bool = false
     var isWindowNarrow: Bool = false
+    /// Too narrow for the Darkroom's zoom slider, even with icons for tabs.
+    var isWindowTight: Bool = false
     var transform: ViewportTransform = ViewportTransform()
     /// Canvas area not covered by the toolbar or panels, in points.
     var viewportSize: CGSize = CGSize(width: 900, height: 650)

@@ -232,7 +232,7 @@ struct LightTableToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }.sharedBackgroundVisibility(.hidden)
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library, isNarrow: model.isWindowNarrow) }.sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .navigation) {
             @Bindable var library = model.library
@@ -303,9 +303,10 @@ struct LightTableToolbar: ToolbarContent {
 /// The toolbar's own glass would merge with the next item's.
 struct TabSwitch: View {
     let library: LibraryModel
+    let isNarrow: Bool
 
     var body: some View {
-        TabItem(library: library)
+        TabItem(library: library, isNarrow: isNarrow)
             .glassEffect(.regular, in: Capsule())
             .padding(.horizontal, 4)
     }

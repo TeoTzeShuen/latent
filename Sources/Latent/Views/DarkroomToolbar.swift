@@ -4,35 +4,37 @@ import SwiftUI
 
 /// The main window's unified toolbar. Leading: (system sidebar toggle), compare, zoom (the window title follows them, as in Photomator).
 /// Trailing: microscopes, history, export, the "…" menu and Develop.
-/// Narrow windows need the room for Develop, which would end up in the overflow menu: there Split and Export are in the "…" menu, and
-/// of the zoom only the presets are left.
+/// Narrow windows need the room for Develop, which would end up in the overflow menu: there the tabs are icons, and in the narrowest only
+/// the presets are left of the zoom.
 struct DarkroomToolbar: ToolbarContent {
     @Bindable var model: DarkroomViewModel
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library) }.sharedBackgroundVisibility(.hidden)
+        ToolbarItem(placement: .navigation) { TabSwitch(library: model.library, isNarrow: model.isWindowNarrow) }.sharedBackgroundVisibility(.hidden)
 
         // The sidebar toggle is NavigationSplitView's own button.
-        ToolbarItemGroup(placement: .navigation) {
-            Toggle(isOn: beforeBinding) {
-                Label("Before", systemImage: "rectangle.lefthalf.filled")
-            }
-            .tint(DarkroomTheme.amberFill)
-            .help("Show the unprocessed scan (\\)")
-            .disabled(model.isCropping)
+        // Glass of its own, as for the tabs: the toolbar's bulges when it is clicked.
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 2) {
+                Toggle(isOn: beforeBinding) {
+                    Label("Before", systemImage: "rectangle.lefthalf.filled")
+                }
+                .help("Show the unprocessed scan (\\)")
 
-            if !model.isWindowNarrow {
                 Toggle(isOn: splitBinding) {
                     Label("Split", systemImage: "rectangle.split.2x1")
                 }
-                .tint(DarkroomTheme.amberFill)
                 .help("Split before / after (⇧\\)")
-                .disabled(model.isCropping)
-            }
 
-            zoomControl
-                .disabled(model.isCropping)
+                zoomControl
+            }
+            .toggleStyle(FlatToggleStyle())
+            .disabled(model.isCropping)
+            .padding(.leading, 3)
+            .frame(height: 36)
+            .glassEffect(.regular, in: Capsule())
         }
+        .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .primaryAction) {
             ControlGroup {
@@ -65,16 +67,14 @@ struct DarkroomToolbar: ToolbarContent {
             }
         }
 
-        if !model.isWindowNarrow {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    model.presentExportPanel()
-                } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                }
-                .help("Export TIFF, PNG or JPEG (⇧⌘E)")
-                .disabled(!model.canDevelop)
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                model.presentExportPanel()
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
             }
+            .help("Export TIFF, PNG or JPEG (⇧⌘E)")
+            .disabled(!model.canDevelop)
         }
 
         ToolbarItem(placement: .primaryAction) {
@@ -102,7 +102,7 @@ struct DarkroomToolbar: ToolbarContent {
 
     private var zoomControl: some View {
         HStack(spacing: 4) {
-            if !model.isWindowNarrow {
+            if !model.isWindowTight {
                 Button {
                     model.stepZoom(in: false)
                 } label: {
@@ -134,8 +134,14 @@ struct DarkroomToolbar: ToolbarContent {
                 Button("100%") { model.setZoom(pixelScale: 1) }
                 Button("200%") { model.setZoom(pixelScale: 2) }
             } label: {
-                Text(model.zoomLabel)
-                    .monospacedDigit()
+                if model.zoomLabel == "Fit" {
+                    // An NSImage, because VoiceOver reads the image's description here and not SwiftUI's accessibility labels.
+                    Image(nsImage: NSImage(systemSymbolName: "square.arrowtriangle.4.outward", accessibilityDescription: "Zoom presets, Fit")!)
+                        .imageScale(.large)
+                } else {
+                    Text(model.zoomLabel)
+                        .monospacedDigit()
+                }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -148,13 +154,6 @@ struct DarkroomToolbar: ToolbarContent {
 
     private var moreMenu: some View {
         Menu {
-            if model.isWindowNarrow {
-                Button("Export Image…") { model.presentExportPanel() }
-                    .disabled(!model.canDevelop)
-                Toggle("Split Before / After", isOn: splitBinding)
-                    .disabled(model.isCropping)
-                Divider()
-            }
             Button("Copy Settings") { model.copySettings() }
                 .disabled(model.activeFrameID == nil)
             Button(model.copiedFromName.map { "Paste Settings from \($0)" } ?? "Paste Settings") { model.pasteSettings() }
@@ -238,6 +237,26 @@ struct DarkroomToolbar: ToolbarContent {
                 }
             }
         )
+    }
+}
+
+/// An icon that turns amber when it is on, without the toolbar's press effect.
+private struct FlatToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            configuration.label
+                .labelStyle(.iconOnly)
+                .font(.system(size: 15))
+                .frame(width: 35, height: 28)
+                .background(configuration.isOn ? DarkroomTheme.amberFill : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
     }
 }
 
