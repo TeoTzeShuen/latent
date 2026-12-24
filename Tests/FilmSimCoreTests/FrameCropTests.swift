@@ -384,7 +384,7 @@ private func tempCatalogDir() -> URL {
     try store.save(LatentCatalog(frames: [frame]))
     let loaded = store.load()
     #expect(loaded.warning == nil)
-    #expect(loaded.catalog.schemaVersion == 3)
+    #expect(loaded.catalog.schemaVersion == 4)
     #expect(loaded.catalog.frames == [frame])
     #expect(loaded.catalog.frames[0].edit?.crop == sampleCrop)
     #expect(loaded.catalog.frames[0].history?.current.crop == sampleCrop)

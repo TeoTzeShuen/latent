@@ -50,6 +50,16 @@ extension DarkroomViewModel {
         startPreviewQueue()
     }
 
+    /// For an agent that waits: built before anything else, in the order given. Previews the user stopped stay stopped.
+    func requestPreviewsFirst(_ ids: [UUID]) {
+        let paused = previewsPaused
+        requestPreviews(ids)
+        previewsPaused = paused
+        let first = ids.filter(queuedPreviews.contains)
+        previewQueue.removeAll(where: Set(first).contains)
+        previewQueue.insert(contentsOf: first, at: 0)
+    }
+
     /// A cell scrolled into view: build its preview unless the user stopped previews.
     func cellAppeared(_ id: UUID) {
         if !previewsPaused, !queuedPreviews.contains(id) { requestPreviews([id]) }
@@ -78,7 +88,8 @@ extension DarkroomViewModel {
     }
 
     private func nextPreview() -> UUID? {
-        if let id = library.onScreenIDs().first(where: queuedPreviews.contains) { return id }
+        // While an agent works the grid is covered, and what it waits for is at the front of the queue.
+        if !isLocked, let id = library.onScreenIDs().first(where: queuedPreviews.contains) { return id }
         while !previewQueue.isEmpty {
             let id = previewQueue.removeFirst()
             if queuedPreviews.contains(id) { return id }
@@ -218,6 +229,10 @@ extension DarkroomViewModel {
         case before
         /// `before` at the size of the half-size RAW decode, to check focus.
         case detail
+        /// `film` at that size, for an agent that looks closely.
+        case filmDetail
+
+        var isDetail: Bool { self == .detail || self == .filmDetail }
     }
 
     func loupeImage(_ id: UUID, _ kind: LoupeKind) async -> CGImage? {
@@ -225,13 +240,16 @@ extension DarkroomViewModel {
         let edit = frame.edit ?? defaultFrameEdit()
         guard let options = batchRenderOptions(for: edit) else { return nil }
         do {
-            let proxy: LinearImage
-            if kind == .detail {
-                proxy = try await decoder.decode(source, proxyMaxEdge: 16_000, keepFull: false).proxy
-            } else {
-                proxy = try await decodeProxy(id).proxy
+            let decoded = kind.isDetail
+                ? try await decoder.decode(source, proxyMaxEdge: 16_000, keepFull: false)
+                : try await decodeProxy(id)
+            // Not known before the photo was first looked at, and needed to tell how large a part of it a picture shows.
+            if let i = library.index(of: id), frames[i].fullWidth == 0 {
+                frames[i].fullWidth = decoded.fullWidth
+                frames[i].fullHeight = decoded.fullHeight
             }
-            let data = kind == .film
+            let proxy = decoded.proxy
+            let data = kind == .film || kind == .filmDetail
                 ? try await worker.makeBatchThumbnail(
                     proxy: proxy, options: options, maxLongEdge: max(proxy.width, proxy.height), crop: edit.crop
                 )

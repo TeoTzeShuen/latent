@@ -61,7 +61,7 @@ struct ExportEndings {
 // So opening, editing or removing photos meanwhile neither stops nor changes it, and doesn't have to wait for it.
 extension DarkroomViewModel {
     /// Develop and Export need a photo that is loaded and shown, and run one at a time. A batch lets them go first.
-    var canDevelop: Bool { isOpenPhotoReady && !isDeveloping && exportJob == nil }
+    var canDevelop: Bool { isOpenPhotoReady && !isDeveloping && exportJob == nil && !isLocked }
 
     var isOpenPhotoReady: Bool {
         activeFrameID != nil && !isLoadingFrame && displayedAfterTexture != nil && activeFrame?.isOffline != true
@@ -219,6 +219,7 @@ extension DarkroomViewModel {
         ask: @MainActor (QuitQuestion) -> QuitChoice = DarkroomViewModel.askAboutExport,
         quitUnsaved: @MainActor (_ failure: String) -> Bool = DarkroomViewModel.askToQuitUnsaved
     ) -> NSApplication.TerminateReply {
+        agent.end(.quitting)
         // Reading only, nothing is saved anyway, and the notice in the window has said so all along.
         func mayQuit() -> Bool { saveCatalogNow().map(quitUnsaved) ?? true }
         guard isExporting else { return mayQuit() ? .terminateNow : .terminateCancel }

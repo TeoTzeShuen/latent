@@ -143,8 +143,8 @@ final class LibraryModel {
         guard frame.fileRef != nil else { return nil }
         return LibraryPhoto(
             id: frame.id, name: frame.name, folder: frame.folderPath, date: frame.capture?.date ?? frame.addedAt,
-            addedAt: frame.addedAt, flag: frame.flag, rating: frame.rating, stockID: frame.edit?.settings.stockID,
-            camera: frame.capture?.camera, importID: frame.importID, isMissing: frame.isOffline
+            addedAt: frame.addedAt, flag: frame.flag, rating: frame.rating, comment: frame.comment?.text,
+            stockID: frame.edit?.settings.stockID, camera: frame.capture?.camera, importID: frame.importID, isMissing: frame.isOffline
         )
     }
 
@@ -188,6 +188,7 @@ final class LibraryModel {
 
     func focus(_ id: UUID?) {
         guard id != focusID else { return }
+        commitComment()
         focusID = id
         if tab != .darkroom {
             isZoomed = false
@@ -197,7 +198,10 @@ final class LibraryModel {
     }
 
     func select(_ ids: Set<UUID>, focus id: UUID?) {
-        if selection != ids { selection = ids }
+        if selection != ids {
+            commitComment()
+            selection = ids
+        }
         choseSeveral = ids.count > 1
         focus(id)
     }
@@ -225,8 +229,9 @@ final class LibraryModel {
     }
 
     func setTab(_ new: LatentTab) {
-        guard new != tab else { return }
+        guard new != tab, !model.isLocked else { return }
         model.endCropSession(apply: true)
+        commitComment()
         let old = tab
         switch new {
         case .darkroom:
@@ -254,6 +259,8 @@ final class LibraryModel {
     }
 
     func openInDarkroom(_ id: UUID) {
+        if model.isLocked { return }
+        commitComment()
         if id != model.activeFrameID { model.endCropSession(apply: true) }
         if ids.contains(id) { focus(id) }
         if tab != .darkroom {
@@ -290,6 +297,7 @@ final class LibraryModel {
     }
 
     func toggleLoupe() {
+        commitComment()
         guard focusID != nil else { return }
         isLoupeOpen.toggle()
         isZoomed = false
@@ -327,7 +335,17 @@ final class LibraryModel {
 
     // MARK: - Undo
 
-    private struct Marks { var flag: PhotoFlag?; var rating: Int }
+    private struct Marks: Equatable {
+        var flag: PhotoFlag?
+        var rating: Int
+        var comment: PhotoComment?
+
+        init(_ frame: RollFrame) {
+            flag = frame.flag
+            rating = frame.rating
+            comment = frame.comment
+        }
+    }
     private struct Look: Equatable { var edit: CatalogFrameEdit?; var history: EditHistory? }
     private enum Change {
         case marks(before: [UUID: Marks], after: [UUID: Marks])
@@ -340,8 +358,8 @@ final class LibraryModel {
 
     private var undoSteps: [Step] = []
     private var redoSteps: [Step] = []
-    var undoLabel: String? { undoSteps.last?.label }
-    var redoLabel: String? { redoSteps.last?.label }
+    var undoLabel: String? { changedCommentID.map { "Comment" + subject([$0]) } ?? undoSteps.last?.label }
+    var redoLabel: String? { changedCommentID == nil ? redoSteps.last?.label : nil }
 
     private func record(_ label: String, _ change: Change) {
         undoSteps.append(Step(label: label, change: change))
@@ -350,6 +368,8 @@ final class LibraryModel {
     }
 
     func undo() {
+        if model.isLocked { return }
+        commitComment()
         guard let step = undoSteps.popLast() else { return }
         let (done, note) = apply(step.change, forward: false)
         var label = step.label
@@ -361,6 +381,8 @@ final class LibraryModel {
     }
 
     func redo() {
+        if model.isLocked { return }
+        commitComment()
         guard let step = redoSteps.popLast() else { return }
         let (done, note) = apply(step.change, forward: true)
         if let done { undoSteps.append(Step(label: step.label, change: done)) }
@@ -373,7 +395,7 @@ final class LibraryModel {
         return "\(ids.count) photos have \(reason) and were left alone"
     }
 
-    /// Gives a photo that was added again what it lacks itself from the removed one: look, flag, stars. Returns what it got.
+    /// Gives a photo that was added again what it lacks itself from the removed one: look, flag, stars, comment. Returns what it got.
     private func giveBack(_ old: RollFrame, to id: UUID) -> [String] {
         // Closing it may apply an open crop, and then it has a look of its own.
         if id == model.activeFrameID, old.edit != nil, frame(id)?.edit == nil { model.releaseActiveFrame() }
@@ -393,6 +415,10 @@ final class LibraryModel {
             model.frames[i].rating = old.rating
             got.append("stars")
         }
+        if model.frames[i].comment == nil, old.comment != nil {
+            model.frames[i].comment = old.comment
+            got.append("comment")
+        }
         return got
     }
 
@@ -409,6 +435,8 @@ final class LibraryModel {
                 guard let i = index(of: id) else { continue }
                 model.frames[i].flag = marks.flag
                 model.frames[i].rating = marks.rating
+                // A photo may have got a comment back since a step that was only about its flag.
+                if before[id]?.comment != after[id]?.comment { model.frames[i].comment = marks.comment }
             }
         case let .look(before, after):
             let expected = forward ? before : after
@@ -454,7 +482,7 @@ final class LibraryModel {
                 case 0: nil
                 case 1: "\(frame(helped.first!.key)?.name ?? "1 photo") has been added again and got its earlier "
                     + helped.first!.value.formatted(.list(type: .and)) + " back"
-                default: "\(helped.count) photos have been added again and got earlier settings, flags or stars back"
+                default: "\(helped.count) photos have been added again and got earlier settings, flags, stars or comments back"
                 }
                 let alone = leftAlone(got.filter { $0.value.isEmpty }.map(\.key), "been added again")
                 note = again == nil && alone == nil ? nil : [again, alone].compactMap { $0 }.joined(separator: ". ")
@@ -466,7 +494,7 @@ final class LibraryModel {
         return (done, note)
     }
 
-    // MARK: - Flags and stars
+    // MARK: - Flags, stars and comments
 
     func setFlag(_ flag: PhotoFlag?) {
         mark(flag == .pick ? "Picked" : flag == .reject ? "Rejected" : "Unflagged") { $0.flag = flag }
@@ -478,7 +506,7 @@ final class LibraryModel {
 
     private func mark(_ label: String, _ change: (inout RollFrame) -> Void) {
         let ids = targets
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty, !model.isLocked else { return }
         // Side by side, the photos stay put, also when only one of them is left.
         let next: UUID? = {
             guard isLoupeOpen, advanceAfterRating, loupeIDs.count == 1, !choseSeveral || selection.count > 1, let id = focusID,
@@ -489,16 +517,17 @@ final class LibraryModel {
         if let next, self.ids.contains(next) { select(selection.count > 1 ? selection : [next], focus: next) }
     }
 
-    private func setMarks(_ ids: [UUID], label: String, _ change: (inout RollFrame) -> Void) {
+    /// Doesn't ask whether the window is locked: the agent's marks come through here too.
+    func setMarks(_ ids: [UUID], label: String, _ change: (inout RollFrame) -> Void) {
         var before: [UUID: Marks] = [:]
         var after: [UUID: Marks] = [:]
         for id in ids {
             guard let i = index(of: id) else { continue }
             var frame = model.frames[i]
             change(&frame)
-            guard frame.flag != model.frames[i].flag || frame.rating != model.frames[i].rating else { continue }
-            before[id] = Marks(flag: model.frames[i].flag, rating: model.frames[i].rating)
-            after[id] = Marks(flag: frame.flag, rating: frame.rating)
+            guard Marks(frame) != Marks(model.frames[i]) else { continue }
+            before[id] = Marks(model.frames[i])
+            after[id] = Marks(frame)
             model.frames[i] = frame
         }
         guard !before.isEmpty else { return }
@@ -510,6 +539,37 @@ final class LibraryModel {
         model.scheduleCatalogSave()
     }
 
+    /// Sets the comments of these photos as one undo step; blank text removes a comment. One that has this text already keeps its author.
+    func setComments(_ texts: [UUID: String], by author: PhotoComment.Author) {
+        setMarks(Array(texts.keys), label: "Comment") { frame in
+            let new = PhotoComment(texts[frame.id] ?? "", by: author)
+            if new?.text != frame.comment?.text { frame.comment = new }
+        }
+    }
+
+    /// The comment being typed, and the photo it is for whatever is selected by now.
+    private(set) var commentDraft: (id: UUID, text: String)?
+
+    /// The photo whose comment the typing has changed so far.
+    var changedCommentID: UUID? {
+        guard let draft = commentDraft, let frame = frame(draft.id),
+              PhotoComment(draft.text, by: .user)?.text != frame.comment?.text else { return nil }
+        return draft.id
+    }
+
+    func typeComment(_ text: String, for id: UUID) {
+        if model.isLocked { return }
+        if commentDraft?.id != id { commitComment() }
+        commentDraft = (id, text)
+    }
+
+    /// Ends the typing: what was typed becomes the photo's comment.
+    func commitComment() {
+        guard let draft = commentDraft else { return }
+        commentDraft = nil
+        setComments([draft.id: draft.text], by: .user)
+    }
+
     /// " · 6 photos", or the photo's name.
     private func subject(_ ids: [UUID]) -> String {
         " · " + (ids.count == 1 ? frame(ids[0])?.name ?? "1 photo" : "\(ids.count) photos")
@@ -517,6 +577,7 @@ final class LibraryModel {
 
     /// Fills in flags and stars where the photo has none in Latent.
     func applyImportedMarks(_ marks: [UUID: PhotoMarks]) {
+        if model.isLocked { return }
         let before = undoSteps.count
         setMarks(Array(marks.keys), label: "Lightroom flags and ratings") { frame in
             guard let mark = marks[frame.id] else { return }
@@ -530,6 +591,7 @@ final class LibraryModel {
 
     /// Applies `change` to each photo as one step of its history, and as one undo step here.
     private func setLooks(_ label: String, _ change: (CatalogFrameEdit) -> CatalogFrameEdit) {
+        if model.isLocked { return }
         let ids = targets
         var before: [UUID: Look] = [:]
         var after: [UUID: Look] = [:]
@@ -558,6 +620,38 @@ final class LibraryModel {
         show(text, canUndo: true)
         refresh()
         model.requestPreviews(ids)
+        model.scheduleCatalogSave()
+        model.scheduleStripRender(delay: 0.15)
+    }
+
+    /// An agent's films, each with the label of its history step, as one undo step here. nil takes the look away: the photo is then as if
+    /// it had never been edited.
+    func setLooks(_ looks: [UUID: (edit: CatalogFrameEdit, label: String)?], label: String) {
+        if let active = model.activeFrameID, looks[active] != nil { model.releaseActiveFrame() }
+        var before: [UUID: Look] = [:]
+        var after: [UUID: Look] = [:]
+        for (id, look) in looks {
+            guard let i = index(of: id), look?.edit != model.frames[i].edit else { continue }
+            before[id] = Look(edit: model.frames[i].edit, history: model.frames[i].history)
+            if let look {
+                if model.frames[i].history == nil, look.edit == model.defaultFrameEdit() {
+                    // The default film chosen on purpose: no change that could be a step, so the choice is the first one.
+                    model.frames[i].history = EditHistory(baseline: look.edit, label: look.label)
+                } else {
+                    model.ensureHistory(at: i)
+                    model.frames[i].history?.record(look.edit, label: look.label)
+                }
+                model.frames[i].edit = look.edit
+            } else {
+                model.frames[i].edit = nil
+                model.frames[i].history = nil
+            }
+            after[id] = Look(edit: model.frames[i].edit, history: model.frames[i].history)
+        }
+        guard !before.isEmpty else { return }
+        record(label + subject(Array(before.keys)), .look(before: before, after: after))
+        refresh()
+        model.requestPreviews(Array(before.keys))
         model.scheduleCatalogSave()
         model.scheduleStripRender(delay: 0.15)
     }
@@ -606,6 +700,7 @@ final class LibraryModel {
     // MARK: - Rolls
 
     private func changeRolls(_ label: String, _ change: (inout [CatalogRoll]) -> Void) {
+        if model.isLocked { return }
         let before = rolls
         change(&rolls)
         guard rolls != before else { return }
@@ -632,6 +727,7 @@ final class LibraryModel {
     }
 
     func deleteRoll(_ roll: CatalogRoll) {
+        if model.isLocked { return }
         changeRolls("Delete Roll “\(roll.name)”") { $0.removeAll { $0.id == roll.id } }
         if source == .roll(roll.id) { source = .all }
         show("Deleted roll “\(roll.name)”. Its photos are still in the catalog.", canUndo: true)
@@ -642,6 +738,7 @@ final class LibraryModel {
     }
 
     func add(_ ids: [UUID], to rollID: UUID) {
+        if model.isLocked { return }
         guard let roll = rolls.first(where: { $0.id == rollID }) else { return }
         let new = ids.filter { !roll.frameIDs.contains($0) }
         guard !new.isEmpty else { return show("Already in “\(roll.name)”.") }
@@ -653,6 +750,7 @@ final class LibraryModel {
     }
 
     private func askName(title: String, action: String, value: String) -> String? {
+        if model.isLocked { return nil }
         let alert = NSAlert()
         alert.messageText = title
         let field = NSTextField(string: value)
@@ -671,6 +769,7 @@ final class LibraryModel {
 
     /// ⌫: from the roll being shown, else from the catalog.
     func removeTargets() {
+        if model.isLocked { return }
         let ids = targets
         guard !ids.isEmpty else { return }
         if tab == .lightTable, case let .roll(rollID) = source, let roll = rolls.first(where: { $0.id == rollID }) {
@@ -689,17 +788,20 @@ final class LibraryModel {
 
     /// Forgets the photos after asking. The files are never touched.
     func removeFromCatalog(_ ids: [UUID]) {
+        if model.isLocked { return }
         guard !ids.isEmpty else { return show("There are no rejected photos here.") }
         let alert = NSAlert()
         let what = ids.count == 1 ? "“\(frame(ids[0])?.name ?? "this photo")”" : "\(ids.count) photos"
         alert.messageText = "Remove \(what) from Latent?"
-        alert.informativeText = "The file\(ids.count == 1 ? " stays" : "s stay") on disk. Latent forgets \(ids.count == 1 ? "its" : "their") edits, flags and stars."
+        alert.informativeText = "The file\(ids.count == 1 ? " stays" : "s stay") on disk. Latent forgets \(ids.count == 1 ? "its" : "their") edits, flags, stars and comments."
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn { forget(ids) }
     }
 
     func forget(_ ids: [UUID]) {
+        if model.isLocked { return }
+        commitComment()
         let rollsBefore = rolls
         let gone = Set(ids)
         model.commitPendingHistory()

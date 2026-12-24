@@ -197,7 +197,7 @@ struct BatchCheck: Sendable {
 
     /// Runs the failed photos again with everything as it was locked, after a stop also the ones it didn't get to.
     func retryFailed() {
-        guard let end, let model, model.batch === self else { return }
+        guard let end, let model, model.batch === self, !model.isLocked else { return }
         var again = states
         for (i, state) in states.enumerated() {
             switch (state, end) {
@@ -465,7 +465,7 @@ extension DarkroomViewModel {
 
     /// Starts what `check` has locked, unless a batch is running already. Returns whether it did.
     @discardableResult func startBatch(_ check: BatchCheck, existing: ExportPlan.ExistingFiles) -> Bool {
-        guard check.problem == nil, batch?.isRunning != true, let worker, let plan = check.plans[existing] else { return false }
+        guard check.problem == nil, batch?.isRunning != true, !isLocked, let worker, let plan = check.plans[existing] else { return false }
         batch = BatchExport(check, plan: plan, worker: worker, model: self)
         endings.batchFailure = nil
         advance()

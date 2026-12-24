@@ -49,7 +49,7 @@ The app also loads every thumbnail into memory at launch. At grid resolution (ab
 ## 4. Layout
 
 **Toolbar.** Tabs, thumbnail size (where the Darkroom has zoom), title ("All Photos", "21 photos · 6 selected"), preview progress when
-running, file-name search, film strip toggle, "…" menu, inspector toggle. No Develop button here.
+running, search in file names and comments, film strip toggle, "…" menu, inspector toggle. No Develop button here.
 
 **Sidebar.**
 - *Library:* All Photos, Last Import, and Missing Files (only when there are any).
@@ -67,8 +67,9 @@ cells are lighter; the focused photo has an amber ring. Missing files keep their
 **Film strip.** The Darkroom's strip, in the same place. It previews every film on the focused photo; one click applies it to the whole
 selection. The caption says how many photos that is.
 
-**Inspector.** Cull (flag, stars), Look (film, exposure ±⅓ EV, copy, paste, reset), Info (capture details, folder, rolls). With several
-photos selected, differing values read "Mixed"; the exposure buttons shift each photo from its own value.
+**Inspector.** Cull (flag, stars), Comment (by the user or an agent; Escape or a click elsewhere saves it), Look (film, exposure ±⅓ EV,
+copy, paste, reset), Info (capture details, folder, rolls). With several photos selected, differing values read "Mixed"; the exposure
+buttons shift each photo from its own value.
 
 **Loupe.** Fills the grid's area. One photo selected: that photo, large. Two to four: side by side. Five or more: one at a time, with the
 arrow keys staying inside the selection. A bar below has reject, pick, stars and position.
@@ -133,6 +134,7 @@ Catalog schema 2. All additions are optional, so schema 1 files load unchanged.
 - `CatalogFrame`: `flag` (pick / reject), `rating` (1–5), `importID`, and `capture` (date, camera, lens, ISO, shutter, aperture, focal
   length). Existing frames get `capture` filled in the background; ImageIO returned the capture date for all 21 photos tried.
 - `LatentCatalog`: `rolls`, each with id, name and ordered frame ids.
+- Schema 4 (2026-12-24) adds `comment` to `CatalogFrame`: its text and its author (user or agent).
 - Previews grow from 256 to 640 px on the long edge (27–97 KB each in testing). Old ones are shown until replaced.
 
 **Risk: older builds.** The current app ignores the schema number and drops unknown fields when it saves, so running an old

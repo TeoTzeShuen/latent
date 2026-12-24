@@ -8,12 +8,12 @@ enum LibraryKeys {
 
     static func install(_ model: DarkroomViewModel) {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: AgentLock.events) { event in
             MainActor.assumeIsolated { handle(event, model) } ? nil : event
         }
     }
 
-    /// ⌘F: puts the cursor in the file name search, the only text field in the Light Table's toolbar. SwiftUI's `@FocusState`
+    /// ⌘F: puts the cursor in the search, the only text field in the Light Table's toolbar. SwiftUI's `@FocusState`
     /// doesn't reach a field in a toolbar.
     static func focusSearch(in window: NSWindow? = NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }) {
         func editable(in view: NSView) -> NSTextField? {
@@ -40,10 +40,16 @@ enum LibraryKeys {
     }
 
     /// Returns true when the key was for this monitor, and nothing else should see it. Clicks only come by so that a tab change that is
-    /// still waiting is done before them.
+    /// still waiting is done before them, and to end the typing of a comment. While an agent works, `AgentLock` decides instead.
     static func handle(_ event: NSEvent, _ model: DarkroomViewModel) -> Bool {
+        if model.isLocked { return AgentLock.swallows(event) }
+        // The other kinds are only for the lock.
+        guard [.keyDown, .leftMouseDown, .rightMouseDown].contains(event.type) else { return false }
         FloatingTabs.shared.finish()
-        guard event.type == .keyDown else { return false }
+        guard event.type == .keyDown else {
+            CommentTextView.endTyping(clicked: event, model.library)
+            return false
+        }
         if undoTyping(event) { return true }
         guard let window = event.window, window.identifier?.rawValue.hasPrefix("main") == true,
               window.attachedSheet == nil, NSApp.modalWindow == nil,

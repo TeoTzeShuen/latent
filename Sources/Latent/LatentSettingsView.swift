@@ -7,6 +7,7 @@ struct LatentSettingsView: View {
 
     var body: some View {
         @Bindable var library = model.library
+        @Bindable var agent = model.agent
         Form {
             Section("Interface") {
                 Toggle("Show film strip", isOn: $model.showFilmStrip)
@@ -49,6 +50,32 @@ struct LatentSettingsView: View {
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("Allow agents to use Latent", isOn: $agent.isAllowed)
+                if let problem = agent.serverProblem {
+                    Text(problem).foregroundStyle(DarkroomTheme.amber)
+                }
+            } header: {
+                Text("Agents")
+            } footer: {
+                Text("An agent sees your photos’ names and previews, which go to its model, and Latent’s window is locked while it works. It never changes a flag, star, comment or edit of yours, but can add what a photo doesn’t have yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .disabled(model.isLocked)
+        // Outside the disabled form, so that it isn't dimmed.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if model.isLocked {
+                Text("An agent is using Latent, so settings can’t be changed until it has finished.")
+                    .font(.callout)
+                    .foregroundStyle(DarkroomTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 30)
+                    .padding(.top, 20)
             }
         }
         .formStyle(.grouped)

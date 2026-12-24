@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Packages the release SwiftPM build of Latent into a double-clickable macOS dist/Latent.app bundle
-# (zero Xcode required).
+# (zero Xcode required), with latent-mcp, the server AI agents connect to, next to it in the bundle.
 #
 # Usage:
 #   ./scripts/bundle-app.sh             # build release + create dist/Latent.app
-#   ./scripts/bundle-app.sh --no-build  # reuse existing .build/release/Latent
+#   ./scripts/bundle-app.sh --no-build  # reuse existing .build/release/Latent and latent-mcp
 #   ./scripts/bundle-app.sh --install   # also install to /Applications/Latent.app
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +30,7 @@ for arg in "$@"; do
 done
 
 APP_NAME="Latent"
+MCP_NAME="latent-mcp"
 BUNDLE_ID="com.latent.filmsimulation"
 VERSION="0.3.0"
 BUILD_NUM="1"
@@ -51,11 +52,18 @@ fi
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building release binary (swift build -c release --product $APP_NAME)..."
     swift build -c release --product "$APP_NAME"
+    echo "==> Building release binary (swift build -c release --product $MCP_NAME)..."
+    swift build -c release --product "$MCP_NAME"
 fi
 
 BIN_PATH=".build/release/$APP_NAME"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "Error: Release binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+MCP_PATH=".build/release/$MCP_NAME"
+if [[ ! -x "$MCP_PATH" ]]; then
+    echo "Error: Release binary not found at $MCP_PATH (run without --no-build)." >&2
     exit 1
 fi
 
@@ -77,6 +85,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+cp "$MCP_PATH" "$MACOS_DIR/$MCP_NAME"
+chmod +x "$MACOS_DIR/$MCP_NAME"
 
 # Copy SwiftPM resource bundles so Bundle.module resolves natively inside Contents/Resources/.
 for bundle in .build/release/*.bundle; do

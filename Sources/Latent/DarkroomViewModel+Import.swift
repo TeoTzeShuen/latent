@@ -38,11 +38,17 @@ extension DarkroomViewModel {
     /// `fromFinder`: a single file opened from Finder goes straight to the Darkroom.
     func importFiles(urls: [URL], fromFinder: Bool = false) {
         guard !urls.isEmpty else { return }
+        if isLocked {
+            agent.notice = "Files can’t be added while an agent works. Add them again when it has finished."
+            return
+        }
         if worker == nil {
             pendingLaunchURLs.append(contentsOf: urls)
             return
         }
+        filesBeingAdded += 1
         Task {
+            defer { filesBeingAdded -= 1 }
             let found = await Task.detached(priority: .userInitiated) { Self.sortImport(urls) }.value
             if !found.addons.isEmpty { importAddons(urls: found.addons, mayApply: found.addons == urls) }
             if !found.photos.isEmpty {
@@ -125,7 +131,9 @@ extension DarkroomViewModel {
         }
         guard !added.isEmpty else { return }
         scheduleCatalogSave()
+        filesBeingAdded += 1
         Task {
+            defer { filesBeingAdded -= 1 }
             let marks = await readFiles(added)
             await offerMarks(for: added, fromFiles: marks)
         }
@@ -363,7 +371,9 @@ extension DarkroomViewModel {
 
     /// The "…" menu command, for photos added earlier. Fills in marks only where Latent has none.
     func importLightroomMarks(for ids: [UUID]) {
+        filesBeingAdded += 1
         Task {
+            defer { filesBeingAdded -= 1 }
             var fromFiles: [UUID: PhotoMarks] = [:]
             fromFiles = await readFiles(ids)
             let (marks, _) = await lightroomMarks(for: ids, fromFiles: fromFiles)

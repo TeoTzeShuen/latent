@@ -26,7 +26,7 @@ extension DarkroomViewModel {
     // MARK: - Session
 
     func beginCrop(horizon: Bool = false) {
-        guard cropSession == nil, canCrop, let id = activeFrameID, let texture = displayedAfterTexture?.texture else { return }
+        guard cropSession == nil, canCrop, !isLocked, let id = activeFrameID, let texture = displayedAfterTexture?.texture else { return }
         commitPendingHistory()
         let full = activeFullSize.width > 0 ? activeFullSize : (width: texture.width, height: texture.height)
         let session = CropSession(

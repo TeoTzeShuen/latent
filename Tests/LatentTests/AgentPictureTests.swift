@@ -1,0 +1,260 @@
+import AgentLink
+import CoreGraphics
+import FilmSimCore
+import Foundation
+import ImageIO
+import Testing
+@testable import Latent
+
+private func decode(_ jpeg: Data?) throws -> CGImage {
+    try #require(ThumbnailStore.decode(jpeg))
+}
+
+/// The mean colour of a part of a picture (0…1, top left).
+private func mean(_ image: CGImage, _ part: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) throws -> [Double] {
+    let rect = CGRect(x: part.minX * Double(image.width), y: part.minY * Double(image.height), width: part.width * Double(image.width), height: part.height * Double(image.height))
+    let piece = try #require(image.cropping(to: rect))
+    var pixel = [UInt8](repeating: 0, count: 4)
+    let context = try #require(CGContext(
+        data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ))
+    context.interpolationQuality = .high
+    context.draw(piece, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    return pixel.prefix(3).map(Double.init)
+}
+
+private func difference(_ a: [Double], _ b: [Double]) -> Double { zip(a, b).map { abs($0 - $1) }.max()! }
+
+private func solid(_ width: Int, _ height: Int, _ components: [CGFloat] = [0.5, 0.5, 0.5], space: CFString = CGColorSpace.sRGB) throws -> CGImage {
+    let space = CGColorSpace(name: space)!
+    let context = try #require(CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ))
+    context.setFillColor(CGColor(colorSpace: space, components: components + [1])!)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return try #require(context.makeImage())
+}
+
+struct ContactSheetTests {
+    @Test func layoutHoldsEveryPictureWithinTheLimit() {
+        let shapes = [CGSize(width: 640, height: 427), CGSize(width: 427, height: 640), CGSize(width: 640, height: 40), .zero]
+        for count in 1...12 {
+            for mix in [[0], [1], [2], [3], [0, 1], [0, 1, 2, 3]] {
+                let sizes = (0..<count).map { shapes[mix[$0 % mix.count]] }
+                let layout = ContactSheet.layout(sizes)
+                #expect(layout.columns * layout.rows >= count && layout.columns * (layout.rows - 1) < count)
+                #expect(max(layout.size.width, layout.size.height) <= ContactSheet.maxLongEdge, "\(count) \(mix) \(layout.size)")
+                #expect(layout.cell.width >= ContactSheet.minCell.width && layout.cell.height >= ContactSheet.minCell.height)
+                for size in sizes where size != .zero {
+                    let drawn = ContactSheet.fitted(size, in: layout.cell)
+                    #expect(drawn.width <= size.width && drawn.height <= layout.cell.height && drawn.width > 0)
+                }
+            }
+        }
+        // Landscapes in fewer columns than portraits, so that both are large.
+        let wide = ContactSheet.layout(Array(repeating: CGSize(width: 2000, height: 1333), count: 12))
+        let tall = ContactSheet.layout(Array(repeating: CGSize(width: 1333, height: 2000), count: 12))
+        #expect(wide.columns == 3 && tall.columns > wide.columns)
+    }
+
+    @Test func sheetsAreSRGBJPEGsOfTheLayoutsSize() throws {
+        let p3 = try solid(640, 427, [0.2, 0.7, 0.2], space: CGColorSpace.displayP3)
+        let data = try #require(ContactSheet.jpeg([.picture(p3), .note("missing"), .picture(try solid(427, 640))]))
+        let sheet = try decode(data)
+        #expect(sheet.colorSpace?.name as String? == CGColorSpace.sRGB as String)
+        let layout = ContactSheet.layout([CGSize(width: 640, height: 427), .zero, CGSize(width: 427, height: 640)])
+        #expect(CGSize(width: sheet.width, height: sheet.height) == layout.size)
+        #expect(data.count < ContactSheet.maxBytes)
+        // The first cell, converted from Display P3.
+        let expected = try mean(p3)
+        let cell = CGRect(x: (ContactSheet.gap + layout.cell.width * 0.6) / layout.size.width, y: (ContactSheet.gap + layout.cell.height * 0.5) / layout.size.height, width: 0.02, height: 0.02)
+        #expect(difference(try mean(sheet, cell), expected) < 4)
+        #expect(expected[0] < 40)
+    }
+}
+
+@MainActor @Suite(.serialized) struct AgentPictureTests {
+    @Test func previewsInBothLooksWithNumbersAndNames() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif"], width: 600, height: 400)
+        let ids: JSONValue = .array([.string(try rig.id("b.tif")), .string(try rig.id("a.tif")), "ffffffff"])
+        rig.model.frames[try rig.index("a.tif")].flag = .pick
+        let film = await rig.call("get_previews", ["ids": ids])
+        #expect(!film.isError)
+        let lines = film.text.split(separator: "\n")
+        #expect(lines[0] == "1. \(try rig.id("b.tif")) \"b.tif\"")
+        #expect(lines[1] == "2. \(try rig.id("a.tif")) \"a.tif\" pick")
+        #expect(lines[2].hasPrefix("3. \"ffffffff\": no photo has this id"))
+        #expect(film.text.contains("default film"))
+        let filmSheet = try decode(film.jpeg)
+        #expect(max(filmSheet.width, filmSheet.height) <= 1568)
+
+        let plain = await rig.call("get_previews", ["ids": ids, "look": "plain"])
+        let plainSheet = try decode(plain.jpeg)
+        #expect(plainSheet.width == filmSheet.width && plainSheet.height == filmSheet.height)
+        #expect(difference(try mean(plainSheet), try mean(filmSheet)) > 3)
+        #expect(await rig.call("get_previews", ["ids": ids, "look": "nice"]).isError)
+        #expect(await rig.call("get_previews", ["ids": []]).isError)
+    }
+
+    @Test func previewsNotReadyAreNamedAndReadyLater() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif"], session: false)
+        rig.model.cancelBatchPreviews()
+        for frame in rig.model.frames { rig.model.frames[rig.model.library.index(of: frame.id)!].previewKey = nil }
+        try await rig.start()
+        let ids: JSONValue = .array([.string(try rig.id("a.tif")), .string(try rig.id("b.tif"))])
+        let limit = rig.agent.callLimit
+        rig.agent.callLimit = .zero
+        // Not through `call`, whose own limit is the same here.
+        let early = try await rig.agent.getPreviews(AgentArguments(["ids": ids]))
+        #expect(!early.isError && early.jpeg == nil)
+        #expect(early.text.contains("being prepared") && early.text.contains("2 still being prepared"))
+        // Previews stay stopped for everything else.
+        #expect(rig.model.previewsPaused)
+        try await rig.previewsBuilt()
+        rig.agent.callLimit = limit
+        let later = await rig.call("get_previews", ["ids": ids])
+        #expect(later.jpeg != nil && !later.text.contains("being prepared"))
+    }
+
+    @Test func whatTheAgentWaitsForComesFirst() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif", "c.tif"], session: false)
+        try await rig.previewsBuilt()
+        let ids = ["a.tif", "b.tif", "c.tif"].map { rig.model.frames[try! rig.index($0)].id }
+        for id in ids { rig.model.frames[rig.model.library.index(of: id)!].previewKey = nil }
+        rig.model.requestPreviews(ids)
+        rig.model.requestPreviewsFirst([ids[2], ids[1]])
+        #expect(rig.model.previewQueue == [ids[2], ids[1], ids[0]])
+        try await rig.previewsBuilt()
+    }
+
+    @Test func missingAndUnreadablePhotosDoNotHoldUpTheOthers() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif"], session: false)
+        let bad = rig.app.dir.appendingPathComponent("bad.ARW")
+        try Data("not a raw file".utf8).write(to: bad)
+        rig.model.importFiles(urls: [bad])
+        try await rig.app.wait("bad.ARW") { rig.model.frames.contains { $0.name == "bad.ARW" } && rig.model.filesBeingAdded == 0 }
+        try await rig.previewsBuilt()
+        rig.model.frames[try rig.index("b.tif")].isOffline = true
+        try await rig.start()
+        let ids: JSONValue = .array([.string(try rig.id("bad.ARW")), .string(try rig.id("b.tif")), .string(try rig.id("a.tif"))])
+        for look in ["film", "plain"] {
+            let answer = await rig.call("get_previews", ["ids": ids, "look": .string(look)])
+            #expect(!answer.isError && answer.jpeg != nil)
+            #expect(answer.text.contains("\"bad.ARW\" – the file can’t be read"), "\(answer.text)")
+            #expect(answer.text.contains("\"b.tif\" – its file is missing"))
+        }
+        let none = await rig.call("get_previews", ["ids": .array([.string(try rig.id("b.tif"))])])
+        #expect(none.isError && none.jpeg == nil)
+        for name in ["bad.ARW", "b.tif"] {
+            #expect(await rig.call("inspect_photo", ["id": .string(try rig.id(name))]).isError)
+        }
+    }
+
+    /// The region is of the photo as shown: compared with the same part of the whole picture.
+    private func checkRegion(_ crop: FrameCrop?, shown: CGSize) async throws {
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400, session: false)
+        try await rig.previewsBuilt()
+        var edit = rig.model.defaultFrameEdit()
+        edit.crop = crop
+        rig.model.frames[try rig.index("a.tif")].edit = edit
+        try await rig.start()
+        let id = JSONValue.string(try rig.id("a.tif"))
+
+        let whole = await rig.call("inspect_photo", ["id": id, "look": "plain"])
+        let wholeImage = try decode(whole.jpeg)
+        #expect(CGSize(width: wholeImage.width, height: wholeImage.height) == shown)
+        #expect(whole.text.contains("the whole photo, plain look") && whole.text.contains("per picture pixel: 1."), "\(whole.text)")
+
+        // So that a region taken from the wrong place would be noticed.
+        #expect(difference(try mean(wholeImage, CGRect(x: 0, y: 0, width: 0.5, height: 0.5)), try mean(wholeImage, CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5))) > 12)
+        for (x, y) in [(0.0, 0.0), (0.5, 0.5), (0.5, 0.0)] {
+            let part = await rig.call("inspect_photo", ["id": id, "look": "plain", "region": ["x": .number(x), "y": .number(y), "width": 0.5, "height": 0.5]])
+            let image = try decode(part.jpeg)
+            // Half each way, enlarged twice.
+            #expect(CGSize(width: image.width, height: image.height) == shown, "\(part.text)")
+            #expect(part.text.contains("per picture pixel: 0.5."), "\(part.text)")
+            #expect(difference(try mean(image), try mean(wholeImage, CGRect(x: x, y: y, width: 0.5, height: 0.5))) < 6, "\(x) \(y)")
+        }
+        let film = await rig.call("inspect_photo", ["id": id, "region": ["x": 0, "y": 0, "width": 0.5, "height": 0.5]])
+        #expect(film.jpeg != nil && film.text.contains("film look") && !film.text.contains("never edited"))
+        #expect(rig.model.loupeKey(rig.model.frames[try rig.index("a.tif")].id, .filmDetail).flatMap(rig.model.loupeStore.image) != nil)
+    }
+
+    @Test func regionOfAPhoto() async throws {
+        try await checkRegion(nil, shown: CGSize(width: 600, height: 400))
+    }
+
+    @Test func regionOfATurnedPhoto() async throws {
+        try await checkRegion(FrameCrop(quarterTurns: 1), shown: CGSize(width: 400, height: 600))
+    }
+
+    @Test func regionOfACroppedPhoto() async throws {
+        try await checkRegion(
+            FrameCrop(rect: FrameCrop.Rect(centerX: 0.4, centerY: 0.4, width: 0.5, height: 1.0 / 3), ratio: .free),
+            shown: CGSize(width: 300, height: 200)
+        )
+    }
+
+    @Test func regionsAreClampedAndTooSmallOnesRefused() async throws {
+        func region(_ x: Double, _ y: Double, _ width: Double, _ height: Double) throws -> CGRect {
+            try AgentAccess.region(AgentArguments(["x": .number(x), "y": .number(y), "width": .number(width), "height": .number(height)]))
+        }
+        #expect(try region(0.75, 0.5, 1, 1) == CGRect(x: 0.75, y: 0.5, width: 0.25, height: 0.5))
+        #expect(try region(0.98, 0, 0.5, 0.02).height == 0.02)
+        #expect(throws: AgentProblem.self) { try region(0.99, 0, 0.5, 0.5) }
+        #expect(throws: AgentProblem.self) { try region(0, 0, 0.5, 0.01) }
+        #expect(throws: AgentProblem.self) { try region(-0.1, 0, 0.5, 0.5) }
+        #expect(throws: AgentProblem.self) { try AgentAccess.region(AgentArguments(["x": 0, "y": 0, "width": 1])) }
+
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400)
+        let id = JSONValue.string(try rig.id("a.tif"))
+        let never = await rig.call("inspect_photo", ["id": id])
+        #expect(never.jpeg != nil && never.text.contains("never edited"), "\(never.text)")
+        #expect(await rig.call("inspect_photo", ["id": id, "region": "left"]).isError)
+        #expect(await rig.call("inspect_photo", [:]).isError)
+    }
+
+    @Test func compareShowsThePlainPhotoFirstAndChangesNothing() async throws {
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400, session: false)
+        let pack = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Packs/KodakStarterPack")
+        rig.model.importAddons(urls: [pack.appendingPathComponent("Stocks/trix_400.latentstock").standardizedFileURL])
+        try await rig.previewsBuilt()
+        try await rig.start()
+        let i = try rig.index("a.tif")
+        let id = JSONValue.string(try rig.id("a.tif"))
+        let preview = rig.model.catalogStore.previewURL(for: rig.model.frames[i].id)
+        let before = rig.model.frames[i]
+        let data = try Data(contentsOf: preview)
+
+        let answer = await rig.call("compare_films", ["id": id, "films": ["stock:trix_400", "stock:nope", "stock:liminal_640t"], "exposure": 1])
+        #expect(!answer.isError, "\(answer.text)")
+        #expect(answer.text.contains("1. plain photo\n2. ") && answer.text.contains("(stock:trix_400)\n3. ") && answer.text.contains("(stock:liminal_640t)"))
+        #expect(answer.text.contains("Not compared: \"stock:nope\""))
+        let sheet = try decode(answer.jpeg)
+        #expect(max(sheet.width, sheet.height) <= 1568)
+
+        let after = rig.model.frames[i]
+        #expect(after.edit == before.edit && after.history == before.history && after.previewKey == before.previewKey)
+        #expect(after.flag == before.flag && after.rating == before.rating && after.comment == before.comment)
+        #expect(try Data(contentsOf: preview) == data)
+
+        #expect(await rig.call("compare_films", ["id": id, "films": ["stock:nope"]]).isError)
+        #expect(await rig.call("compare_films", ["id": id, "films": ["stock:trix_400"], "exposure": 9]).isError)
+    }
+
+    @Test func stopEndsAWaitingCall() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif"], session: false)
+        rig.model.cancelBatchPreviews()
+        for frame in rig.model.frames { rig.model.frames[rig.model.library.index(of: frame.id)!].previewKey = nil }
+        try await rig.start()
+        let ids: JSONValue = .array([.string(try rig.id("a.tif")), .string(try rig.id("b.tif"))])
+        let call = Task { await rig.call("get_previews", ["ids": ids]) }
+        try await rig.app.wait("the call") { rig.agent.activity == "Looking at 2 photos" }
+        rig.agent.stop()
+        let answer = await call.value
+        #expect(answer.isError && answer.text.contains("The user stopped this session"))
+        try await rig.previewsBuilt()
+        #expect(rig.model.library.rolls.isEmpty)
+    }
+}

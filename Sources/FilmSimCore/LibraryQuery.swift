@@ -10,6 +10,7 @@ public struct LibraryPhoto: Sendable, Equatable, Identifiable {
     public var addedAt: Date
     public var flag: PhotoFlag?
     public var rating: Int
+    public var comment: String?
     /// nil = never edited.
     public var stockID: String?
     public var camera: String?
@@ -18,7 +19,7 @@ public struct LibraryPhoto: Sendable, Equatable, Identifiable {
 
     public init(
         id: UUID, name: String, folder: String, date: Date, addedAt: Date, flag: PhotoFlag? = nil, rating: Int = 0,
-        stockID: String? = nil, camera: String? = nil, importID: UUID? = nil, isMissing: Bool = false
+        comment: String? = nil, stockID: String? = nil, camera: String? = nil, importID: UUID? = nil, isMissing: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -27,6 +28,7 @@ public struct LibraryPhoto: Sendable, Equatable, Identifiable {
         self.addedAt = addedAt
         self.flag = flag
         self.rating = rating
+        self.comment = comment
         self.stockID = stockID
         self.camera = camera
         self.importID = importID
@@ -82,6 +84,7 @@ public struct LibraryFilter: Sendable, Equatable {
         }
         if let camera, item.camera != camera { return false }
         return search.isEmpty || item.name.localizedCaseInsensitiveContains(search)
+            || item.comment?.localizedCaseInsensitiveContains(search) == true
     }
 }
 

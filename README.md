@@ -90,13 +90,23 @@ python3 scripts/generate_packs.py --list
 
 Latent has three tabs.
 
-The **Light Table** (`G`) is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
+The **Light Table** (`G`) is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, add a comment, look closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
 
 The **Darkroom** (`D`) edits one photo. `R` crops and tilts it (ratios, 90° turns, or drag a line along the horizon to level it). The film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed. `⇧⌘E` exports the open photo.
 
 The **Export** tab (`⇧⌘E` on the Light Table) develops all selected photos at full resolution and saves them to a folder. It can save two versions of each at once, such as a TIFF and a small JPEG. You can keep editing meanwhile: **Develop** goes first, and later edits don't change the running export. Existing files are only replaced if you say so, and photos that failed are listed with the reason and can be tried again.
 
 Both ways of exporting write TIFF (16-bit or 32-bit float), 16-bit PNG or JPEG, at full size or scaled down to a long edge, in Display P3 or sRGB. Capture details are kept, the GPS location only on request. Latent doesn't touch your original files.
+
+## AI Agents
+
+An AI agent can make the first pass over a shoot: look at the photos, pick and reject, give stars, write its reason in each photo's comment and choose films, for you to review. It works through `latent-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server inside the app bundle. Turn on **Allow agents to use Latent** in Latent's Settings (off by default), keep Latent open, and connect your agent. For Claude Code:
+
+```bash
+claude mcp add --scope user latent -- /Applications/Latent.app/Contents/MacOS/latent-mcp
+```
+
+Previews of your photos go to the agent's model. While an agent works, the window is locked and **Stop** ends its session. It can't change flags, stars, comments or edits you made, and can't remove, import or export anything.
 
 ## Quick Start
 

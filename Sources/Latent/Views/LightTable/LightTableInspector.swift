@@ -1,7 +1,7 @@
 import FilmSimCore
 import SwiftUI
 
-/// Flags, look and capture details of the selected photos.
+/// Flags, comment, look and capture details of the selected photos.
 struct LightTableInspector: View {
     let model: DarkroomViewModel
     private var library: LibraryModel { model.library }
@@ -19,6 +19,7 @@ struct LightTableInspector: View {
                 VStack(spacing: 8) {
                     preview(photos)
                     cull(photos)
+                    comment(photos)
                     look(photos)
                     info(photos)
                 }
@@ -27,9 +28,15 @@ struct LightTableInspector: View {
         }
     }
 
-    private func card(_ title: String?, @ViewBuilder _ content: () -> some View) -> some View {
+    private func card(_ title: String?, note: String? = nil, @ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            if let title { Text(title).font(.system(size: 12.5, weight: .semibold)) }
+            if let title {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title).font(.system(size: 12.5, weight: .semibold))
+                    Spacer(minLength: 0)
+                    if let note { Text(note).font(.system(size: 11)).foregroundStyle(DarkroomTheme.secondaryText) }
+                }
+            }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,6 +104,21 @@ struct LightTableInspector: View {
         .help(title)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private func comment(_ photos: [RollFrame]) -> some View {
+        let isAgents = photos[0].comment?.author == .agent && photos.allSatisfy { $0.comment == photos[0].comment }
+        return card("Comment", note: isAgents && library.changedCommentID == nil ? "Agent" : nil) {
+            if photos.count == 1 {
+                CommentField(library: library, photo: photos[0]).id(photos[0].id)
+            } else {
+                Text(common(photos) { $0.comment?.text })
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DarkroomTheme.secondaryText)
+                    .lineLimit(8)
+                    .textSelection(.enabled)
+            }
+        }
     }
 
     private func look(_ photos: [RollFrame]) -> some View {

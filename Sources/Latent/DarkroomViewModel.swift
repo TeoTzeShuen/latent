@@ -41,6 +41,7 @@ struct RollFrame: Identifiable, Sendable {
     var flag: PhotoFlag? = nil
     /// 0 = unrated.
     var rating: Int = 0
+    var comment: PhotoComment? = nil
     var importID: UUID? = nil
     /// nil = not read from the file yet.
     var capture: CaptureInfo? = nil
@@ -548,6 +549,9 @@ final class DarkroomViewModel {
     /// Light Table thumbnails (Previews/<id>.jpg), loaded as they are shown.
     let thumbnails: ThumbnailStore
     let library = LibraryModel()
+    let agent: AgentAccess
+    /// An agent is at work: until its session ends, nothing else may change photos, the catalog, add-ons or settings.
+    var isLocked: Bool { agent.session != nil }
     let loupeStore = LoupeStore()
     var displayedBeforeTexture: SendableTexture?
     /// Set while the canvas still shows the photo that was open before.
@@ -797,6 +801,8 @@ final class DarkroomViewModel {
     var previewsPaused = false
     var sweepTask: Task<Void, Never>?
     var pendingLaunchURLs: [URL] = []
+    /// Imports whose files are still being read, and Lightroom marks being looked up: they change photos when they are done.
+    @ObservationIgnored var filesBeingAdded = 0
     private var suppressParameterRender: Bool = false
     /// True while a stored frame edit is being assigned: decode/highlight didSets must not reload or capture.
     private var isApplyingFrameEdit: Bool = false
@@ -863,9 +869,11 @@ final class DarkroomViewModel {
 
     init(exportTabDefaults: UserDefaults = .standard) {
         exportTab = ExportTabModel(defaults: exportTabDefaults)
+        agent = AgentAccess(defaults: exportTabDefaults)
         thumbnails = ThumbnailStore(store: catalogStore)
         library.model = self
         exportTab.model = self
+        agent.model = self
         reloadAddons(triggerRender: false)
         if let initial = stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first {
             self.stockID = initial.id
@@ -900,6 +908,7 @@ final class DarkroomViewModel {
                 edit: entry.edit,
                 flag: entry.flag,
                 rating: entry.rating ?? 0,
+                comment: entry.comment,
                 importID: entry.importID,
                 capture: entry.capture,
                 previewKey: entry.previewKey
@@ -980,13 +989,18 @@ final class DarkroomViewModel {
     func saveCatalogIfChangedSinceQuitting() {
         endCropSession(apply: true)
         commitPendingHistory()
+        library.commitComment()
         if currentCatalog() != catalogAtQuit { saveCatalogNow() }
     }
 
     @discardableResult private func saveCatalog(wait: Bool) -> String? {
-        // Only on quit: a periodic save in the middle of a slider drag must not split it into several history steps.
+        // Only on quit: a periodic save in the middle of a slider drag must not split it into several history steps, nor
+        // may it end the typing of a comment.
         // An edit saved ahead of its history is put right by `restoreCatalog`.
-        if wait { commitPendingHistory() }
+        if wait {
+            commitPendingHistory()
+            library.commitComment()
+        }
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
         guard !catalogIsReadOnly else { return nil }
@@ -1019,6 +1033,7 @@ final class DarkroomViewModel {
                 history: frame.history,
                 flag: frame.flag,
                 rating: frame.rating > 0 ? frame.rating : nil,
+                comment: frame.comment,
                 importID: frame.importID,
                 capture: frame.capture,
                 previewKey: frame.previewKey
@@ -1031,6 +1046,7 @@ final class DarkroomViewModel {
     }
 
     private func captureActiveFrameEdit(label: String? = nil) {
+        if isLocked { return }
         guard let id = activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
         let explicitLabel = label ?? pendingExplicitHistoryLabel
         pendingExplicitHistoryLabel = nil
@@ -1094,6 +1110,7 @@ final class DarkroomViewModel {
     }
 
     func pasteSettings(to frameID: UUID? = nil) {
+        if isLocked { return }
         guard let copiedEdit, let id = frameID ?? activeFrameID,
               let idx = frames.firstIndex(where: { $0.id == id }) else { return }
         if id == activeFrameID { endCropSession(apply: true) }
@@ -1106,6 +1123,7 @@ final class DarkroomViewModel {
     }
 
     func resetSettings(for frameID: UUID? = nil) {
+        if isLocked { return }
         guard let id = frameID ?? activeFrameID, let idx = frames.firstIndex(where: { $0.id == id }) else { return }
         if id == activeFrameID { endCropSession(apply: true) }
         applyEditAsStep(
@@ -1116,6 +1134,7 @@ final class DarkroomViewModel {
 
     /// Makes `edit` the frame's edit as exactly one explicit history step.
     private func applyEditAsStep(_ edit: CatalogFrameEdit, to frameID: UUID, label: String, notice: String) {
+        if isLocked { return }
         commitPendingHistory()
         guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
         guard frameID == activeFrameID else {
@@ -1208,6 +1227,7 @@ final class DarkroomViewModel {
     var activeHistoryCursor: Int { activeFrame?.history?.cursor ?? 0 }
 
     func undo() {
+        if isLocked { return }
         guard let idx = historyFrameIndexAfterCommit(),
               var history = frames[idx].history, let label = history.undoLabel,
               let edit = history.undo() else { return }
@@ -1216,6 +1236,7 @@ final class DarkroomViewModel {
     }
 
     func redo() {
+        if isLocked { return }
         guard let idx = historyFrameIndexAfterCommit(),
               var history = frames[idx].history, let label = history.redoLabel,
               let edit = history.redo() else { return }
@@ -1224,6 +1245,7 @@ final class DarkroomViewModel {
     }
 
     func jumpToHistoryStep(_ index: Int) {
+        if isLocked { return }
         guard let idx = historyFrameIndexAfterCommit(),
               var history = frames[idx].history, history.steps.indices.contains(index),
               let edit = history.jump(to: index) else { return }
@@ -1321,6 +1343,7 @@ final class DarkroomViewModel {
     }
 
     func reloadAddons(triggerRender: Bool = true) {
+        if isLocked { return }
         AddonLibrary.shared.reload()
         // A reloaded file may keep its id but change its contents: re-render every strip thumbnail.
         stripRenderedFor.removeAll()
@@ -1385,6 +1408,7 @@ final class DarkroomViewModel {
     }
 
     func presentImportAddonPanel() {
+        if isLocked { return }
         let panel = NSOpenPanel()
         panel.title = "Import Latent Add-on or Pack Folder"
         panel.message = "Select a pack folder or add-on files (.latentstock, .latentpaper, .cube, .latentrecipe, .json)."
@@ -1403,6 +1427,7 @@ final class DarkroomViewModel {
     /// One film, paper, LUT or recipe imported on its own is applied to the open photo; a pack or folder only installs.
     /// `mayApply` is false when the files were found next to something else that was added.
     func importAddons(urls: [URL], mayApply: Bool = true) {
+        if isLocked { return }
         let expanded = AddonLibrary.expandAddonFiles(from: urls)
         guard !expanded.isEmpty else {
             warningNotice = "No supported add-on files found (.latentstock, .latentpaper, .cube, .latentrecipe)."
@@ -1510,6 +1535,7 @@ final class DarkroomViewModel {
     }
 
     func applyRecipe(_ recipe: DarkroomRecipe) {
+        if isLocked { return }
         endCropSession(apply: true)
         guard stocks.contains(where: { $0.id == recipe.stockID }) else {
             errorMessage = "Recipe '\(recipe.name)' requires stock '\(recipe.stockID)', which is not installed."
@@ -1586,6 +1612,7 @@ final class DarkroomViewModel {
     }
 
     func presentSaveRecipePanel() {
+        if isLocked { return }
         do {
             try AddonLibrary.shared.ensureDirectoriesExist()
         } catch {
@@ -1613,6 +1640,7 @@ final class DarkroomViewModel {
     var suggestedRecipeFileName: String { "\(missingStockID ?? stockID)_recipe.latentrecipe" }
 
     func saveRecipe(to url: URL) {
+        if isLocked { return }
         let stem = url.deletingPathExtension().lastPathComponent
         let hasIDCharacters = stem.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
         let recipeID = hasIDCharacters ? CubeLUT.sanitizeID(stem) : "custom_recipe"
@@ -1671,6 +1699,7 @@ final class DarkroomViewModel {
     }
 
     func exportStockTemplate(stockID: String) {
+        if isLocked { return }
         let panel = Self.addonSavePanel(title: "Export Film Stock Template", fileName: "\(stockID)_custom.latentstock")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
@@ -1682,6 +1711,7 @@ final class DarkroomViewModel {
     }
 
     func removeUserAddon(at url: URL) {
+        if isLocked { return }
         do {
             try AddonLibrary.shared.removeUserAddon(at: url)
             reloadAddons(triggerRender: true)
@@ -1878,6 +1908,7 @@ final class DarkroomViewModel {
     }
 
     func loadSyntheticChart() {
+        if isLocked { return }
         if let existing = frames.first(where: { $0.sourceURL == nil }) {
             library.openInDarkroom(existing.id)
             return
@@ -2137,6 +2168,7 @@ final class DarkroomViewModel {
 
     /// Points an offline frame at a new file location. Only the stored reference changes; photo files are never touched.
     func locateFrame(_ frameID: UUID) {
+        if isLocked { return }
         guard let idx = frames.firstIndex(where: { $0.id == frameID }) else { return }
         let panel = NSOpenPanel()
         panel.title = "Locate \(frames[idx].name)"
@@ -2158,6 +2190,7 @@ final class DarkroomViewModel {
     }
 
     func relink(_ frameID: UUID, to chosen: URL) {
+        if isLocked { return }
         // Re-find the frame: the modal run may have changed the list.
         guard let i = frames.firstIndex(where: { $0.id == frameID }) else { return }
 
@@ -2210,6 +2243,7 @@ final class DarkroomViewModel {
     }
 
     func presentMergeBracketsPanel() {
+        if isLocked { return }
         let panel = NSOpenPanel()
         panel.title = "Merge Exposure-Bracketed RAW / HDR Files"
         panel.message = "Select 2 or more exposure-bracketed shots of the same scene to merge into an unbounded Float32 HDR frame."
@@ -2227,6 +2261,7 @@ final class DarkroomViewModel {
     }
 
     func mergeBracketFiles(urls: [URL]) {
+        if isLocked { return }
         guard urls.count >= 2 else {
             errorMessage = "Select at least 2 exposure-bracketed files to merge into HDR."
             return
@@ -2250,6 +2285,7 @@ final class DarkroomViewModel {
     }
 
     func presentOpenPanel() {
+        if isLocked { return }
         let panel = NSOpenPanel()
         panel.title = "Add Photos or a Folder"
         panel.canChooseFiles = true
@@ -2452,6 +2488,7 @@ final class DarkroomViewModel {
 
     /// Asks where to save the captured cutaway view and writes it as PNG.
     func save3DCapture(_ image: CGImage?) {
+        if isLocked { return }
         guard let image else {
             errorMessage = "Could not capture the 3D view."
             return

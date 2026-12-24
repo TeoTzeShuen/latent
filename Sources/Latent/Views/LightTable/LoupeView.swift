@@ -20,9 +20,9 @@ final class LoupeStore {
 
     /// Full-size pictures are ~40 MB each; only the current one is kept.
     func insert(_ image: CGImage, for key: Key) {
-        if key.kind == .detail {
-            for old in order where old.kind == .detail { images[old] = nil }
-            order.removeAll { $0.kind == .detail }
+        if key.kind.isDetail {
+            for old in order where old.kind.isDetail { images[old] = nil }
+            order.removeAll { $0.kind.isDetail }
         }
         images[key] = image
         order.append(key)

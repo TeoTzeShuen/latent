@@ -36,6 +36,10 @@ struct DarkroomRootView: View {
         }
         .onGeometryChange(for: Bool.self, of: { $0.size.width < 1420 }, action: { model.isWindowNarrow = $0 })
         .onGeometryChange(for: Bool.self, of: { $0.size.width < 1290 }, action: { model.isWindowTight = $0 })
+        // While an agent works, `AgentCover` takes the mouse; this is for tools that press controls without it.
+        .disabled(model.isLocked)
+        .accessibilityHidden(model.isLocked)
+        .background(AgentLockSpot(model: model))
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }
@@ -51,7 +55,7 @@ struct DarkroomRootView: View {
 
     @ViewBuilder
     private var dropHighlight: some View {
-        if model.isDropTargeted {
+        if model.isDropTargeted, !model.isLocked {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(DarkroomTheme.amber, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
                 .background(DarkroomTheme.amber.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))

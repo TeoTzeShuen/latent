@@ -18,7 +18,8 @@ let package = Package(
     products: [
         .library(name: "FilmSimCore", targets: ["FilmSimCore"]),
         .executable(name: "filmsim-cli", targets: ["filmsim-cli"]),
-        .executable(name: "Latent", targets: ["Latent"])
+        .executable(name: "Latent", targets: ["Latent"]),
+        .executable(name: "latent-mcp", targets: ["latent-mcp"])
     ],
     targets: [
         .systemLibrary(
@@ -47,9 +48,15 @@ let package = Package(
             name: "filmsim-cli",
             dependencies: ["FilmSimCore"]
         ),
+        // What the app and `latent-mcp` say to each other. Without FilmSimCore, so that `latent-mcp` stays small.
+        .target(name: "AgentLink"),
+        .executableTarget(
+            name: "latent-mcp",
+            dependencies: ["AgentLink"]
+        ),
         .executableTarget(
             name: "Latent",
-            dependencies: ["FilmSimCore"],
+            dependencies: ["FilmSimCore", "AgentLink"],
             resources: [
                 .copy("Resources")
             ],
@@ -68,7 +75,12 @@ let package = Package(
         ),
         .testTarget(
             name: "LatentTests",
-            dependencies: ["Latent", "FilmSimCore"],
+            dependencies: ["Latent", "FilmSimCore", "AgentLink"],
+            swiftSettings: testSwiftSettings
+        ),
+        .testTarget(
+            name: "AgentLinkTests",
+            dependencies: ["AgentLink", "latent-mcp", "FilmSimCore"],
             swiftSettings: testSwiftSettings
         ),
         .testTarget(

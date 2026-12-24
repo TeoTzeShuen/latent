@@ -101,6 +101,24 @@ public enum PhotoFlag: String, Codable, Sendable {
     case reject
 }
 
+/// What the user or an agent wrote about a photo. Stays in the catalog.
+public struct PhotoComment: Codable, Sendable, Equatable {
+    public enum Author: String, Codable, Sendable {
+        case user, agent
+    }
+
+    public let text: String
+    public let author: Author
+
+    /// Without the blanks around the text; nil if nothing else is in it.
+    public init?(_ text: String, by author: Author) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        self.text = text
+        self.author = author
+    }
+}
+
 /// Capture details read from the photo file once, for sorting, filtering and the Info panel.
 public struct CaptureInfo: Codable, Sendable, Equatable {
     /// Camera clock time stored as if it were GMT, so day groups don't move with the Mac's time zone.
@@ -157,6 +175,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var flag: PhotoFlag?
     /// 1–5; nil = unrated.
     public var rating: Int?
+    public var comment: PhotoComment?
     /// Shared by the photos added together ("Last Import").
     public var importID: UUID?
     /// nil = not read from the file yet.
@@ -176,6 +195,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         history: EditHistory? = nil,
         flag: PhotoFlag? = nil,
         rating: Int? = nil,
+        comment: PhotoComment? = nil,
         importID: UUID? = nil,
         capture: CaptureInfo? = nil,
         previewKey: String? = nil
@@ -191,6 +211,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         self.history = history
         self.flag = flag
         self.rating = rating
+        self.comment = comment
         self.importID = importID
         self.capture = capture
         self.previewKey = previewKey
@@ -198,7 +219,7 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct LatentCatalog: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
     public static let empty = LatentCatalog()
 
     public var schemaVersion: Int
@@ -245,7 +266,7 @@ private extension KeyedDecodingContainer {
 /// A photo without the parts that can't be read. Only one without a readable ID or file is left out.
 private struct SalvagedFrame: Decodable {
     private enum Key: String, CodingKey {
-        case id, name, file, brackets, addedAt, fullWidth, fullHeight, edit, history, flag, rating, importID, capture, previewKey
+        case id, name, file, brackets, addedAt, fullWidth, fullHeight, edit, history, flag, rating, comment, importID, capture, previewKey
     }
 
     var frame: CatalogFrame?
@@ -267,6 +288,7 @@ private struct SalvagedFrame: Decodable {
             history: c.salvage(EditHistory.self, .history, &lost),
             flag: c.salvage(PhotoFlag.self, .flag, &lost),
             rating: c.salvage(Int.self, .rating, &lost),
+            comment: c.salvage(PhotoComment.self, .comment, &lost),
             importID: c.salvage(UUID.self, .importID, &lost),
             capture: c.salvage(CaptureInfo.self, .capture, &lost),
             previewKey: c.salvage(String.self, .previewKey, &lost)

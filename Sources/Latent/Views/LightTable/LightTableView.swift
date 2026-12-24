@@ -255,7 +255,7 @@ struct LightTableToolbar: ToolbarContent {
             @Bindable var library = model.library
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(DarkroomTheme.secondaryText)
-                TextField("File name", text: $library.filter.search, prompt: Text("File name"))
+                TextField("Name or comment", text: $library.filter.search, prompt: Text("Name or comment"))
                     .textFieldStyle(.plain)
                     .frame(width: 120)
             }

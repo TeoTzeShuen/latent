@@ -166,7 +166,7 @@ extension WorkSafetyTests {
         #expect(a.edit == old[0].edit && a.history == old[0].history && a.flag == .pick && a.rating == 4)
         #expect(b.edit == own.edit && b.history == own.history && b.flag == .pick && b.rating == 2)
         #expect(model.activeFrameID == nil)
-        #expect(library.message?.text == "2 photos have been added again and got earlier settings, flags or stars back")
+        #expect(library.message?.text == "2 photos have been added again and got earlier settings, flags, stars or comments back")
         try await app.wait("the thumbnail") { library.frame(again[0]).map { !model.needsPreview($0) } == true }
         // The look that came back is what the Darkroom opens with.
         library.openInDarkroom(again[0])
