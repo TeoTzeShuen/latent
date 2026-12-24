@@ -574,6 +574,14 @@ final class DarkroomViewModel {
     var showInfoOverlay: Bool = UserDefaults.standard.bool(forKey: DarkroomViewModel.showInfoOverlayKey) {
         didSet { UserDefaults.standard.set(showInfoOverlay, forKey: Self.showInfoOverlayKey) }
     }
+    static let showWhiteBorderKey = "showWhiteBorder"
+    /// White border around the photo on the Darkroom's canvas (B). Off by default. A change goes back to Fit.
+    var showWhiteBorder: Bool = UserDefaults.standard.bool(forKey: DarkroomViewModel.showWhiteBorderKey) {
+        didSet {
+            UserDefaults.standard.set(showWhiteBorder, forKey: Self.showWhiteBorderKey)
+            resetZoom()
+        }
+    }
     var showHistoryPopover: Bool = false {
         didSet { if showHistoryPopover { endCropSession(apply: true) } }
     }

@@ -92,3 +92,11 @@ private let panels = ViewportLayout.Insets(top: 60, left: 240, bottom: 110, righ
     let shader = layout.shaderTransform
     #expect(shader.zoom.isFinite && shader.pan.x.isFinite && shader.pan.y.isFinite)
 }
+
+@Test func borderWidthFollowsTheShorterSideWithinItsLimits() {
+    #expect(ViewportLayout.borderWidth(freeArea: CGSize(width: 900, height: 700)) == 35)
+    #expect(ViewportLayout.borderWidth(freeArea: CGSize(width: 610, height: 900)) == 31)  // 30.5, whole points
+    #expect(ViewportLayout.borderWidth(freeArea: CGSize(width: 200, height: 100)) == 16)
+    #expect(ViewportLayout.borderWidth(freeArea: .zero) == 16)
+    #expect(ViewportLayout.borderWidth(freeArea: CGSize(width: 5000, height: 3000)) == 60)
+}

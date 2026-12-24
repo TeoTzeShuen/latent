@@ -46,6 +46,11 @@ public struct ViewportLayout: Equatable, Sendable {
         )
     }
 
+    /// Width of the white border for the free area that the toolbar and panels leave: 5% of its shorter side, 16 to 60 points.
+    public static func borderWidth(freeArea: CGSize) -> CGFloat {
+        min(60, max(16, (0.05 * min(freeArea.width, freeArea.height)).rounded()))
+    }
+
     private static func aspectFit(_ image: CGSize, in box: CGSize) -> CGSize {
         let scale = min(box.width / max(image.width, 1), box.height / max(image.height, 1))
         return CGSize(width: max(image.width, 1) * scale, height: max(image.height, 1) * scale)

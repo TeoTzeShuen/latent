@@ -133,6 +133,8 @@ struct DarkroomToolbar: ToolbarContent {
                 Button("Zoom to Fit") { model.resetZoom() }
                 Button("100%") { model.setZoom(pixelScale: 1) }
                 Button("200%") { model.setZoom(pixelScale: 2) }
+                Divider()
+                Toggle("White Border", isOn: $model.showWhiteBorder)
             } label: {
                 if model.zoomLabel == "Fit" {
                     // An NSImage, because VoiceOver reads the image's description here and not SwiftUI's accessibility labels.

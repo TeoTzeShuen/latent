@@ -217,6 +217,101 @@ extension WorkSafetyTests {
         #expect(model.zoomLabel == "200%")
     }
 
+    // MARK: - White border
+
+    /// The setting is saved in the test runner's defaults: puts it back.
+    private func withBorderSettingRestored(_ body: () async throws -> Void) async throws {
+        let key = DarkroomViewModel.showWhiteBorderKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        try await body()
+    }
+
+    @Test func theWhiteBorderIsSavedGoesToFitAndIsNotInCropMode() async throws {
+        try await withBorderSettingRestored {
+            let app = try await launch()
+            let model = app.model
+            model.showWhiteBorder = false
+            try await app.open(try app.photo("a.tif", width: 600, height: 400))
+            for on in [true, false, true] {
+                model.transform = ViewportTransform(zoom: 3, pan: SIMD2(0.2, 0.1))
+                model.showWhiteBorder = on
+                #expect(model.transform == ViewportTransform())
+                #expect(UserDefaults.standard.bool(forKey: DarkroomViewModel.showWhiteBorderKey) == on)
+            }
+            try await app.wait("the preview") { model.displayedAfterTexture != nil && model.canCrop }
+            #expect(model.effectiveWhiteBorder)
+            model.beginCrop()
+            #expect(model.isCropping && !model.effectiveWhiteBorder)
+            model.cropCancel()
+            #expect(model.effectiveWhiteBorder)
+        }
+    }
+
+    @Test func aHundredPercentWithTheWhiteBorderIsStillOnePhotoPixelPerScreenPixel() async throws {
+        try await withBorderSettingRestored {
+            let app = try await launch()
+            let model = app.model
+            model.showWhiteBorder = true
+            try await app.open(try app.photo("a.tif", width: 3000, height: 2000))
+
+            // The canvas fills the window; 1000 x 700 of it is free of toolbar and panels.
+            let safeArea = EdgeInsets(top: 50, leading: 200, bottom: 100, trailing: 0)
+            let border = ViewportLayout.borderWidth(freeArea: CGSize(width: 1000, height: 700))
+            #expect(border == 35)
+            let insets = DarkroomRootView(model: model).canvasInsets(safeArea, border: border)
+            let view = MetalCanvasNSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 850))
+            var reported: (size: CGSize, scale: CGFloat)?
+            view.onViewportSizeChange = { reported = ($0, $1) }
+            view.batchUpdate(
+                afterTexture: nil, beforeTexture: nil, transform: ViewportTransform(), compareMode: .after, splitX: 0.5, beforeGain: 1,
+                nearestFilter: false, interactionEnabled: true, maxZoom: 20, insets: insets, borderWidth: border,
+                microscopeActive: false, microscopeCenter: .zero, microscopeFovFraction: .zero, crop: nil, editDegrees: nil
+            )
+            try await app.wait("the canvas's size") { reported != nil }
+            let (size, scale) = try #require(reported)
+            // Without margin and border.
+            #expect(size == CGSize(width: 1000 - 2 * (24 + 35), height: 700 - 2 * (24 + 35)))
+            model.viewportSize = size
+            model.viewportScale = scale
+            model.setZoom(pixelScale: 1)
+            #expect(model.zoomLabel == "100%")
+            let frame = ViewportLayout(
+                canvasSize: view.bounds.size, insets: insets, imageSize: CGSize(width: 3000, height: 2000),
+                zoom: model.transform.zoom, pan: model.transform.pan
+            ).imageFrame
+            #expect(abs(frame.width * scale - 3000) < 0.01)
+        }
+    }
+
+    @Test func bDoesNothingOutsideTheDarkroomAndTypingStaysTyping() async throws {
+        let app = try await launch()
+        let library = app.model.library
+        let window = NSWindow(
+            contentRect: NSRect(x: -20_000, y: -20_000, width: 200, height: 60), styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.identifier = NSUserInterfaceItemIdentifier("main-test")
+        defer { window.close() }
+        func swallowed() throws -> Bool {
+            LibraryKeys.handle(try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11
+            )), app.model)
+        }
+        for (tab, expected) in [(LatentTab.lightTable, true), (.export, true), (.darkroom, false)] {
+            library.setTab(tab)
+            #expect(try swallowed() == expected, "\(tab)")
+        }
+        let field = NSTextField(string: "")
+        window.contentView?.addSubview(field)
+        for tab in [LatentTab.lightTable, .export, .darkroom] {
+            library.setTab(tab)
+            window.makeFirstResponder(field)
+            #expect(try !swallowed(), "typing in \(tab)")
+        }
+    }
+
     @Test func scrollingOutToFitCentresThePhoto() throws {
         let view = MetalCanvasNSView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
         var reported: ViewportTransform?

@@ -50,6 +50,7 @@ private struct DisplayBlitUniforms {
     var uvOrigin: SIMD2<Float> = .zero
     var uvDx: SIMD2<Float> = SIMD2(1, 0)
     var uvDy: SIMD2<Float> = SIMD2(0, 1)
+    var borderWidth: Float = 0
 }
 
 /// Hardware-accelerated Display P3 / EDR `CAMetalLayer` viewport with zero-copy texture presentation,
@@ -73,6 +74,8 @@ final class MetalCanvasNSView: NSView {
     private var maxZoom: Float = 12
     /// Edges covered by the toolbar and panels; the photo is fitted into what is left.
     private var insets = ViewportLayout.Insets()
+    /// White border around the photo, in points; `insets` already leave room for it.
+    private var borderWidth: CGFloat = 0
     private var reportedClearSize: CGSize = .zero
     private var reportedScale: CGFloat = 0
 
@@ -211,6 +214,7 @@ final class MetalCanvasNSView: NSView {
         interactionEnabled: Bool,
         maxZoom: Float,
         insets: ViewportLayout.Insets,
+        borderWidth: CGFloat = 0,
         microscopeActive: Bool,
         microscopeCenter: SIMD2<Float>,
         microscopeFovFraction: SIMD2<Float>,
@@ -227,7 +231,8 @@ final class MetalCanvasNSView: NSView {
             (self.splitX != splitX) ||
             (self.beforeGain != beforeGain) ||
             (self.nearestFilter != nearestFilter) ||
-            (self.insets != insets)
+            (self.insets != insets) ||
+            (self.borderWidth != borderWidth)
 
         let splitTurnedOn = compareMode == .split && self.compareMode != .split
 
@@ -251,6 +256,7 @@ final class MetalCanvasNSView: NSView {
         self.interactionEnabled = interactionEnabled
         self.maxZoom = maxZoom
         self.insets = insets
+        self.borderWidth = borderWidth
         reportClearSize()
         self.microscopeActive = microscopeActive
         self.microscopeCenter = microscopeCenter
@@ -320,7 +326,8 @@ final class MetalCanvasNSView: NSView {
             beforeGain: beforeGain,
             compareMode: compareMode.shaderCode,
             nearestFilter: nearestFilter ? 1 : 0,
-            hasBefore: (beforeTexture != nil) ? 1 : 0
+            hasBefore: (beforeTexture != nil) ? 1 : 0,
+            borderWidth: Float(borderWidth * backingScale)
         )
         if let map = cropMapping?.textureMap {
             uniforms.uvOrigin = map.origin
@@ -581,6 +588,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
     var interactionEnabled: Bool = true
     var maxZoom: Float = 12
     var insets = ViewportLayout.Insets()
+    var borderWidth: CGFloat = 0
     var microscopeActive: Bool = false
     var microscopeCenter: SIMD2<Float> = SIMD2<Float>(0.5, 0.5)
     var microscopeFovFraction: SIMD2<Float> = SIMD2<Float>(0.01, 0.01)
@@ -622,6 +630,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             interactionEnabled: interactionEnabled,
             maxZoom: maxZoom,
             insets: insets,
+            borderWidth: borderWidth,
             microscopeActive: microscopeActive,
             microscopeCenter: microscopeCenter,
             microscopeFovFraction: microscopeFovFraction,

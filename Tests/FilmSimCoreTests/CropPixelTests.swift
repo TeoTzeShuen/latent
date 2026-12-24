@@ -201,6 +201,7 @@ private struct DisplayUniformsCopy {
     var uvOrigin: SIMD2<Float>
     var uvDx: SIMD2<Float>
     var uvDy: SIMD2<Float>
+    var borderWidth: Float
 }
 
 /// Draws `texture` through `DisplayBlit.metal` into a texture of `size`, as the canvas would. The picture fills it unless
@@ -208,7 +209,7 @@ private struct DisplayUniformsCopy {
 func blit(
     _ texture: MTLTexture, size: (width: Int, height: Int), map: (origin: SIMD2<Float>, dx: SIMD2<Float>, dy: SIMD2<Float>),
     picture: (width: Int, height: Int)? = nil, zoom: Float = 1, pan: SIMD2<Float> = .zero, nearest: Bool = false,
-    before: MTLTexture? = nil, context: MetalContext
+    before: MTLTexture? = nil, border: Float = 0, context: MetalContext
 ) throws -> [SIMD3<Float>] {
     let pso = try context.makeRenderPipeline(
         vertexFunction: "display_blit_vertex", fragmentFunction: "display_blit_fragment", colorPixelFormat: .rgba16Float
@@ -228,7 +229,7 @@ func blit(
         imageSize: SIMD2(Float((picture ?? size).width), Float((picture ?? size).height)),
         pan: pan, zoom: zoom, splitX: 0.5, beforeGain: 1, compareMode: before == nil ? 0 : 2, nearestFilter: nearest ? 1 : 0,
         hasBefore: before == nil ? 0 : 1,
-        uvOrigin: map.origin, uvDx: map.dx, uvDy: map.dy
+        uvOrigin: map.origin, uvDx: map.dx, uvDy: map.dy, borderWidth: border
     )
     enc.setRenderPipelineState(pso)
     enc.setFragmentTexture(texture, index: 0)
@@ -288,4 +289,42 @@ func blit(
     #expect(overhang[0].x > 0.4)  // top left shows the photo's middle
     let corner = overhang[h * w - 1]  // maps to (1.5, 1.5)
     #expect(corner.x < 0.02 && corner.y < 0.02)
+}
+
+@Test func theWhiteBorderSurroundsThePictureAndNothingElse() throws {
+    let context = try makeTestContext()
+    let pipeline = try FilmPipeline(context: context, addons: coreAddons)
+    let (w, h) = (100, 80)
+    // Nowhere white or as dark as the background.
+    let image = makeImage(width: w, height: h) { x, y in SIMD3(0.2 + Float(x) / 400, 0.2 + Float(y) / 400, 0.5) }
+    let display = try pipeline.copyToDisplayTexture(try pipeline.uploadInputTexture(from: image))
+    let map = FrameCrop().mapping(sourceWidth: Double(w), sourceHeight: Double(h)).textureMap
+    let white = SIMD3<Float>(1, 1, 1)
+
+    // Half size in the middle; then zoomed and panned so that only the picture's left and bottom edges are on screen.
+    for (zoom, pan, picture): (Float, SIMD2<Float>, CGRect) in [
+        (0.5, .zero, CGRect(x: 25, y: 20, width: 50, height: 40)),
+        (2, SIMD2(0.3, -0.3), CGRect(x: 10, y: -88, width: 200, height: 160)),
+    ] {
+        let plain = try blit(display, size: (w, h), map: map, zoom: zoom, pan: pan, context: context)
+        let bordered = try blit(display, size: (w, h), map: map, zoom: zoom, pan: pan, border: 8, context: context)
+        let background = try blit(display, size: (w, h), map: map, zoom: 0.1, context: context)[0]
+        var wrong = 0, wrongWithout = 0
+        for y in 0..<h {
+            for x in 0..<w {
+                let p = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5), i = y * w + x
+                let inside = picture.contains(p)
+                if inside ? plain[i] == background || plain[i] == white : plain[i] != background { wrongWithout += 1 }
+                let expected = inside ? plain[i] : picture.insetBy(dx: -8, dy: -8).contains(p) ? white : background
+                if bordered[i] != expected { wrong += 1 }
+            }
+        }
+        #expect(wrongWithout == 0, "zoom \(zoom), no border: \(wrongWithout) pixels")
+        #expect(wrong == 0, "zoom \(zoom): \(wrong) pixels")
+    }
+
+    // The split line stays on the photo.
+    let split = try blit(display, size: (w, h), map: map, zoom: 0.5, before: display, border: 8, context: context)
+    #expect(split[16 * w + 50] == white && split[64 * w + 50] == white)
+    #expect(split[40 * w + 50] != white && split[40 * w + 50].x > 0.8)  // the line itself, amber
 }

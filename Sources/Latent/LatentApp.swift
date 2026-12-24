@@ -164,6 +164,12 @@ struct ViewCommands: View {
             }
             .keyboardShortcut("h", modifiers: [.command, .shift])
 
+            Button(model.showWhiteBorder ? "Hide White Border" : "Show White Border") {
+                model.showWhiteBorder.toggle()
+            }
+            .keyboardShortcut("b", modifiers: [])
+            .disabled(model.library.tab != .darkroom || model.isCropping)
+
             Button(model.showFilmStrip ? "Hide Film Strip" : "Show Film Strip") {
                 model.showFilmStrip.toggle()
             }

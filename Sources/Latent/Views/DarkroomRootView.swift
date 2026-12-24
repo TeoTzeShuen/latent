@@ -183,7 +183,9 @@ struct DarkroomRootView: View {
     private var canvas: some View {
         GeometryReader { geo in
             let session = model.cropSession
-            let insets = canvasInsets(geo.safeAreaInsets, cropping: session != nil)
+            // `geo` is the free area: what the toolbar and panels leave.
+            let border = model.effectiveWhiteBorder ? ViewportLayout.borderWidth(freeArea: geo.size) : 0
+            let insets = canvasInsets(geo.safeAreaInsets, cropping: session != nil, border: border)
             let held = model.heldCanvas
             let transform = held?.transform ?? model.transform
             MetalViewportRepresentable(
@@ -199,6 +201,7 @@ struct DarkroomRootView: View {
                 interactionEnabled: session == nil && held == nil,
                 maxZoom: model.maxZoom,
                 insets: insets,
+                borderWidth: border,
                 microscopeActive: model.effectiveMicroscope,
                 microscopeCenter: model.microscopeCenter,
                 microscopeFovFraction: model.microscopeFovFraction,
@@ -216,7 +219,7 @@ struct DarkroomRootView: View {
             )
             .ignoresSafeArea()
             if let preview = model.loadingPreview {
-                loadingPicture(preview, in: geo, insets: insets)
+                loadingPicture(preview, in: geo, insets: insets, border: border)
             }
             if let session {
                 CropOverlayRepresentable(
@@ -230,7 +233,7 @@ struct DarkroomRootView: View {
     }
 
     /// The saved preview where the photo will be. The canvas below is empty meanwhile.
-    private func loadingPicture(_ image: CGImage, in geo: GeometryProxy, insets: ViewportLayout.Insets) -> some View {
+    private func loadingPicture(_ image: CGImage, in geo: GeometryProxy, insets: ViewportLayout.Insets, border: CGFloat) -> some View {
         let covered = geo.safeAreaInsets
         let frame = ViewportLayout(
             canvasSize: CGSize(
@@ -243,15 +246,17 @@ struct DarkroomRootView: View {
             .resizable()
             .interpolation(.high)
             .frame(width: frame.width, height: frame.height)
+            .padding(border)
+            .background(border > 0 ? Color.white : .clear)
             .position(x: frame.midX, y: frame.midY)
             .ignoresSafeArea()
             .allowsHitTesting(false)
     }
 
-    /// Covered edges plus a small margin, so the fitted photo doesn't touch the panels. Crop mode keeps more room for the handles
-    /// and for the capsule at the bottom.
-    private func canvasInsets(_ safeArea: EdgeInsets, cropping: Bool = false) -> ViewportLayout.Insets {
-        let margin: CGFloat = cropping ? 36 : 8
+    /// Covered edges plus a small margin, so the fitted photo doesn't touch the panels. A white border takes its width and a wider
+    /// margin. Crop mode keeps more room for the handles and for the capsule at the bottom.
+    func canvasInsets(_ safeArea: EdgeInsets, cropping: Bool = false, border: CGFloat = 0) -> ViewportLayout.Insets {
+        let margin: CGFloat = cropping ? 36 : border > 0 ? 24 + border : 8
         if cropping {
             return ViewportLayout.Insets(
                 top: safeArea.top + margin, left: safeArea.leading + margin,

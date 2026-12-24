@@ -110,8 +110,8 @@ enum LibraryKeys {
         case " " where onTable: return { library.toggleLoupe() }
         case "\\" where onTable: return { if library.isLoupeOpen { library.showsBefore.toggle() } }
         case "z" where onTable && library.isLoupeOpen: return { library.isZoomed.toggle() }
-        // The microscope's key: nothing to look at in the grid.
-        case "m" where onTable: return {}
+        // The microscope's and the white border's keys: they are the Darkroom's.
+        case "m" where onTable, "b" where onTable: return {}
         default: return onTable ? specialAction(event.keyCode, library) : nil
         }
     }
@@ -121,7 +121,7 @@ enum LibraryKeys {
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "g": return { library.switchTab(to: .lightTable) }
         case "d": return { library.switchTab(to: .darkroom) }
-        case let key? where key.count == 1 && "pxu012345rm\\z".contains(key): return {}
+        case let key? where key.count == 1 && "pxu012345rmb\\z".contains(key): return {}
         // delete. Space and return belong to the control that has the keyboard focus.
         default: return [51, 117].contains(event.keyCode) ? {} : nil
         }

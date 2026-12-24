@@ -94,7 +94,7 @@ Latent has three tabs.
 
 The **Light Table** (`G`) is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, add a comment, look closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
 
-The **Darkroom** (`D`) edits one photo. `R` crops and tilts it (ratios, 90° turns, or drag a line along the horizon to level it). The film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed. `⇧⌘E` exports the open photo.
+The **Darkroom** (`D`) edits one photo. `R` crops and tilts it (ratios, 90° turns, or drag a line along the horizon to level it). The film is developed on the whole frame first, so the look and the grain don't change with the crop, and the crop can always be changed or removed. `B` puts a white border around the photo, to judge it against white as on paper; it is not part of the edit or the export. `⇧⌘E` exports the open photo.
 
 The **Export** tab (`⇧⌘E` on the Light Table) develops all selected photos at full resolution and saves them to a folder. It can save two versions of each at once, such as a TIFF and a small JPEG. You can keep editing meanwhile: **Develop** goes first, and later edits don't change the running export. Existing files are only replaced if you say so, and photos that failed are listed with the reason and can be tried again.
 

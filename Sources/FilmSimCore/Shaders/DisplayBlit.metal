@@ -21,6 +21,7 @@ struct DisplayUniforms {
     float2 uvOrigin;
     float2 uvDx;
     float2 uvDy;
+    float borderWidth;   // white border around the picture, in screen pixels; 0 = none
 };
 
 vertex DisplayVertexOut display_blit_vertex(uint vid [[vertex_id]]) {
@@ -112,7 +113,9 @@ fragment float4 display_blit_fragment(
     float2 imgUV = centered + 0.5f - u.pan;
 
     if (imgUV.x < 0.0f || imgUV.x > 1.0f || imgUV.y < 0.0f || imgUV.y > 1.0f) {
-        return bg;
+        // How far outside the picture, in screen pixels.
+        float2 past = max(-imgUV, imgUV - 1.0f) * shownScale * float2(vpW, vpH);
+        return max(past.x, past.y) <= u.borderWidth ? float4(1.0f) : bg;
     }
 
     // Picture position to texture position. Positions the mapping puts outside the texture (the crop box can overhang

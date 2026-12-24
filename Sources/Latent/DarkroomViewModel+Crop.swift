@@ -18,6 +18,7 @@ extension DarkroomViewModel {
 
     var effectiveShowFilmStrip: Bool { showFilmStrip && !isCropping }
     var effectiveShowHistogram: Bool { showHistogram && !isCropping }
+    var effectiveWhiteBorder: Bool { showWhiteBorder && !isCropping }
     var effectiveMicroscope: Bool { microscopeEnabled && !isCropping }
     var effectiveCompareMode: CompareMode { isCropping ? .after : compareMode }
     /// The inspector is open in crop mode (it holds the crop controls), and closes again afterwards.
