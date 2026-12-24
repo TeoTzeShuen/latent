@@ -5,7 +5,7 @@ import Synchronization
 /// Serves the stateless revision (2026-07-28: `server/discover`, the version in each request's `_meta`) and the ones with an
 /// `initialize` handshake before it. Tool calls run one after another; everything else is answered at once, also during a call.
 public final class MCPServer: Sendable {
-    public static let version = "0.3.0"
+    public static let version = "1.0.0-rc.1"
     public static let statelessVersion = "2026-07-28"
     public static let handshakeVersions = ["2025-11-25", "2025-06-18", "2025-03-26"]
     public static let supportedVersions = [statelessVersion] + handshakeVersions

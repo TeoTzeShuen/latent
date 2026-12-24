@@ -77,7 +77,17 @@ python3 scripts/generate_packs.py --list
 
 > **Trademark Disclaimer:** Film, paper, and manufacturer names used in optional add-on packs are trademarks of their respective owners and are used solely for nominative identification of simulated photographic materials. Latent is not affiliated with or endorsed by any manufacturer.
 
-## Prerequisites
+## Install
+
+Latent needs macOS 26 or later on Apple Silicon (M1 or later), and nothing else.
+
+1. Download the zip from [Releases](https://github.com/TeoTzeShuen/latent/releases), unpack it and move **Latent** to Applications.
+2. Open it. macOS blocks it the first time, because the app isn't notarized by Apple.
+3. Go to **System Settings > Privacy & Security**, scroll down to the message about Latent and click **Open Anyway**.
+
+You can also build it yourself, as described below.
+
+## Building from Source
 
 - macOS 26+ on Apple Silicon (M1 or later)
 - Swift 6.2+ (Xcode Command Line Tools — **full Xcode is not required**; Metal shaders compile at runtime via `MTLCompilerService` and cache with `MTLBinaryArchive`)
@@ -86,7 +96,7 @@ python3 scripts/generate_packs.py --list
   brew install libraw pkg-config
   ```
 
-  The packaged app also uses Homebrew's `libraw` and `little-cms2` (installed with `libraw`). It won't start on a Mac without them, and has to be packaged again after an upgrade that changes the library version.
+  They are only needed for building and for `filmsim-cli`. `bundle-app.sh` downloads Homebrew's macOS 26 builds of LibRaw and the libraries it needs, and puts them into the app. It stops if your installed `libraw` is another version than the one it bundles.
 
 ## The App
 
@@ -119,7 +129,7 @@ git clone https://github.com/TeoTzeShuen/latent.git && cd latent
 swift test
 
 # Build & package the native macOS app (zero Xcode required)
-./scripts/bundle-app.sh            # add --install to also copy it to /Applications
+./scripts/bundle-app.sh            # add --install to also copy it to /Applications, --zip for a release zip
 open dist/Latent.app
 
 # Inspect Metal GPU capabilities & installed stocks/papers/LUTs
@@ -167,3 +177,5 @@ E-6 reversal stocks (such as `ektachrome_e100` in the Kodak Starter Pack) render
 ## Licence and Data Sources
 
 Latent is under the [MIT License](LICENSE). Liminal 640T and most of the Kodak Starter Pack are derived from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) (MIT License, Copyright (c) 2026 Jan Lohse), whose licence text is in [LICENSE-spectral_film_lut.txt](Sources/FilmSimCore/Profiles/LICENSE-spectral_film_lut.txt) and in each pack. The lamp spectra match those in [`colour-science`](https://github.com/colour-science/colour) ([BSD licence](Sources/FilmSimCore/Profiles/LICENSE-colour-science.txt)). What comes from where: [built-in data](Sources/FilmSimCore/Profiles/ATTRIBUTION.md), [Kodak Starter Pack](Packs/KodakStarterPack/ATTRIBUTION.md).
+
+The app contains [LibRaw](https://www.libraw.org) (used under the LGPL 2.1), [Little CMS](https://www.littlecms.com) (MIT), [libjpeg-turbo](https://libjpeg-turbo.org) (IJG, BSD and zlib licences) and LLVM's OpenMP runtime (Apache 2.0 with LLVM exceptions). Their licence texts are in `Latent.app/Contents/Resources/Licenses`. This software is based in part on the work of the Independent JPEG Group.
