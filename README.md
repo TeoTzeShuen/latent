@@ -18,7 +18,7 @@ Instead of LUT filters or baked grain overlays, the engine models physical photo
 1. **Macro Optical & Chemical Passes** (`rgba16Float` textures) — Linear scene-referred RAW decoding (`LibRaw`), 81-band spectral upsampling (`380–780 nm`), emulsion MTF turbidity, 2D Fresnel/total-internal-reflection halation (including remjet-removed cinema stocks), monotone PCHIP H&D curves with reciprocity failure and push/pull development, DIR couplers with Eberhard edge effects, and Beer–Lambert dye transmittance (`scanner` with Status M / APD / ADX16 responses, optical print papers, E-6 slide projection, `.cube` 3D LUTs, or uninverted `negative`).
 2. **Micro Silver-Halide Crystal Fields** (zero persistent crystal DRAM) — Deterministic hash-seeded multi-sublayer crystals evaluated on-the-fly in GPU registers and threadgroup SRAM, powering full-res crystal development, a live 2D Grain Microscope, and a real-time 3D Emulsion Cutaway window.
 
-See [METHODOLOGY.md](METHODOLOGY.md) for the full optical, chemical, and microscopic film and scanning methodology behind each stage, and [LIMITATIONS.md](LIMITATIONS.md) for an honest breakdown of physical approximations and differences versus shooting real film.
+See [METHODOLOGY.md](METHODOLOGY.md) for the full optical, chemical, and microscopic film and scanning methodology behind each stage, and [LIMITATIONS.md](LIMITATIONS.md) for a breakdown of physical approximations and differences versus shooting real film.
 
 ## Examples
 
@@ -33,7 +33,7 @@ One Portra 400 negative read out three ways: a neutral densitometric scan, an op
 ![Scanner vs Vision 2383 vs RA-4 Endura](docs/images/spread_print.jpg)
 
 ### Grain
-Grain is built from simulated silver-halide crystals, not an overlay. The app's Develop and export simulate every crystal, as does `--grain-mode crystal`; the CLI's default, `fast`, draws from the same crystal statistics instead. The Grain Microscope shows the same crystal field down to sub-micron scale: dye clouds in colour stocks, metallic silver grains in black and white.
+Grain is built from simulated silver-halide crystals. The app's Develop and export simulate every crystal, as does `--grain-mode crystal`; the CLI's default, `fast`, draws from the same crystal statistics instead. The Grain Microscope shows the same crystal field down to sub-micron scale: dye clouds in colour stocks, metallic silver grains in black and white.
 
 ![Crystal grain at full frame, 100% crop, and under the Grain Microscope](docs/images/spread_grain.jpg)
 
@@ -88,7 +88,7 @@ python3 scripts/generate_packs.py --list
 
 ## The App
 
-Latent has three tabs. Your original photos are never moved or changed.
+Latent has three tabs.
 
 The **Light Table** (`G`) is a grid for choosing photos: add files or folders, flag (`P`/`X`) and rate (`1`–`5`) them, look closer with `Space`, sort them into rolls, and apply a film to the whole selection at once. Flags and stars can be read from Lightroom Classic catalogs when you add photos.
 
@@ -96,7 +96,7 @@ The **Darkroom** (`D`) edits one photo. `R` crops and tilts it (ratios, 90° tur
 
 The **Export** tab (`⇧⌘E` on the Light Table) develops all selected photos at full resolution and saves them to a folder. It can save two versions of each at once, such as a TIFF and a small JPEG. You can keep editing meanwhile: **Develop** goes first, and later edits don't change the running export. Existing files are only replaced if you say so, and photos that failed are listed with the reason and can be tried again.
 
-Both ways of exporting write TIFF (16-bit or 32-bit float), 16-bit PNG or JPEG, at full size or scaled down to a long edge, in Display P3 or sRGB. Capture details are kept, the GPS location only on request.
+Both ways of exporting write TIFF (16-bit or 32-bit float), 16-bit PNG or JPEG, at full size or scaled down to a long edge, in Display P3 or sRGB. Capture details are kept, the GPS location only on request. Latent doesn't touch your original files.
 
 ## Quick Start
 
