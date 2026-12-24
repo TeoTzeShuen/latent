@@ -8,6 +8,7 @@ struct ExportTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             ExportHeadline(model: model)
+            SelectionNote(model: model)
             NoFilmBanner(tab: model.exportTab)
             ExportList(model: model)
         }
@@ -87,6 +88,29 @@ private struct ExportHeadline: View {
             }
         }
         .controlSize(.small)
+    }
+}
+
+/// Where the photos below come from, until the batch's headline takes its place. An empty list has its own text and buttons.
+private struct SelectionNote: View {
+    let model: DarkroomViewModel
+
+    var body: some View {
+        if model.batch == nil, !model.library.selection.isEmpty {
+            HStack(spacing: 8) {
+                Text("Exports the photos selected on the Light Table, with their Darkroom edits.")
+                    .foregroundStyle(DarkroomTheme.secondaryText)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Change Selection") { model.library.switchTab(to: .lightTable) }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Go to the Light Table to choose other photos (G)")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            Divider()
+        }
     }
 }
 

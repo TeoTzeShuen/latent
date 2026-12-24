@@ -42,6 +42,7 @@ correct files, with a clear list of anything that failed.
 ```
 
 - **Before the start** the list follows the Light Table's selection, in its order. Size is the size after crop, before scaling.
+  A line above it says so, with a Change Selection button that goes to the Light Table (added 2026-12-24). The batch's headline replaces it.
 - **Nothing selected:** an empty tab with "Use All 48 Photos in Picks" (the open list's name and count).
 - **While running** the list is the locked batch, whatever is selected meanwhile. Settings are disabled and the button becomes Cancel.
   Above the list: "12 of 48 · about 6 min left" (from the third photo on).
