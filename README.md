@@ -55,11 +55,13 @@ Latent ships with **1 built-in film stock**, `liminal_640t`: an invented tungste
 ### Installing Packs
 
 - **Drag & drop** an entire pack folder (such as [Packs/KodakStarterPack](Packs/KodakStarterPack)) or individual `.latentstock` / `.latentpaper` / `.cube` / `.latentrecipe` files directly onto the **Latent** window, or
-- Use **File → Import Add-on (Stock / Paper / LUT / Recipe)…** (`⇧⌘I`), or
-- Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and choose **Reload Add-ons** from the toolbar's **…** menu.
+- Use **Stock → Import Add-on (Stock / Paper / LUT / Recipe)…** (`⇧⌘I`), or
+- Drop files directly into `~/Library/Application Support/Latent/Addons/` (`Stocks/`, `Papers/`, `LUTs/`, `Recipes/`) and choose **Reload Add-ons** from the **Stock** menu or the toolbar's **…** menu.
 - Right-click any stock in the film strip below the photo and choose **Export as `.latentstock` Template…** to create your own custom stock.
 
 Importing a stock, paper or recipe again replaces the installed one with the same `id`. A different LUT whose file name is taken is kept next to the first one, as `name_2`.
+
+**Stock → Manage Stocks…** opens a small window where you turn films off that you don't use: they leave the film strip and the film menu, but their files stay, and photos that use them look and export as before. It is also where you choose the default film, the one photos without a film get.
 
 ### Generating Additional MIT Packs
 

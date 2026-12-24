@@ -14,7 +14,7 @@ Optional add-on pack containing 4 classic film stocks and 2 optical print papers
 ## How to Install
 
 - **Drag & drop** this entire `KodakStarterPack` folder (or individual `.latentstock` / `.latentpaper` files) directly onto the **Latent** window, or
-- Use **File → Import Add-on…** (`⇧⌘I`) in Latent, or
+- Use **Stock → Import Add-on…** (`⇧⌘I`) in Latent, or
 - Copy the contents of `Stocks/` into `~/Library/Application Support/Latent/Addons/Stocks/` and the contents of `Papers/` into `~/Library/Application Support/Latent/Addons/Papers/`, then choose **Reload Add-ons** from the **…** menu in the Darkroom toolbar.
 
 ## Data and Licence

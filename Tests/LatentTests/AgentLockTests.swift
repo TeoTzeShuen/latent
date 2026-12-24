@@ -151,6 +151,7 @@ extension WorkSafetyTests {
                 ("Find", NSHostingMenu(rootView: FindCommands(model: model))),
                 ("Photo", NSHostingMenu(rootView: PhotoCommands(model: model))),
                 ("Darkroom", NSHostingMenu(rootView: DarkroomCommands(model: model))),
+                ("Stock", NSHostingMenu(rootView: StockCommands(model: model))),
             ]
             return views.map { ($0.0, items($0.1)) }
         }

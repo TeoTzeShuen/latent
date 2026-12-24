@@ -24,8 +24,19 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         applyIconIfUnbundled()
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil)
         NSApp.activate(ignoringOtherApps: true)
         drainPendingOpenURLs()
+    }
+
+    /// The Stock window goes with the main one, which is then the last window as ever. Not at once: when a file is opened from the
+    /// Finder, SwiftUI closes the main window and shows it again right away.
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.identifier?.rawValue.hasPrefix("main") == true else { return }
+        Task {
+            if window.isVisible { return }
+            for stockWindow in NSApp.windows where stockWindow.isStockWindow { stockWindow.close() }
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -62,6 +73,7 @@ final class LatentAppDelegate: NSObject, NSApplicationDelegate {
 struct LatentApp: App {
     @NSApplicationDelegateAdaptor(LatentAppDelegate.self) private var appDelegate
     private let model = DarkroomViewModel()
+    private let stockWindow = StockWindowState()
 
     var body: some Scene {
         // Single main window: Finder "Open With" of several files must not spawn a window per file
@@ -90,7 +102,22 @@ struct LatentApp: App {
             CommandGroup(after: .pasteboard) { FindCommands(model: model) }
             CommandMenu("Photo") { PhotoCommands(model: model) }
             CommandMenu("Darkroom") { DarkroomCommands(model: model) }
+            CommandMenu("Stock") { StockCommands(model: model) }
         }
+
+        Window("Stocks", id: StockWindowView.windowID) {
+            StockWindowView(model: model, state: stockWindow)
+                .preferredColorScheme(.dark)
+        }
+        .defaultSize(width: 440, height: 690)
+        .windowToolbarStyle(.unified)
+        .windowResizability(.contentMinSize)
+        // Next to a full-screen main window, not in a space of its own.
+        .windowManagerRole(.associated)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        // The Stock menu opens it, not the Window menu as well.
+        .commandsRemoved()
 
         Settings {
             LatentSettingsView(model: model)
@@ -171,23 +198,10 @@ struct FileCommands: View {
 
             Divider()
 
-            Button("Import Add-on (Stock / Paper / LUT / Recipe)…") {
-                model.presentImportAddonPanel()
-            }
-            .keyboardShortcut("i", modifiers: [.command, .shift])
-
             Button("Save Darkroom Recipe…") {
                 model.presentSaveRecipePanel()
             }
             .keyboardShortcut("s", modifiers: [.command, .option])
-
-            Button("Open Add-ons Folder") {
-                model.openAddonsFolder()
-            }
-
-            Button("Reload Add-ons") {
-                model.reloadAddons()
-            }
 
             Divider()
 
@@ -350,6 +364,37 @@ struct DarkroomCommands: View {
             }
             .keyboardShortcut("2", modifiers: .command)
             .disabled(noCanvas)
+        }
+        .disabled(model.isLocked)
+    }
+}
+
+struct StockCommands: View {
+    let model: DarkroomViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Group {
+            Button("Manage Stocks…") {
+                // Here, not where it was last: that may be another space than a full-screen main window's.
+                for window in NSApp.windows where window.isStockWindow { window.collectionBehavior.insert(.moveToActiveSpace) }
+                openWindow(id: StockWindowView.windowID)
+            }
+
+            Divider()
+
+            Button("Import Add-on (Stock / Paper / LUT / Recipe)…") {
+                model.presentImportAddonPanel()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+
+            Button("Open Add-ons Folder") {
+                model.openAddonsFolder()
+            }
+
+            Button("Reload Add-ons") {
+                model.reloadAddons()
+            }
         }
         .disabled(model.isLocked)
     }

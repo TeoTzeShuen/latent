@@ -3,6 +3,9 @@ import SwiftUI
 /// The Settings scene (Cmd-,). Reads and writes the model directly: no `@State` / `@AppStorage`, so it also builds
 /// with a Command Line Tools-only toolchain.
 struct LatentSettingsView: View {
+    /// The Stock window says the same.
+    static let lockedText = "An agent is using Latent, so settings can’t be changed until it has finished."
+
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
@@ -69,7 +72,7 @@ struct LatentSettingsView: View {
         // Outside the disabled form, so that it isn't dimmed.
         .safeAreaInset(edge: .top, spacing: 0) {
             if model.isLocked {
-                Text("An agent is using Latent, so settings can’t be changed until it has finished.")
+                Text(Self.lockedText)
                     .font(.callout)
                     .foregroundStyle(DarkroomTheme.amber)
                     .fixedSize(horizontal: false, vertical: true)

@@ -13,16 +13,17 @@ enum LibraryKeys {
         }
     }
 
-    /// ⌘F: puts the cursor in the search, the only text field in the Light Table's toolbar. SwiftUI's `@FocusState`
+    /// ⌘F: puts the cursor in the search, the only text field in the Light Table's or the Stock window's toolbar. SwiftUI's `@FocusState`
     /// doesn't reach a field in a toolbar.
     static func focusSearch(in window: NSWindow? = NSApp.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }) {
-        func editable(in view: NSView) -> NSTextField? {
-            if let field = view as? NSTextField, field.isEditable { return field }
-            return view.subviews.lazy.compactMap(editable).first
-        }
         guard let window, let items = window.toolbar?.items,
-              let field = items.lazy.compactMap({ $0.view.flatMap(editable) }).first, field.window === window else { return }
+              let field = items.lazy.compactMap({ $0.view.flatMap(editableField) }).first, field.window === window else { return }
         window.makeFirstResponder(field)
+    }
+
+    private static func editableField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.isEditable { return field }
+        return view.subviews.lazy.compactMap(editableField).first
     }
 
     /// ⌘Z (⇧⌘Z) while text is being typed, in any window, belongs to the typing: the Edit menu's Undo is about photos.
@@ -51,6 +52,7 @@ enum LibraryKeys {
             return false
         }
         if undoTyping(event) { return true }
+        if let window = event.window, window.isStockWindow { return keepsFromMenu(event, in: window) }
         guard let window = event.window, window.identifier?.rawValue.hasPrefix("main") == true,
               window.attachedSheet == nil, NSApp.modalWindow == nil,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
@@ -70,6 +72,22 @@ enum LibraryKeys {
         // Held down, a key acts once: X would reject one photo after another. Only the arrow keys go on.
         if !event.isARepeat || arrows.contains(event.keyCode) { action() }
         return true
+    }
+
+    /// In the Stock window, outside its search field: the menu's Undo and its commands without ⌘ are about photos in the window behind,
+    /// so nothing gets these keys. ⌘F goes to its own search.
+    static func keepsFromMenu(_ event: NSEvent, in window: NSWindow) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if key == "f", modifiers == .command {
+            focusSearch(in: window)
+            return true
+        }
+        if window.firstResponder is NSText { return false }
+        if key == "z", modifiers.subtracting(.shift) == .command { return true }
+        // Space, Return, Tab, Escape and the arrows (from F700 on) are the list's.
+        let forTheList = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        return modifiers.subtracting(.shift).isEmpty && key.unicodeScalars.allSatisfy { !forTheList.contains($0) && $0.value < 0xF700 }
     }
 
     /// left, right, down, up

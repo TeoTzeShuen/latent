@@ -139,9 +139,12 @@ extension AgentAccess {
 
     // MARK: - Films
 
+    /// What an agent can choose from: not the films that are off, even if the strip shows one because it is in use.
+    var films: [FilmStripItem] { model.stripItems(for: model.enabledStocks) }
+
     /// Films and recipes under the IDs the agent knows them by.
     func film(_ id: String) throws -> FilmStripItem {
-        guard let item = model.filmStripItems.first(where: { $0.id == id }) else {
+        guard let item = films.first(where: { $0.id == id }) else {
             throw AgentProblem("no film or recipe has the id “\(id)”; take ids from list_films")
         }
         if case let .recipe(recipe, _) = item.kind, let missing = model.missingAddonDescriptions(for: recipe).first {

@@ -550,6 +550,7 @@ final class DarkroomViewModel {
     let thumbnails: ThumbnailStore
     let library = LibraryModel()
     let agent: AgentAccess
+    let stockSettings: StockSettings
     /// An agent is at work: until its session ends, nothing else may change photos, the catalog, add-ons or settings.
     var isLocked: Bool { agent.session != nil }
     let loupeStore = LoupeStore()
@@ -812,6 +813,8 @@ final class DarkroomViewModel {
     /// and the photo's edit keeps these until the user chooses another.
     private var missingStockID: String?
     private var missingReadout: ReadoutMode?
+    /// The film the open photo had when it was opened, even if it isn't installed.
+    private(set) var openedStockID: String?
     let catalogStore = CatalogStore(directory: CatalogStore.defaultDirectory())
     let gridSources = GridSourceStore(directory: DarkroomViewModel.gridSourceDirectory())
     /// Encodes and writes the catalog off the main thread, one save at a time.
@@ -870,12 +873,13 @@ final class DarkroomViewModel {
     init(exportTabDefaults: UserDefaults = .standard) {
         exportTab = ExportTabModel(defaults: exportTabDefaults)
         agent = AgentAccess(defaults: exportTabDefaults)
+        stockSettings = StockSettings(defaults: exportTabDefaults)
         thumbnails = ThumbnailStore(store: catalogStore)
         library.model = self
         exportTab.model = self
         agent.model = self
         reloadAddons(triggerRender: false)
-        if let initial = stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first {
+        if let initial = stocks.first(where: { $0.id == defaultStockID }) {
             self.stockID = initial.id
             self.manualKelvin = initial.balancedKelvin
         }
@@ -1300,12 +1304,20 @@ final class DarkroomViewModel {
 
     /// Reproduces the parameter values of a fresh launch (see `init` and the property initial values).
     func defaultFrameEdit() -> CatalogFrameEdit {
-        let stockID = (stocks.first(where: { $0.id == "liminal_640t" }) ?? stocks.first)?.id ?? "liminal_640t"
-        return CatalogFrameEdit(
-            settings: DarkroomRecipe(id: "frame-edit", name: "Frame Edit", stockID: stockID, seed: 42),
+        CatalogFrameEdit(
+            settings: DarkroomRecipe(id: "frame-edit", name: "Frame Edit", stockID: defaultStockID, seed: 42),
             decodeMode: .cameraWB,
             highlightMode: .reconstruct
         )
+    }
+
+    /// The default film is another one now. The open photo gets it if it has no edit, and still has none afterwards.
+    func followDefaultStock() {
+        guard activeFrame?.edit == nil, stockID != defaultStockID else { return }
+        suppressEditCapture = true
+        stockID = defaultStockID
+        suppressEditCapture = false
+        openedStockID = stockID
     }
 
     private func applyFrameEdit(_ edit: CatalogFrameEdit) {
@@ -1354,6 +1366,8 @@ final class DarkroomViewModel {
         // Photos whose film was missing show fallback thumbnails until it is installed.
         startLibrarySweep()
         self.addonWarnings = AddonLibrary.shared.loadWarnings
+        // The default film was removed, or is back.
+        followDefaultStock()
 
         let missingBefore = missingAddonCount
         suppressParameterRender = true
@@ -1457,6 +1471,8 @@ final class DarkroomViewModel {
                     lastSingleDescription = "Stock '\(profile.name)'"
                     stockToSelect = profile.id
                     if stockID == profile.id { replacesOpenLook = true }
+                    // Off from before it was removed.
+                    if case .added = outcome { setStock(profile.id, enabled: true) }
                 case let .paper(profile, _):
                     paperCount += 1
                     lastSingleDescription = "Paper '\(profile.name)'"
@@ -1992,7 +2008,9 @@ final class DarkroomViewModel {
         }
         // The outgoing frame's edit is already current (captured on every change); swap in the incoming one
         // before the load starts, which reads decodeMode / highlightMode / the render options.
-        applyFrameEdit(frames[idx].edit ?? defaultFrameEdit())
+        let edit = frames[idx].edit ?? defaultFrameEdit()
+        applyFrameEdit(edit)
+        openedStockID = edit.settings.stockID
         restoredActiveFrameID = nil
         activeFrameID = frameID
         scheduleCatalogSave()
@@ -2787,9 +2805,15 @@ final class DarkroomViewModel {
     private var visibleStripItems: [LatentTab: Set<String>] = [:]
     private var stripRenderTask: Task<Void, Never>?
 
-    /// Stocks grouped by kind (load order within a group), then recipes.
+    /// The films that are on or in use, then recipes.
     var filmStripItems: [FilmStripItem] {
-        let stockItems = loadedStocks.map { item in
+        let inUse = stockIDsInUse
+        return stripItems(for: loadedStocks.filter { isStockEnabled($0.profile.id) || inUse.contains($0.profile.id) })
+    }
+
+    /// Stocks grouped by kind (load order within a group), then recipes.
+    func stripItems(for stocks: [LoadedStock]) -> [FilmStripItem] {
+        let stockItems = stocks.map { item in
             FilmStripItem(
                 id: "stock:\(item.profile.id)",
                 title: item.profile.name,

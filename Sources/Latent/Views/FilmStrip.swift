@@ -245,7 +245,7 @@ struct FilmStripView: View {
     }
 
     @ViewBuilder
-    private func contextMenu(for item: FilmStripItem) -> some View {
+    func contextMenu(for item: FilmStripItem) -> some View {
         switch item.kind {
         case let .stock(id, fileURL):
             Button("Export as .latentstock Template…") {
@@ -255,9 +255,6 @@ struct FilmStripView: View {
                 Divider()
                 Button("Reveal in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                }
-                Button("Remove User Stock", role: .destructive) {
-                    model.removeUserAddon(at: fileURL)
                 }
             }
         case let .recipe(_, fileURL):

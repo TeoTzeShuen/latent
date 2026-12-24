@@ -162,7 +162,7 @@ extension AgentAccess {
     func listFilms(_ input: AgentArguments) throws -> AgentAnswer {
         try input.allow()
         activity = "Reading the list"
-        let lines = model.filmStripItems.map { item -> String in
+        let lines = films.map { item -> String in
             var type: String
             var stockID: String
             var description: String?

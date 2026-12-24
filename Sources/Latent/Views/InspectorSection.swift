@@ -140,6 +140,99 @@ enum StockGroup: Int, CaseIterable, Comparable, Sendable {
 enum InspectorStyle {
     static let labelFont = Font.system(size: 11.5)
     static let valueFont = Font.system(size: 11.5).monospacedDigit()
+    static let titleFont = Font.system(size: 12.5, weight: .semibold)
+    static let cardShape = RoundedRectangle(cornerRadius: 14)
+    /// A plain fill: the inspector itself is glass, and glass should not sit on glass. Darkening rather than
+    /// lightening keeps small text readable when a bright photo shows through.
+    static let cardFill = Color.black.opacity(0.22)
+}
+
+extension View {
+    /// The inspector's dark rounded card around this view.
+    func inspectorCard() -> some View {
+        padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(InspectorStyle.cardFill, in: InspectorStyle.cardShape)
+    }
+
+    /// A small coloured box behind a word: a film's group, "Slow".
+    func inspectorTag(_ color: Color) -> some View {
+        font(.system(size: 9.5, weight: .bold))
+            .foregroundStyle(.black.opacity(0.85))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color, in: RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+/// The inspector's small amber switch, without its label.
+struct InspectorSwitch: View {
+    let label: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle("", isOn: $isOn)
+            .toggleStyle(.switch)
+            .tint(DarkroomTheme.amber)
+            .controlSize(.mini)
+            .labelsHidden()
+            .accessibilityLabel(label)
+    }
+}
+
+/// The menu button with a film's name, and films by group in the menu.
+struct FilmMenu<Mark: View>: View {
+    let films: [LoadedStock]
+    /// The chosen one, ticked if the menu has it; nil if it isn't installed.
+    let film: FilmStockProfile?
+    let name: String
+    /// What it is for.
+    let title: String
+    let choose: (String) -> Void
+    @ViewBuilder let mark: (StockGroup) -> Mark
+
+    var body: some View {
+        Menu {
+            ForEach(StockGroup.allCases, id: \.self) { group in
+                let items = films.filter { StockGroup($0.profile) == group }
+                if !items.isEmpty {
+                    Section(group.title) {
+                        ForEach(items, id: \.profile.id) { item in
+                            Toggle(isOn: Binding(get: { item.profile.id == film?.id }, set: { if $0 { choose(item.profile.id) } })) {
+                                Text(item.source.isUser ? "\(item.profile.name) ★" : item.profile.name)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if let film { mark(StockGroup(film)) }
+                Text(name)
+                    .font(InspectorStyle.titleFont)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let film {
+                    Text("ISO \(film.iso)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(DarkroomTheme.secondaryText)
+                        .fixedSize()
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DarkroomTheme.secondaryText)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel("\(title): \(name)")
+    }
 }
 
 /// A section card: header (title, ↺ reset, optional switch, collapse chevron) and its rows.
@@ -162,17 +255,13 @@ struct InspectorSectionCard<Content: View>: View {
                 }
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        // A plain fill: the inspector itself is glass, and glass should not sit on glass. Darkening rather than
-        // lightening keeps small text readable when a bright photo shows through.
-        .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 14))
+        .inspectorCard()
     }
 
     private var header: some View {
         HStack(spacing: 9) {
             Text(section.title)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(InspectorStyle.titleFont)
             Spacer(minLength: 4)
             if section.isResettable {
                 Button {
@@ -191,14 +280,7 @@ struct InspectorSectionCard<Content: View>: View {
                 .accessibilityLabel("Reset \(section.title)")
                 .disabled(!section.isCutaway && model.activeFrameID == nil)
             }
-            if let isOn {
-                Toggle("", isOn: isOn)
-                    .toggleStyle(.switch)
-                    .tint(DarkroomTheme.amber)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .accessibilityLabel(section.title)
-            }
+            if let isOn { InspectorSwitch(label: section.title, isOn: isOn) }
             if hasContent {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { model.toggleCollapsed(section) }
@@ -252,12 +334,7 @@ struct InspectorToggleRow: View {
                 .font(InspectorStyle.labelFont)
                 .lineLimit(2)
             Spacer(minLength: 6)
-            Toggle("", isOn: $isOn)
-                .toggleStyle(.switch)
-                .tint(DarkroomTheme.amber)
-                .controlSize(.mini)
-                .labelsHidden()
-                .accessibilityLabel(label)
+            InspectorSwitch(label: label, isOn: $isOn)
         }
     }
 }

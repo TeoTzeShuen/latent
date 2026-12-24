@@ -46,54 +46,12 @@ struct InspectorSidebar: View {
 
     private var stockHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Menu {
-                ForEach(StockGroup.allCases, id: \.self) { group in
-                    let items = model.loadedStocks.filter { StockGroup($0.profile) == group }
-                    if !items.isEmpty {
-                        Section(group.title) {
-                            ForEach(items, id: \.profile.id) { item in
-                                Toggle(isOn: stockBinding(item.profile.id)) {
-                                    Text(item.source.isUser ? "\(item.profile.name) ★" : item.profile.name)
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if let stock = model.activeStock {
-                        let group = StockGroup(stock)
-                        Text(group.tag)
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.black.opacity(0.85))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(group.tagColor, in: RoundedRectangle(cornerRadius: 4))
-                    }
-                    Text(model.activeStockName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if let stock = model.activeStock {
-                        Text("ISO \(stock.iso)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(DarkroomTheme.secondaryText)
-                            .fixedSize()
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(DarkroomTheme.secondaryText)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
+            FilmMenu(
+                films: model.enabledStocks, film: model.activeStock, name: model.activeStockName, title: "Film stock",
+                choose: { model.stockID = $0 }
+            ) { group in
+                Text(group.tag).inspectorTag(group.tagColor)
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .help("Film stock")
-            .accessibilityLabel("Film stock: \(model.activeStockName)")
 
             if let firstWarn = model.addonWarnings.first {
                 HStack(alignment: .top, spacing: 6) {
@@ -108,13 +66,6 @@ struct InspectorSidebar: View {
                 .padding(.horizontal, 2)
             }
         }
-    }
-
-    private func stockBinding(_ id: String) -> Binding<Bool> {
-        Binding(
-            get: { model.stockID == id },
-            set: { if $0 { model.stockID = id } }
-        )
     }
 
     // MARK: Print & Scan

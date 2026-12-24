@@ -18,7 +18,10 @@ final class LibraryModel {
     // MARK: - View state
 
     private(set) var tab: LatentTab = LatentTab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .lightTable {
-        didSet { FloatingTabs.shared.show(tab) }
+        didSet {
+            FloatingTabs.shared.show(tab)
+            noteSelectedStock()
+        }
     }
     var source: LibrarySource = .all { didSet { if source != oldValue { refresh() } } }
     var filter = LibraryFilter() { didSet { if filter != oldValue { refresh() } } }
@@ -61,13 +64,16 @@ final class LibraryModel {
     private(set) var cameras: [String] = []
     /// Films in use, for the filter menu.
     private(set) var usedStockIDs: [String] = []
+    /// How many photos of the whole catalog were given each film, and how many have none, for the Stock window.
+    private(set) var photosByStockID: [String: Int] = [:]
+    private(set) var photosWithoutStock = 0
     /// Bumped when anything a cell shows may have changed.
     private(set) var revision = 0
     @ObservationIgnored private var indexByID: [UUID: Int] = [:]
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
-    private(set) var selection: Set<UUID> = []
-    private(set) var focusID: UUID?
+    private(set) var selection: Set<UUID> = [] { didSet { noteSelectedStock() } }
+    private(set) var focusID: UUID? { didSet { noteSelectedStock() } }
     /// More than one photo was chosen together. Stays true while a filter thins them out, unlike `selection.count > 1`.
     @ObservationIgnored private var choseSeveral = false
 
@@ -98,7 +104,12 @@ final class LibraryModel {
         if folders != self.folders { self.folders = folders }
         let cameras = Set(items.compactMap(\.camera)).sorted()
         if cameras != self.cameras { self.cameras = cameras }
-        let stocks = Set(items.compactMap(\.stockID)).sorted()
+        var photosByStockID: [String: Int] = [:]
+        for case let id? in items.map(\.stockID) { photosByStockID[id, default: 0] += 1 }
+        if photosByStockID != self.photosByStockID { self.photosByStockID = photosByStockID }
+        let photosWithoutStock = items.count { $0.stockID == nil }
+        if photosWithoutStock != self.photosWithoutStock { self.photosWithoutStock = photosWithoutStock }
+        let stocks = photosByStockID.keys.sorted()
         if stocks != usedStockIDs { usedStockIDs = stocks }
         if source == .missing, counts[.missing] == 0 { source = .all; return }
 
@@ -169,6 +180,17 @@ final class LibraryModel {
     var commonStockID: String? {
         let stocks = Set(targets.map { frame($0)?.edit?.settings.stockID })
         return stocks.count == 1 ? stocks.first! : nil
+    }
+
+    /// `commonStockID` as it was when these photos were selected on the Light Table.
+    private(set) var selectedStockID: String?
+    @ObservationIgnored private var notedTargets: Set<UUID> = []
+
+    private func noteSelectedStock() {
+        let photos = tab == .lightTable ? Set(targets) : []
+        guard photos != notedTargets else { return }
+        notedTargets = photos
+        selectedStockID = commonStockID
     }
 
     // MARK: - Selection
@@ -279,7 +301,7 @@ final class LibraryModel {
 
     // MARK: - Loupe
 
-    private(set) var isLoupeOpen = false
+    private(set) var isLoupeOpen = false { didSet { noteSelectedStock() } }
     var showsBefore = false
     var isZoomed = false
 

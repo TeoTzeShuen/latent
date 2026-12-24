@@ -466,4 +466,49 @@ import Testing
         #expect(!LibraryKeys.undoTyping(try key("v", .command)))
         #expect(!LibraryKeys.undoTyping(try key("z", [])))
     }
+
+    @Test func theStockWindowKeepsPhotoKeysFromTheMenu() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 200, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        #expect(!window.isStockWindow)
+        window.identifier = NSUserInterfaceItemIdentifier("stocks-AppWindow-1")
+        #expect(window.isStockWindow)
+        // The search is in the toolbar.
+        @MainActor final class Search: NSObject, NSToolbarDelegate {
+            let field = NSTextField(string: "")
+            func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("search")] }
+            func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("search")] }
+            func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier, willBeInsertedIntoToolbar: Bool) -> NSToolbarItem? {
+                let item = NSToolbarItem(itemIdentifier: id)
+                item.view = field
+                return item
+            }
+        }
+        let search = Search(), field = search.field, toolbar = NSToolbar(identifier: "stocks")
+        toolbar.delegate = search
+        window.toolbar = toolbar
+        window.setContentSize(NSSize(width: 400, height: 60))
+        window.layoutIfNeeded()
+        func keeps(_ character: String, _ modifiers: NSEvent.ModifierFlags = []) throws -> Bool {
+            LibraryKeys.keepsFromMenu(try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: 0
+            )), in: window)
+        }
+        window.makeFirstResponder(nil)
+        for key in ["m", "\\", "p", "1", "d", "z"] { #expect(try keeps(key), "\(key)") }
+        #expect(try keeps("|", .shift))
+        #expect(try keeps("z", .command))
+        #expect(try keeps("Z", [.command, .shift]))
+        // The list's own keys, and the shortcuts that mean the same everywhere.
+        for key in [" ", "\r", "\t", "\u{1b}", "\u{7f}", "\u{F700}", "\u{F701}"] { #expect(try !keeps(key), "\(key)") }
+        #expect(try !keeps("w", .command))
+        #expect(try !keeps("i", [.command, .shift]))
+        // ⌘F goes to the search. There every key is typing.
+        #expect(try keeps("f", .command))
+        #expect(field.currentEditor() != nil && window.firstResponder === field.currentEditor())
+        for key in ["m", "\\", "p", "1", "d"] { #expect(try !keeps(key), "\(key)") }
+    }
 }

@@ -973,7 +973,7 @@ Generated add-on pack containing {len(items)} profile(s) in `{kind_dir}/`:
 ## How to Install
 
 - **Drag & drop** this entire `{pack_dir.name}` folder onto the **Latent** window, or
-- Use **File → Import Add-on…** (`⇧⌘I`) and select this folder, or
+- Use **Stock → Import Add-on…** (`⇧⌘I`) and select this folder, or
 - Copy `{kind_dir}/*` into `~/Library/Application Support/Latent/Addons/{kind_dir}/`, then choose **Reload Add-ons** from the **…** menu in the Darkroom toolbar.
 """
     attribution = """# Attribution & License
