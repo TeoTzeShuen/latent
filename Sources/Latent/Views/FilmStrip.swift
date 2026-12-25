@@ -39,6 +39,15 @@ struct FilmStripItem: Identifiable {
     let title: String
     let group: Group
     let kind: Kind
+    let remjetRemoved: Bool
+
+    init(id: String, title: String, group: Group, kind: Kind, remjetRemoved: Bool = false) {
+        self.id = id
+        self.title = title
+        self.group = group
+        self.kind = kind
+        self.remjetRemoved = remjetRemoved
+    }
 }
 
 /// Bottom strip of film stocks and recipes, each rendered from the active frame (Photomator's preset strip).
@@ -55,6 +64,14 @@ struct FilmStripView: View {
     private static let trayPadding: CGFloat = 8
     /// Concentric with the thumbnails' corners.
     private static let trayShape = RoundedRectangle(cornerRadius: corner + trayPadding)
+
+    static func tooltip(for item: FilmStripItem) -> String {
+        item.remjetRemoved ? "\(item.title)\n\(RemjetBadge.tooltip)" : item.title
+    }
+
+    static func accessibilityLabel(for item: FilmStripItem) -> String {
+        item.remjetRemoved ? "\(item.title), \(RemjetBadge.accessibilityText)" : item.title
+    }
 
     /// Flattened so `LazyHStack` can track each thumbnail's visibility on its own.
     enum Element: Identifiable {
@@ -225,6 +242,13 @@ struct FilmStripView: View {
                     .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.6)))
             }
             .frame(width: Self.cellWidth, height: Self.cellHeight)
+            .overlay(alignment: .topTrailing) {
+                if item.remjetRemoved {
+                    RemjetBadge(height: 16)
+                        .padding(.top, 5)
+                        .padding(.trailing, 5)
+                }
+            }
             .overlay(
                 Rectangle()
                     .strokeBorder(selected ? DarkroomTheme.amber : Color.black.opacity(0.35), lineWidth: selected ? 2.5 : 0.5)
@@ -232,8 +256,8 @@ struct FilmStripView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(item.title)
-        .accessibilityLabel(item.title)
+        .help(Self.tooltip(for: item))
+        .accessibilityLabel(Self.accessibilityLabel(for: item))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu { contextMenu(for: item) }
     }

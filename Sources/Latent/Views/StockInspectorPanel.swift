@@ -12,6 +12,7 @@ struct StockInspectorFact: Equatable, Sendable {
 struct StockInspectorPresentation: Equatable, Sendable {
     let name: String
     let isDefault: Bool
+    let remjetRemoved: Bool
     let compareHint: String?
     let descriptionText: String?
     let facts: [StockInspectorFact]
@@ -26,10 +27,10 @@ struct StockInspectorPresentation: Equatable, Sendable {
 
     /// The 3D cutaway's remjet rule when the film file omits `hasRemjet`.
     static func hasRemjet(_ film: FilmStockProfile) -> Bool {
-        film.hasRemjet ?? (film.kind != .bwNegative && film.optics.halationStrength[0] <= 0.03)
+        film.resolvedHasRemjet
     }
 
-    /// Shortens trailing parenthetical tags like `(Remjet-Free Tungsten)` or `(Starter)` for compact compare hints.
+    /// Shortens trailing parenthetical tags like `(Vision3 500T)` or `(Starter)` for compact compare hints.
     static func shortFilmName(_ name: String) -> String {
         guard name.hasSuffix(")"), let open = name.range(of: " (", options: .backwards) else {
             return name
@@ -73,13 +74,22 @@ struct StockInspectorPresentation: Equatable, Sendable {
         if film.kind != .bwNegative {
             let balance = film.balancedKelvin < 4500 ? "Tungsten" : "Daylight"
             facts.append(StockInspectorFact(label: "Balance", value: "\(balance), \(Int(film.balancedKelvin)) K"))
-            facts.append(StockInspectorFact(label: "Remjet", value: hasRemjet(film) ? "Yes" : "No"))
+            let remjetValue: String
+            if film.remjetRemoved == true {
+                remjetValue = "Removed"
+            } else if hasRemjet(film) {
+                remjetValue = "Yes"
+            } else {
+                remjetValue = "No"
+            }
+            facts.append(StockInspectorFact(label: "Remjet", value: remjetValue))
         }
         facts.append(StockInspectorFact(label: "Used by", value: photoCountText(photoCount)))
 
         return StockInspectorPresentation(
             name: film.name,
             isDefault: isDefault,
+            remjetRemoved: film.remjetRemoved == true,
             compareHint: isDefault ? nil : "Hold to compare with \(shortFilmName(defaultFilmName))",
             descriptionText: split.look,
             facts: facts,
@@ -136,6 +146,9 @@ struct StockInspectorPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     header(film: film, presentation: presentation)
+                    if presentation.remjetRemoved {
+                        remjetCard
+                    }
                     photoSection(presentation: presentation)
                     grainSection
                     if let description = presentation.descriptionText {
@@ -183,6 +196,21 @@ struct StockInspectorPanel: View {
             )
             .padding(.top, 2)
         }
+    }
+
+    private var remjetCard: some View {
+        HStack(alignment: .center, spacing: 10) {
+            RemjetBadge(height: 30)
+                .fixedSize()
+            Text("Remjet Removed")
+                .font(InspectorStyle.titleFont)
+                .foregroundStyle(.white)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(RemjetBadge.red.opacity(0.22), in: InspectorStyle.cardShape)
+        .accessibilityElement(children: .combine)
     }
 
     private func photoSection(presentation: StockInspectorPresentation) -> some View {

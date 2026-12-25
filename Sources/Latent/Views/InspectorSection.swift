@@ -101,7 +101,7 @@ enum StockGroup: Int, CaseIterable, Comparable, Sendable {
         switch stock.kind {
         case .bwNegative: self = .blackAndWhite
         case .colorReversal: self = .reversal
-        case .colorNegative: self = (stock.hasRemjet == true) ? .cinema : .colorNegative
+        case .colorNegative: self = (stock.hasRemjet == true || stock.remjetRemoved == true) ? .cinema : .colorNegative
         }
     }
 

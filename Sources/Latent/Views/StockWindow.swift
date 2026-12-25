@@ -369,6 +369,12 @@ struct StockWindowView: View {
                     .foregroundStyle(.white.opacity(isOn ? 1 : 0.5))
                     .layoutPriority(1)
                     .help(film.tooltip)
+                if film.remjetRemoved == true {
+                    RemjetBadge(height: 15)
+                        .fixedSize()
+                        .opacity(isOn ? 1 : 0.6)
+                        .help(RemjetBadge.tooltip)
+                }
                 if film.isSlowToDevelop {
                     Text("Slow")
                         .inspectorTag(Color(red: 0.90, green: 0.47, blue: 0.43))
@@ -385,7 +391,7 @@ struct StockWindowView: View {
             }
             .accessibilityHidden(true)
             InspectorSwitch(
-                label: ([film.name] + (film.isSlowToDevelop ? ["slow to develop"] : []) + notes).joined(separator: ", "),
+                label: Self.rowAccessibilityLabel(film: film, notes: notes),
                 isOn: Binding(get: { isOn }, set: { model.setStock(film.id, enabled: $0) })
             )
             .accessibilityAddTraits(state.selectedID == film.id ? .isSelected : [])
@@ -408,6 +414,18 @@ struct StockWindowView: View {
         .background(alignment: .bottom) {
             Color.clear.frame(height: Self.rowHeight + Self.barHeight + Self.cardGap).id(Self.scrollTarget(film.id))
         }
+    }
+
+    static func rowAccessibilityLabel(film: FilmStockProfile, notes: [String]) -> String {
+        var parts = [film.name]
+        if film.remjetRemoved == true {
+            parts.append(RemjetBadge.accessibilityText)
+        }
+        if film.isSlowToDevelop {
+            parts.append("slow to develop")
+        }
+        parts.append(contentsOf: notes)
+        return parts.joined(separator: ", ")
     }
 
     /// Not the film's own ID: the list's rows have that, and scrolling to it would leave the row behind the bar.
@@ -555,16 +573,23 @@ extension DarkroomViewModel {
     /// Groups and order are the film strip's. A group in which nothing is found is left out.
     func stockWindowGroups(search: String) -> [StockWindowGroup] {
         let words = search.split(whereSeparator: \.isWhitespace)
-        func isNamed(_ film: FilmStockProfile) -> Bool { words.allSatisfy { film.name.localizedStandardContains($0) } }
+        func searchableName(_ film: FilmStockProfile) -> String {
+            film.remjetRemoved == true ? "\(film.name) remjet removed RJ" : film.name
+        }
+        func isNamed(_ film: FilmStockProfile) -> Bool {
+            let name = searchableName(film)
+            return words.allSatisfy { name.localizedStandardContains($0) }
+        }
         // Descriptions name other films to compare with, so they only count when no film's name matches.
         let namesOnly = loadedStocks.contains { isNamed($0.profile) }
         return StockGroup.allCases.compactMap { group in
             let all = loadedStocks.filter { StockGroup($0.profile) == group }
             let found = all.filter { stock in
                 if namesOnly { return isNamed(stock.profile) }
+                let name = searchableName(stock.profile)
                 let look = stock.profile.lookDescription
                 return words.allSatisfy { word in
-                    stock.profile.name.localizedStandardContains(word)
+                    name.localizedStandardContains(word)
                         || (look?.localizedStandardContains(word) == true)
                 }
             }

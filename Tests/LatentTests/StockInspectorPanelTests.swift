@@ -18,6 +18,7 @@ extension WorkSafetyTests {
         iso: Int = 400,
         balancedKelvin: Float = 5500,
         hasRemjet: Bool? = false,
+        remjetRemoved: Bool? = nil,
         halationRed: Float = 0.08,
         description: String? = "A balanced test film.",
         author: String? = "Test Author",
@@ -31,6 +32,7 @@ extension WorkSafetyTests {
         profile.iso = iso
         profile.balancedKelvin = balancedKelvin
         profile.hasRemjet = hasRemjet
+        profile.remjetRemoved = remjetRemoved
         profile.optics.halationStrength[0] = halationRed
         profile.description = description
         profile.author = author
@@ -45,11 +47,13 @@ extension WorkSafetyTests {
         iso: Int? = nil,
         balancedKelvin: Double? = nil,
         hasRemjet: Bool? = nil,
+        remjetRemoved: Bool? = nil,
         clearDescription: Bool = false,
         description: String? = nil,
         author: String? = nil,
         license: String? = nil,
         crystalsPerSqUm: [Double]? = [8.0, 6.0, 4.0],
+        cloudRadiusUm: [Double]? = nil,
         in app: TestApp
     ) throws -> URL {
         let url = app.dir.appendingPathComponent("\(id).latentstock")
@@ -61,6 +65,11 @@ extension WorkSafetyTests {
         if let iso { json["iso"] = iso }
         if let balancedKelvin { json["balancedKelvin"] = balancedKelvin }
         if let hasRemjet { json["hasRemjet"] = hasRemjet }
+        if let remjetRemoved {
+            json["remjetRemoved"] = remjetRemoved
+        } else {
+            json.removeValue(forKey: "remjetRemoved")
+        }
         if clearDescription {
             json.removeValue(forKey: "description")
         } else if let description {
@@ -70,6 +79,7 @@ extension WorkSafetyTests {
         if let license { json["license"] = license }
         if let crystalsPerSqUm, var grain = json["grain"] as? [String: Any] {
             grain["crystalsPerSqUm"] = crystalsPerSqUm
+            if let cloudRadiusUm { grain["cloudRadiusUm"] = cloudRadiusUm }
             json["grain"] = grain
         }
         try JSONSerialization.data(withJSONObject: json, options: .sortedKeys).write(to: url)
@@ -114,7 +124,7 @@ extension WorkSafetyTests {
         )
         let pPortra = StockInspectorPresentation.make(
             film: portra,
-            defaultFilmName: "Liminal 640T (Remjet-Free Tungsten)",
+            defaultFilmName: "Liminal 640T (Vision3 500T)",
             isDefault: false,
             photoCount: 3
         )
@@ -140,6 +150,10 @@ extension WorkSafetyTests {
 
         let inferredNo = try makeStock(kind: .colorNegative, hasRemjet: nil, halationRed: 0.031, in: app)
         #expect(StockInspectorPresentation.hasRemjet(inferredNo) == false)
+
+        // Marked stock with omitted hasRemjet and low halation still resolves to false.
+        let markedLowHalation = try makeStock(kind: .colorNegative, hasRemjet: nil, remjetRemoved: true, halationRed: 0.01, in: app)
+        #expect(StockInspectorPresentation.hasRemjet(markedLowHalation) == false)
         let pInferredNo = StockInspectorPresentation.make(
             film: inferredNo, defaultFilmName: "Liminal 640T", isDefault: false, photoCount: 0
         )
@@ -622,6 +636,404 @@ extension WorkSafetyTests {
         try await Task.sleep(for: .milliseconds(150))
         scrollRightPaneToBottom()
         try await capture("11-bw-curves-expanded.png")
+    }
+
+    @Test func stockGroupPlacesRemjetRemovedInCinemaAndAerocolorInColorNegative() async throws {
+        let app = try await TestApp()
+        let liminalStock = try #require(app.model.stocks.first { $0.id == liminal })
+        #expect(StockGroup(liminalStock) == .cinema)
+        #expect(StockGroup(liminalStock).tag == "CINE")
+
+        let markedNoHasRemjet = try makeStock(kind: .colorNegative, hasRemjet: nil, remjetRemoved: true, halationRed: 0.01, in: app)
+        #expect(StockGroup(markedNoHasRemjet) == .cinema)
+
+        let aerocolorLike = try makeStock(kind: .colorNegative, hasRemjet: false, remjetRemoved: nil, halationRed: 0.14, in: app)
+        #expect(StockGroup(aerocolorLike) == .colorNegative)
+    }
+
+    // MARK: - Remjet-removed B2 unit tests
+
+    @Test func remjetRemovedFactsMatchSpec() async throws {
+        let app = try await TestApp()
+
+        // Marked film with explicit hasRemjet = false.
+        let marked = try makeStock(
+            name: "Liminal 640T (Vision3 500T)",
+            kind: .colorNegative,
+            hasRemjet: false,
+            remjetRemoved: true,
+            halationRed: 0.36,
+            in: app
+        )
+        let pMarked = StockInspectorPresentation.make(
+            film: marked, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pMarked.remjetRemoved == true)
+        #expect(pMarked.facts.first { $0.label == "Remjet" }?.value == "Removed")
+
+        // Marked film with omitted hasRemjet and low halation.
+        let markedOmitted = try makeStock(
+            name: "Liminal Low Halation",
+            kind: .colorNegative,
+            hasRemjet: nil,
+            remjetRemoved: true,
+            halationRed: 0.01,
+            in: app
+        )
+        let pMarkedOmitted = StockInspectorPresentation.make(
+            film: markedOmitted, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pMarkedOmitted.remjetRemoved == true)
+        #expect(pMarkedOmitted.facts.first { $0.label == "Remjet" }?.value == "Removed")
+
+        // Unmarked cinema film with hasRemjet = true.
+        let cine = try makeStock(
+            name: "Kodak Vision3 500T",
+            kind: .colorNegative,
+            hasRemjet: true,
+            remjetRemoved: nil,
+            halationRed: 0.02,
+            in: app
+        )
+        let pCine = StockInspectorPresentation.make(
+            film: cine, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pCine.remjetRemoved == false)
+        #expect(pCine.facts.first { $0.label == "Remjet" }?.value == "Yes")
+
+        // Unmarked high-halation color negative (Aerocolor IV style).
+        let aero = try makeStock(
+            name: "Kodak Aerocolor IV",
+            kind: .colorNegative,
+            hasRemjet: false,
+            remjetRemoved: nil,
+            halationRed: 0.14,
+            in: app
+        )
+        let pAero = StockInspectorPresentation.make(
+            film: aero, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pAero.remjetRemoved == false)
+        #expect(pAero.facts.first { $0.label == "Remjet" }?.value == "No")
+
+        // B&W film omits Remjet row whether marked or unmarked.
+        let bwMarked = try makeStock(
+            name: "Mono Marked",
+            kind: .bwNegative,
+            hasRemjet: false,
+            remjetRemoved: true,
+            in: app
+        )
+        let pBWMarked = StockInspectorPresentation.make(
+            film: bwMarked, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pBWMarked.facts.first { $0.label == "Remjet" } == nil)
+        #expect(pBWMarked.facts.first { $0.label == "Balance" } == nil)
+
+        let bwUnmarked = try makeStock(
+            name: "Mono Unmarked",
+            kind: .bwNegative,
+            hasRemjet: false,
+            remjetRemoved: nil,
+            in: app
+        )
+        let pBWUnmarked = StockInspectorPresentation.make(
+            film: bwUnmarked, defaultFilmName: "Kodak Portra 400", isDefault: false, photoCount: 0
+        )
+        #expect(pBWUnmarked.facts.first { $0.label == "Remjet" } == nil)
+        #expect(pBWUnmarked.facts.first { $0.label == "Balance" } == nil)
+    }
+
+    @Test func searchMatchesRemjetRemovedWithoutMatchingDescriptions() async throws {
+        let app = try await TestApp()
+        let model = app.model
+
+        let markedURL = try makeStockFile(
+            id: "test_b2_marked",
+            name: "Liminal Test 320D",
+            hasRemjet: false,
+            remjetRemoved: true,
+            description: "Cinema negative with warm glow.",
+            in: app
+        )
+        let portraURL = try makeStockFile(
+            id: "test_b2_portra",
+            name: "Kodak Portra 400",
+            hasRemjet: false,
+            remjetRemoved: nil,
+            description: "Neutral portraits with fine grain.",
+            in: app
+        )
+        let mentioningURL = try makeStockFile(
+            id: "test_b2_mentions",
+            name: "Gold Test 200",
+            hasRemjet: false,
+            remjetRemoved: nil,
+            description: "Velvety shadows, warmer than Portra, unlike remjet films.",
+            in: app
+        )
+        model.importAddons(urls: [markedURL, portraURL, mentioningURL], mayApply: false)
+        // Isolate from stocks earlier tests imported into AddonLibrary.shared.
+        let keepIDs: Set<String> = [liminal, "test_b2_marked", "test_b2_portra", "test_b2_mentions"]
+        model.loadedStocks.removeAll { !keepIDs.contains($0.profile.id) }
+
+        let markedIDs = Set(model.loadedStocks.filter { $0.profile.remjetRemoved == true }.map(\.profile.id))
+        #expect(markedIDs.contains(liminal))
+        #expect(markedIDs.contains("test_b2_marked"))
+        #expect(!markedIDs.contains("test_b2_mentions"))
+
+        func foundIDs(_ query: String) -> Set<String> {
+            Set(model.stockWindowGroups(search: query).flatMap(\.stocks).map(\.profile.id))
+        }
+
+        #expect(foundIDs("remjet") == markedIDs)
+        #expect(foundIDs("RJ") == markedIDs)
+        #expect(foundIDs("rj") == markedIDs)
+        #expect(foundIDs("remjet removed") == markedIDs)
+        #expect(foundIDs("portra") == ["test_b2_portra"])
+        #expect(foundIDs("velvety") == ["test_b2_mentions"])
+    }
+
+    @Test func rowAccessibilityLabelOrdersBadgeSlowAndNotes() async throws {
+        let app = try await TestApp()
+
+        var markedSlow = try makeStock(
+            name: "Liminal 640T (Vision3 500T)",
+            kind: .colorNegative,
+            hasRemjet: false,
+            remjetRemoved: true,
+            in: app
+        )
+        markedSlow.grain.crystalsPerSqUm = [45.0, 40.0, 30.0]
+        #expect(markedSlow.isSlowToDevelop)
+        #expect(
+            StockWindowView.rowAccessibilityLabel(film: markedSlow, notes: ["Default", "3 photos"])
+                == "Liminal 640T (Vision3 500T), remjet removed, slow to develop, Default, 3 photos"
+        )
+
+        var markedFast = markedSlow
+        markedFast.grain.crystalsPerSqUm = [8.0, 6.0, 4.0]
+        #expect(!markedFast.isSlowToDevelop)
+        #expect(
+            StockWindowView.rowAccessibilityLabel(film: markedFast, notes: [])
+                == "Liminal 640T (Vision3 500T), remjet removed"
+        )
+
+        var unmarkedSlow = markedSlow
+        unmarkedSlow.name = "Kodak Vision3 500T"
+        unmarkedSlow.hasRemjet = true
+        unmarkedSlow.remjetRemoved = nil
+        #expect(unmarkedSlow.isSlowToDevelop)
+        #expect(
+            StockWindowView.rowAccessibilityLabel(film: unmarkedSlow, notes: [])
+                == "Kodak Vision3 500T, slow to develop"
+        )
+    }
+
+    // MARK: - B2 screenshot capture (opt-in via LATENT_CAPTURE_REMJET_B2_SHOTS)
+
+    private static func captureWindow2x(_ window: NSWindow, to url: URL) throws {
+        window.displayIfNeeded()
+        if let targetView = window.contentView?.superview ?? window.contentView {
+            targetView.layoutSubtreeIfNeeded()
+            targetView.displayIfNeeded()
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        // macOS 26 Liquid Glass returns transparent images from cacheDisplay, so capture live windows with screencapture.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        process.arguments = ["-x", "-o", "-l", String(window.windowNumber), url.path]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0, "screencapture failed with exit \(process.terminationStatus) for \(url.lastPathComponent)")
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        #expect(size > 1024, "Captured empty or tiny image (\(size) bytes) for \(url.lastPathComponent)")
+    }
+
+    @Test func captureRemjetB2Screenshots() async throws {
+        guard let outputPath = ProcessInfo.processInfo.environment["LATENT_CAPTURE_REMJET_B2_SHOTS"], !outputPath.isEmpty else {
+            return
+        }
+        let outDir = URL(fileURLWithPath: outputPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        _ = NSApplication.shared
+        let app = try await TestApp()
+        let model = app.model
+        let inspector = model.stockInspector
+        inspector.debounceSeconds = 0.02
+
+        let starterDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Packs/KodakStarterPack/Stocks", isDirectory: true)
+        let starterFiles = (try? FileManager.default.contentsOfDirectory(at: starterDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "latentstock" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }) ?? []
+
+        let longID = "test_b2_shot_long_slow"
+        let markedOnID = "test_b2_shot_marked_on"
+        let markedOffID = "test_b2_shot_marked_off"
+
+        let longURL = try makeStockFile(
+            id: longID,
+            name: "Liminal 640T Very Long Cinema Film Name (Vision3 500T Special)",
+            kind: "colorNegative",
+            iso: 640,
+            balancedKelvin: 3200,
+            hasRemjet: false,
+            remjetRemoved: true,
+            description: "Warm shadows and red-orange halation around bright lights. Made from Vision3 500T without remjet.",
+            author: "Latent test fixture",
+            license: "MIT",
+            crystalsPerSqUm: [16.0, 12.0, 10.0],
+            cloudRadiusUm: [0.4, 0.35, 0.3],
+            in: app
+        )
+        let markedOnURL = try makeStockFile(
+            id: markedOnID,
+            name: "Liminal 320D",
+            kind: "colorNegative",
+            iso: 320,
+            balancedKelvin: 5500,
+            hasRemjet: false,
+            remjetRemoved: true,
+            description: "Balanced daylight cinema stock with a red-orange glow around specular highlights.",
+            author: "Latent test fixture",
+            license: "MIT",
+            crystalsPerSqUm: [8.0, 6.0, 4.0],
+            in: app
+        )
+        let markedOffURL = try makeStockFile(
+            id: markedOffID,
+            name: "Liminal 400T",
+            kind: "colorNegative",
+            iso: 400,
+            balancedKelvin: 3200,
+            hasRemjet: false,
+            remjetRemoved: true,
+            description: "Muted tungsten cinema stock with removed remjet backing.",
+            author: "Latent test fixture",
+            license: "MIT",
+            crystalsPerSqUm: [8.0, 6.0, 4.0],
+            in: app
+        )
+
+        model.importAddons(urls: starterFiles + [longURL, markedOnURL, markedOffURL], mayApply: false)
+        // Isolate screenshot list from any stocks other tests imported into AddonLibrary.shared.
+        let starterIDs = Set(starterFiles.map { $0.deletingPathExtension().lastPathComponent })
+        let keepIDs = starterIDs.union(["liminal_640t", longID, markedOnID, markedOffID])
+        model.loadedStocks.removeAll { !keepIDs.contains($0.profile.id) }
+        // Turn one marked film off so the dimmed badge and name are visible, and make the long film default.
+        model.setStock(markedOffID, enabled: false)
+        model.makeDefaultStock(longID)
+        let longStock = try #require(model.loadedStocks.first { $0.profile.id == longID })
+        #expect(longStock.profile.isSlowToDevelop)
+
+        // Open a real photo if available plus a second photo, and assign both to the long-name film so "2 photos" shows.
+        let flowersURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("samples/sampleFlowers.ARW")
+        let photo1URL: URL
+        if FileManager.default.fileExists(atPath: flowersURL.path) {
+            photo1URL = flowersURL
+        } else {
+            photo1URL = try app.photo("b2_shot_1.tif", width: 800, height: 533)
+        }
+        let photo2URL = try app.photo("b2_shot_2.tif", width: 600, height: 400)
+        let frame1 = try await app.open(photo1URL)
+        let frame2 = try await app.open(photo2URL)
+        let longItem = try #require(model.filmStripItems.first { $0.id == "stock:\(longID)" })
+        model.library.setTab(.lightTable)
+        model.library.select([frame1, frame2], focus: frame1)
+        model.library.applyFilm(longItem)
+        model.library.openInDarkroom(frame1)
+        model.library.setTab(.darkroom)
+        try await app.wait("frames assigned to long stock", seconds: 15) {
+            !model.isLoadingFrame && (model.library.photosByStockID[longID] ?? 0) >= 2
+        }
+
+        let maxScreenHeight = NSScreen.main?.visibleFrame.height ?? 900
+        let windowHeight = min(880, maxScreenHeight - 40)
+        let state = StockWindowState()
+        model.stockSettings.showInspector = false
+        let window = makeWindow(model: model, state: state, width: StockWindowGeometry.hiddenMinWidth, height: windowHeight)
+        window.setFrameOrigin(NSPoint(x: 80, y: 40))
+        defer { window.close() }
+        try await app.wait("stock window appeared", seconds: 15) { state.isOpen }
+
+        func scrollLeftPaneToBottom() {
+            guard let root = window.contentView else { return }
+            func findScrollViews(in view: NSView) -> [NSScrollView] {
+                var result: [NSScrollView] = []
+                if let sv = view as? NSScrollView { result.append(sv) }
+                for sub in view.subviews { result.append(contentsOf: findScrollViews(in: sub)) }
+                return result
+            }
+            let leftMost = findScrollViews(in: root).min { a, b in
+                a.convert(a.bounds, to: root).minX < b.convert(b.bounds, to: root).minX
+            }
+            if let sv = leftMost, let doc = sv.documentView {
+                let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+                sv.contentView.scroll(to: NSPoint(x: 0, y: doc.isFlipped ? maxY : 0))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        }
+
+        func selectAndWait(_ stockID: String) async throws {
+            let needsRender = (inspector.renderedPhotoStockID != stockID)
+            let beforePhoto = inspector.photoRenderCount
+            state.selectedID = stockID
+            try await app.wait("stock \(stockID) rendered", seconds: 60) {
+                inspector.renderedPhotoStockID == stockID
+                    && (!needsRender || inspector.photoRenderCount > beforePhoto)
+                    && inspector.grainCache[stockID] != nil
+                    && inspector.grainImage != nil
+                    && inspector.structureImage != nil
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+
+        // 1. 420pt wide, inspector hidden, Cinema group visible with long+Slow+Default+photos, marked ON, marked OFF, unmarked.
+        window.setContentSize(NSSize(width: StockWindowGeometry.hiddenMinWidth, height: windowHeight))
+        state.selectedID = markedOnID
+        try await Task.sleep(for: .milliseconds(250))
+        scrollLeftPaneToBottom()
+        try Self.captureWindow2x(window, to: outDir.appendingPathComponent("stock-window-420.png"))
+
+        // Show inspector and size cleanly to 820pt.
+        model.stockSettings.showInspector = true
+        try await app.wait("inspector activated") { inspector.isActive }
+        window.setContentSize(NSSize(width: StockWindowGeometry.shownWidth, height: windowHeight))
+        try await Task.sleep(for: .milliseconds(250))
+
+        // 2. 820pt wide, marked film selected (red 22% card + 30pt badge + Remjet: Removed).
+        try await selectAndWait(markedOnID)
+        scrollLeftPaneToBottom()
+        try Self.captureWindow2x(window, to: outDir.appendingPathComponent("stock-window-820-marked.png"))
+
+        // 3. 820pt wide, unmarked film selected (portra_400, no red card, Remjet: No).
+        let portraID = model.loadedStocks.contains { $0.profile.id == "portra_400" } ? "portra_400" : "ektachrome_e100"
+        try await selectAndWait(portraID)
+        scrollLeftPaneToBottom()
+        try Self.captureWindow2x(window, to: outDir.appendingPathComponent("stock-window-820-unmarked.png"))
+
+        // 4. 820pt wide, long-name marked+Slow+Default+photos film selected.
+        try await selectAndWait(longID)
+        scrollLeftPaneToBottom()
+        try Self.captureWindow2x(window, to: outDir.appendingPathComponent("stock-window-820-long-row.png"))
+
+        // 5. 820pt wide, agent session active (locked amber banner, switches disabled, marked film selected).
+        try await selectAndWait(markedOnID)
+        scrollLeftPaneToBottom()
+        model.agent.isAllowed = true
+        model.agent.hasOpenDialog = { false }
+        let client = UUID()
+        let start = await model.agent.call("start_session", [:], from: client)
+        try #require(!start.isError, "\(start.text)")
+        try await Task.sleep(for: .milliseconds(250))
+        try Self.captureWindow2x(window, to: outDir.appendingPathComponent("stock-window-820-locked.png"))
+        let finish = await model.agent.call("finish_session", [:], from: client)
+        try #require(!finish.isError, "\(finish.text)")
     }
 }
 }

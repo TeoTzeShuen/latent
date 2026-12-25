@@ -474,6 +474,8 @@ public struct FilmStockProfile: Codable, Sendable {
     public var midGrayLogE: Float
     /// Optional explicit backing hint for the 3D cutaway (if nil, inferred from `kind` and red halation).
     public var hasRemjet: Bool?
+    /// Explicit marker for cinema stocks whose carbon remjet backing has been removed.
+    public var remjetRemoved: Bool?
     /// Optional explicit crystal habit for the 3D cutaway (if nil, cubic for B&W and tabular for color).
     public var grainHabit: GrainHabit?
     /// Linear spectral sensitivities [3][81] (R, G, B; identical for B&W).
@@ -493,6 +495,11 @@ public struct FilmStockProfile: Codable, Sendable {
     public var reciprocity: ReciprocityProfile?
     /// Optional multi-development-time datasheet H&D curves for push/pull interpolation.
     public var pushPullCurves: [PushPullCurve]?
+
+    public var resolvedHasRemjet: Bool {
+        if remjetRemoved == true { return false }
+        return hasRemjet ?? (kind != .bwNegative && optics.halationStrength[0] <= 0.03)
+    }
 
     public var resolvedGrainHabit: GrainHabit {
         grainHabit ?? ((kind == .bwNegative) ? .cubic : .tabular)
@@ -591,6 +598,9 @@ public struct FilmStockProfile: Codable, Sendable {
         }
         guard midGrayLogE.isFinite else {
             throw AddonError.invalidProfile("Stock '\(id)' midGrayLogE must be finite.")
+        }
+        if hasRemjet == true && remjetRemoved == true {
+            throw AddonError.invalidProfile("Stock '\(id)' cannot have both hasRemjet and remjetRemoved set to true.")
         }
         guard sensitivity.count == 3 else {
             throw AddonError.invalidProfile("Stock '\(id)' sensitivity must have 3 channels.")

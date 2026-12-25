@@ -39,6 +39,7 @@ A works with today's descriptions, so it doesn't wait for B.
 - **List:** unchanged. The panel follows its selection. When the window opens, the default film is selected. If the search hides the
   selected film, the panel says "No film selected".
 - **Name and switch:** the same switch as in the row, with the same rules (default film, lock).
+- **Remjet removed card:** only for remjet-removed films, between the name and the photo, tinted with the badge's red at 22%: the 30-point badge and "Remjet Removed". Other films omit it so the photo stays put.
 - **Photo:** 240 points high, cropped to fill, so that nothing below moves from film to film.
   - The photo the strip previews: the open one in the Darkroom, the focused one on the Light Table; in the Export tab the open one, if any.
     With no such photo, or one that can't be read, the synthetic chart.
@@ -47,7 +48,7 @@ A works with today's descriptions, so it doesn't wait for B.
 - **Grain:** two square patches, 0.4 mm ("Grain") and 0.1 mm ("Structure") of film, 400 pixels each.
   - An even mid grey (0.18), standard settings and a fixed seed, never the photo: so two films differ only by the film.
 - **Description:** see §4. Without one, the card is left out.
-- **Facts:** type; ISO; balance (not for black and white); remjet (not for black and white; the 3D microscope's rule when the file doesn't say); number of photos.
+- **Facts:** type; ISO; balance (not for black and white); remjet (not for black and white: "Removed", "Yes" or "No", using the 3D microscope's rule when the file doesn't say); number of photos.
 - **Curves**, folded at first: density against exposure, and sensitivity from 380 to 780 nm. Red, green and blue; one line for black and white.
 - **Source**, folded at first: the source notes, the author and the licence.
 - **Show and hide:** a sidebar button at the right end of the toolbar; the choice is saved per Mac, shown at first. Hidden, the window is as narrow as today

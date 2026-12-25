@@ -190,6 +190,72 @@ public struct Microscope3DSlabGeometry: Sendable {
     public let edges: [Microscope3DLineVertex]
 }
 
+/// Backing classification for the 3D cutaway, determined solely from the film stock profile (never the Halation slider).
+public enum Microscope3DBacking: Equatable, Sendable {
+    case blackAndWhite
+    case carbonRemjet
+    case remjetRemoved
+    case noAntiHalationLayer
+    case antiHalationDye
+
+    public init(_ stock: FilmStockProfile) {
+        if stock.kind == .bwNegative {
+            self = .blackAndWhite
+        } else if stock.resolvedHasRemjet {
+            self = .carbonRemjet
+        } else if stock.remjetRemoved == true {
+            self = .remjetRemoved
+        } else if stock.optics.halationStrength[0] > 0.12 {
+            self = .noAntiHalationLayer
+        } else {
+            self = .antiHalationDye
+        }
+    }
+
+    public var calloutTitle: String {
+        switch self {
+        case .blackAndWhite: return " Anti-Halation Coat "
+        case .carbonRemjet: return " Carbon Remjet Coat "
+        case .remjetRemoved: return " Remjet Removed (Halation) "
+        case .noAntiHalationLayer: return " No Anti-Halation Layer "
+        case .antiHalationDye: return " Anti-Halation Backing "
+        }
+    }
+
+    public var rowText: String {
+        switch self {
+        case .blackAndWhite: return "Anti-halation dye"
+        case .carbonRemjet: return "Carbon remjet"
+        case .remjetRemoved: return "Remjet removed"
+        case .noAntiHalationLayer: return "No anti-halation layer"
+        case .antiHalationDye: return "Anti-halation dye"
+        }
+    }
+
+    public var isTranslucent: Bool {
+        switch self {
+        case .remjetRemoved, .noAntiHalationLayer: return true
+        case .blackAndWhite, .carbonRemjet, .antiHalationDye: return false
+        }
+    }
+
+    public var slabColor: SIMD4<Float> {
+        switch self {
+        case .carbonRemjet: return SIMD4<Float>(0.11, 0.115, 0.125, 1.0)
+        case .remjetRemoved, .noAntiHalationLayer: return SIMD4<Float>(0.34, 0.16, 0.12, 0.14)
+        case .blackAndWhite, .antiHalationDye: return SIMD4<Float>(0.22, 0.20, 0.20, 1.0)
+        }
+    }
+
+    public var edgeColor: SIMD4<Float> {
+        switch self {
+        case .carbonRemjet: return SIMD4<Float>(0.42, 0.44, 0.48, 0.72)
+        case .remjetRemoved, .noAntiHalationLayer: return SIMD4<Float>(0.96, 0.42, 0.25, 0.65)
+        case .blackAndWhite, .antiHalationDye: return SIMD4<Float>(0.50, 0.48, 0.48, 0.65)
+        }
+    }
+}
+
 /// Shared pure-Metal geometry, attachment, and projection helpers for the 3D Emulsion Cutaway.
 public enum Microscope3DGeometry {
     /// Crystal shapes in `buildCrystalMeshAtlas()`, in slot order. `m3d_crystal_vert` picks a slot per crystal:
@@ -338,8 +404,7 @@ public enum Microscope3DGeometry {
         halfFov: Float,
         layout: Microscope3DLayerLayout,
         isBW: Bool,
-        hasRemjet: Bool,
-        halationR: Float
+        backing: Microscope3DBacking
     ) -> Microscope3DSlabGeometry {
         var opaqueBack: [Microscope3DSlabVertex] = []
         var translucent: [Microscope3DSlabVertex] = []
@@ -388,25 +453,18 @@ public enum Microscope3DGeometry {
             seg(p000, p010); seg(p100, p110); seg(p101, p111); seg(p001, p011)
         }
 
-        if hasRemjet {
+        if backing.isTranslucent {
             appendBox(
                 minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.11, 0.115, 0.125, 1.0),
-                edgeColor: SIMD4<Float>(0.42, 0.44, 0.48, 0.72),
-                into: &opaqueBack
-            )
-        } else if !isBW && halationR > 0.12 {
-            appendBox(
-                minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.34, 0.16, 0.12, 0.14),
-                edgeColor: SIMD4<Float>(0.96, 0.42, 0.25, 0.65),
+                color: backing.slabColor,
+                edgeColor: backing.edgeColor,
                 into: &translucent
             )
         } else {
             appendBox(
                 minY: layout.backMinY, maxY: layout.backMaxY,
-                color: SIMD4<Float>(0.22, 0.20, 0.20, 1.0),
-                edgeColor: SIMD4<Float>(0.50, 0.48, 0.48, 0.65),
+                color: backing.slabColor,
+                edgeColor: backing.edgeColor,
                 into: &opaqueBack
             )
         }
@@ -576,8 +634,10 @@ public final class Microscope3DData: @unchecked Sendable {
     /// Effective halation strength per [R, G, B] layer (`stock.optics.halationStrength * options.halationScale`).
     public let halationStrength: SIMD3<Float>
     public let halationBounceDecay: Float
-    /// True for remjet-backed stocks (e.g. Vision3 500T), false for remjet-stripped stocks (e.g. Liminal 640T).
+    /// True for remjet-backed stocks (e.g. Vision3 500T), false for stocks without remjet (e.g. Liminal 640T).
     public let hasRemjet: Bool
+    /// Backing label, row text, and slab appearance resolved from the stock profile alone.
+    public let backing: Microscope3DBacking
     /// Crystal habit drawn in the cutaway (`stock.resolvedGrainHabit`).
     public let grainHabit: GrainHabit
     /// `rayGridRes x rayGridRes` normalized [R, G, B, lum] exposure/density samples across the patch.
@@ -602,6 +662,7 @@ public final class Microscope3DData: @unchecked Sendable {
         halationStrength: SIMD3<Float>,
         halationBounceDecay: Float,
         hasRemjet: Bool,
+        backing: Microscope3DBacking,
         grainHabit: GrainHabit,
         rayGridRes: Int,
         rayGridSamples: [SIMD4<Float>],
@@ -623,6 +684,7 @@ public final class Microscope3DData: @unchecked Sendable {
         self.halationStrength = halationStrength
         self.halationBounceDecay = halationBounceDecay
         self.hasRemjet = hasRemjet
+        self.backing = backing
         self.grainHabit = grainHabit
         self.rayGridRes = rayGridRes
         self.rayGridSamples = rayGridSamples
@@ -832,9 +894,8 @@ extension FilmPipeline {
             stock.optics.halationStrength[1] * options.halationScale,
             stock.optics.halationStrength[2] * options.halationScale
         )
-        // Stocks with very low base halation (like Vision3 500T) have a carbon remjet coat;
-        // remjet-stripped stocks (like Liminal 640T) have high red halation (> 0.15).
-        let hasRemjet = stock.hasRemjet ?? ((!gp.isBW) && (stock.optics.halationStrength[0] <= 0.03))
+        let hasRemjet = stock.resolvedHasRemjet
+        let backing = Microscope3DBacking(stock)
         let gpuMs = max(0.0, (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0)
 
         return Microscope3DData(
@@ -855,6 +916,7 @@ extension FilmPipeline {
             halationStrength: halo,
             halationBounceDecay: stock.optics.halationBounceDecay,
             hasRemjet: hasRemjet,
+            backing: backing,
             grainHabit: stock.resolvedGrainHabit,
             rayGridRes: rayGridRes,
             rayGridSamples: raySamples,

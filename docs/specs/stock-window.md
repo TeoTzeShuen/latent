@@ -31,7 +31,7 @@ films look and export exactly as before; and when a new default film shows up on
 |            10 of 51 films on                            |
 | +-----------------------------------------------------+ |
 | | Default Film                                        | |
-| | [# Liminal 640T (Remjet-Free Tungsten)  ISO 640  ^v]| |
+| | [# Liminal 640T (Vision3 500T)          ISO 640  ^v]| |
 | | Used for the 91 photos without a film               | |
 | +-----------------------------------------------------+ |
 | |#Black & White############################## 3 of 12#| |
@@ -50,13 +50,13 @@ films look and export exactly as before; and when a new default film shows up on
   without a film get it. Choosing a film takes effect at once.
 - **One card per group,** in the strip's order. Its title bar is filled with the group's colour, dark text on it; Black & White is a light grey instead of the strip's white.
   No BW, CN, CINE or E-6 here. The title bar of the group being scrolled stays at the top.
-- **Rows:** name, "Slow" tag, then "Default" and the number of photos that have this film of their own, then the inspector's small amber switch. The name of a film that is off is dimmed.
+- **Rows:** name, red "RJ" badge for remjet-removed films, "Slow" tag, then "Default" and the number of photos that have this film of their own, then the inspector's small amber switch. A film that is off has its name, badge and "Slow" tag dimmed.
 - **Switch:** takes effect at once; there is no OK button. The default film's is on and greyed out, with a tooltip that says why.
 - **Slow:** a small rounded box in a soft red after the name, on films with more than 100 crystals per µm² over all layers (16 of 51 today). A long name is cut before the tag.
   Tooltip: "Slow to develop". No seconds, because they depend on the Mac and the photo.
 - **Right click:** Make Default, Show in Finder (not for the built-in film). No Remove.
 - ISO and colour balance are in a row's tooltip.
-- **Search** filters by name, or by the first paragraph of the description if no name matches; the counts stay those of all films.
+- **Search** filters by name (with "remjet", "removed" and "RJ" also matching remjet-removed films), or by the first paragraph of the description if no name matches; the counts stay those of all films.
 - Resizable. It doesn't open by itself at launch, and closes with the main window, so that Latent still quits then.
 - While an agent works the window is locked, with the same sentence as Settings.
 

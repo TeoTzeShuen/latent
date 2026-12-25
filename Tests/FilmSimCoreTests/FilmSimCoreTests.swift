@@ -676,8 +676,7 @@ import Testing
             halfFov: 0.5 * data.fovUm,
             layout: layout,
             isBW: data.isBW,
-            hasRemjet: data.hasRemjet,
-            halationR: data.halationStrength.x
+            backing: data.backing
         )
 
         let transBytes = slabs.translucent.count * MemoryLayout<Microscope3DSlabVertex>.stride
@@ -1055,6 +1054,7 @@ import Testing
     customStock.name = "Test User Stock 400"
     customStock.iso = 400
     customStock.hasRemjet = true
+    customStock.remjetRemoved = nil
     let stockFile = stagingDir.appendingPathComponent("custom.latentstock")
     try JSONEncoder().encode(customStock).write(to: stockFile)
     let importedStock = try addons.importAddon(from: stockFile)
@@ -3102,4 +3102,164 @@ func slidesAndPrintsEndAtWhite(contrast: Float) throws {
     let hiRelStd = interiorStats(hiGrain).stdLum / max(interiorStats(hiGrain).mean.y, 1e-4)
     let midRelStd = interiorStats(midGrain).stdLum / max(interiorStats(midGrain).mean.y, 1e-4)
     #expect(hiRelStd < midRelStd * 0.75, "E-6 inverted crystal probability must keep clear highlights quieter than midtones: hiRelStd=\(hiRelStd) midRelStd=\(midRelStd)")
+}
+
+@Test func remjetRemovedMarkingValidationAndTemplateExport() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("latent-remjet-test-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    let addons = AddonLibrary(userAddonsRoot: dir.appendingPathComponent("addons", isDirectory: true))
+    let liminal = try addons.stock(id: "liminal_640t")
+    #expect(liminal.name == "Liminal 640T (Vision3 500T)")
+    #expect(liminal.remjetRemoved == true)
+    #expect(liminal.hasRemjet == false)
+    #expect(liminal.resolvedHasRemjet == false)
+
+    // Exported template from a marked stock preserves remjetRemoved: true.
+    let templateURL = dir.appendingPathComponent("liminal_copy.latentstock")
+    try addons.exportStockTemplate(from: "liminal_640t", to: templateURL)
+    let templateJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: templateURL)) as? [String: Any])
+    #expect(templateJSON["remjetRemoved"] as? Bool == true)
+    let decodedTemplate = try JSONDecoder().decode(FilmStockProfile.self, from: Data(contentsOf: templateURL))
+    #expect(decodedTemplate.remjetRemoved == true)
+    #expect(decodedTemplate.hasRemjet == false)
+
+    // Marked file with hasRemjet omitted and low halation still resolves hasRemjet to false.
+    var markedNoHasRemjet = liminal
+    markedNoHasRemjet.id = "marked_no_hasremjet"
+    markedNoHasRemjet.hasRemjet = nil
+    markedNoHasRemjet.remjetRemoved = true
+    markedNoHasRemjet.optics.halationStrength = [0.01, 0.002, 0.0]
+    try markedNoHasRemjet.validate()
+    #expect(markedNoHasRemjet.resolvedHasRemjet == false)
+    #expect(Microscope3DBacking(markedNoHasRemjet) == .remjetRemoved)
+
+    // Unmarked file omits remjetRemoved and still loads through AddonLibrary.
+    var unmarked = liminal
+    unmarked.id = "unmarked_film"
+    unmarked.remjetRemoved = nil
+    unmarked.hasRemjet = false
+    try unmarked.validate()
+    let unmarkedData = try JSONEncoder().encode(unmarked)
+    let unmarkedJSON = try #require(try JSONSerialization.jsonObject(with: unmarkedData) as? [String: Any])
+    #expect(unmarkedJSON["remjetRemoved"] == nil)
+    let unmarkedURL = dir.appendingPathComponent("unmarked_film.latentstock")
+    try unmarkedData.write(to: unmarkedURL)
+    let importedUnmarked = try addons.importAddon(from: unmarkedURL)
+    if case let .stock(loaded, _) = importedUnmarked {
+        #expect(loaded.id == "unmarked_film" && loaded.remjetRemoved == nil)
+    } else {
+        Issue.record("Expected imported unmarked stock")
+    }
+
+    // Contradictory file with both hasRemjet and remjetRemoved true is refused on validate() and importAddon().
+    var contradictory = liminal
+    contradictory.id = "bad_remjet_combo"
+    contradictory.hasRemjet = true
+    contradictory.remjetRemoved = true
+    let error = #expect(throws: AddonError.self) { try contradictory.validate() }
+    let message = error?.localizedDescription ?? ""
+    #expect(message.contains("bad_remjet_combo"))
+    #expect(message.contains("hasRemjet"))
+    #expect(message.contains("remjetRemoved"))
+    let badURL = dir.appendingPathComponent("bad_remjet_combo.latentstock")
+    try JSONEncoder().encode(contradictory).write(to: badURL)
+    let importError = #expect(throws: AddonError.self) { _ = try addons.importAddon(from: badURL) }
+    let importMsg = importError?.localizedDescription ?? ""
+    #expect(importMsg.contains("bad_remjet_combo") && importMsg.contains("hasRemjet") && importMsg.contains("remjetRemoved"))
+}
+
+@Test func microscope3DBackingIgnoresHalationSliderAndMatchesStockRule() throws {
+    let addons = makeStarterPackAddons()
+    let ctx = try makeTestContext()
+    let pipeline = try FilmPipeline(context: ctx, addons: addons)
+    let gray = makeUniformImage(width: 128, height: 128, value: 0.18)
+    let session = try FilmRenderSession(pipeline: pipeline, image: gray)
+    let layout = Microscope3DLayerLayout.compute(isBW: false, explode: 0, fovUm: 35)
+    let bwLayout = Microscope3DLayerLayout.compute(isBW: true, explode: 0, fovUm: 35)
+
+    // Liminal 640T at halationScale = 0.0 stays .remjetRemoved with translucent slab.
+    let liminalZero = try session.extractMicroscope3D(
+        options: RenderOptions(stockID: "liminal_640t", halationScale: 0.0, seed: 7),
+        centerNormX: 0.5, centerNormY: 0.5, fovUm: 35.0
+    )
+    #expect(liminalZero.halationStrength.x == 0.0)
+    #expect(liminalZero.backing == .remjetRemoved)
+    #expect(liminalZero.backing.calloutTitle == " Remjet Removed (Halation) ")
+    #expect(liminalZero.backing.rowText == "Remjet removed")
+    #expect(liminalZero.backing.isTranslucent == true)
+    let limSlabs = Microscope3DGeometry.buildSlabGeometry(halfFov: 17.5, layout: layout, isBW: false, backing: liminalZero.backing)
+    #expect(limSlabs.opaqueBack.isEmpty)
+    #expect(limSlabs.translucent.count > 0)
+
+    // Portra 400 at halationScale = 2.5 stays .antiHalationDye with opaque slab even when scaled red halation > 0.12.
+    var portra = try addons.stock(id: "portra_400")
+    portra.optics.halationStrength[0] = 0.06
+    let customAddons = AddonLibrary(userAddonsRoot: FileManager.default.temporaryDirectory.appendingPathComponent("latent-backing-\(UUID().uuidString)", isDirectory: true))
+    defer { try? FileManager.default.removeItem(at: customAddons.userAddonsRoot) }
+    try customAddons.ensureDirectoriesExist()
+    try JSONEncoder().encode(portra).write(to: customAddons.stocksDirectory.appendingPathComponent("portra_400.latentstock"))
+
+    // Aerocolor IV-style unmarked stock: red halation 0.14, hasRemjet false.
+    var aerocolor = try addons.stock(id: "liminal_640t")
+    aerocolor.id = "aerocolor_like"
+    aerocolor.name = "Aerocolor Like"
+    aerocolor.hasRemjet = false
+    aerocolor.remjetRemoved = nil
+    aerocolor.optics.halationStrength = [0.14, 0.03, 0.005]
+    try aerocolor.validate()
+    try JSONEncoder().encode(aerocolor).write(to: customAddons.stocksDirectory.appendingPathComponent("aerocolor_like.latentstock"))
+    customAddons.reload()
+
+    let customPipeline = try FilmPipeline(context: ctx, addons: customAddons)
+    let customSession = try FilmRenderSession(pipeline: customPipeline, image: gray)
+
+    let portraHigh = try customSession.extractMicroscope3D(
+        options: RenderOptions(stockID: "portra_400", halationScale: 2.5, seed: 7),
+        centerNormX: 0.5, centerNormY: 0.5, fovUm: 35.0
+    )
+    #expect(portraHigh.halationStrength.x > 0.12)
+    #expect(portraHigh.backing == .antiHalationDye)
+    #expect(portraHigh.backing.calloutTitle == " Anti-Halation Backing ")
+    #expect(portraHigh.backing.rowText == "Anti-halation dye")
+    #expect(portraHigh.backing.isTranslucent == false)
+    let portraSlabs = Microscope3DGeometry.buildSlabGeometry(halfFov: 17.5, layout: layout, isBW: false, backing: portraHigh.backing)
+    #expect(!portraSlabs.opaqueBack.isEmpty)
+
+    let aeroZero = try customSession.extractMicroscope3D(
+        options: RenderOptions(stockID: "aerocolor_like", halationScale: 0.0, seed: 7),
+        centerNormX: 0.5, centerNormY: 0.5, fovUm: 35.0
+    )
+    #expect(aeroZero.backing == .noAntiHalationLayer)
+    #expect(aeroZero.backing.calloutTitle == " No Anti-Halation Layer ")
+    #expect(aeroZero.backing.rowText == "No anti-halation layer")
+    #expect(aeroZero.backing.isTranslucent == true)
+    let aeroSlabs = Microscope3DGeometry.buildSlabGeometry(halfFov: 17.5, layout: layout, isBW: false, backing: aeroZero.backing)
+    #expect(aeroSlabs.opaqueBack.isEmpty)
+
+    // B&W stays .blackAndWhite with opaque slab.
+    let trix = try session.extractMicroscope3D(
+        options: RenderOptions(stockID: "trix_400", halationScale: 2.5, seed: 7),
+        centerNormX: 0.5, centerNormY: 0.5, fovUm: 35.0
+    )
+    #expect(trix.backing == .blackAndWhite)
+    #expect(trix.backing.calloutTitle == " Anti-Halation Coat ")
+    #expect(trix.backing.rowText == "Anti-halation dye")
+    #expect(trix.backing.isTranslucent == false)
+    let bwSlabs = Microscope3DGeometry.buildSlabGeometry(halfFov: 17.5, layout: bwLayout, isBW: true, backing: trix.backing)
+    #expect(!bwSlabs.opaqueBack.isEmpty)
+
+    // Vision3 500T stays .carbonRemjet with opaque slab.
+    let v3 = try session.extractMicroscope3D(
+        options: RenderOptions(stockID: "vision3_500t", halationScale: 2.5, seed: 7),
+        centerNormX: 0.5, centerNormY: 0.5, fovUm: 35.0
+    )
+    #expect(v3.backing == .carbonRemjet)
+    #expect(v3.backing.calloutTitle == " Carbon Remjet Coat ")
+    #expect(v3.backing.rowText == "Carbon remjet")
+    #expect(v3.backing.isTranslucent == false)
+    let v3Slabs = Microscope3DGeometry.buildSlabGeometry(halfFov: 17.5, layout: layout, isBW: false, backing: v3.backing)
+    #expect(!v3Slabs.opaqueBack.isEmpty)
 }

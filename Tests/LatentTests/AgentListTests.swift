@@ -193,6 +193,7 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
             json["id"] = id
             json["name"] = name
             json["description"] = description
+            json.removeValue(forKey: "remjetRemoved")
             try JSONSerialization.data(withJSONObject: json, options: .sortedKeys).write(to: url)
             return url
         }
@@ -214,5 +215,48 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         let byID = Dictionary(try rows(films).map { row in (row["id"].flatMap { if case let .string(id) = $0 { id } else { nil } } ?? "", row) }) { a, _ in a }
         #expect(byID["stock:test_agent_split"]?["description"] == "Soft contrast, muted greens.")
         #expect(byID["stock:test_agent_whole"]?["description"] == "Single paragraph without an empty line.")
+    }
+
+    @Test func listFilmsReportsRemjetRemovedForMarkedStocksAndRecipesOnly() async throws {
+        let rig = try await AgentRig([], session: false)
+
+        func makeStock(id: String, name: String, hasRemjet: Bool, remjetRemoved: Bool?, halationR: Double) throws -> URL {
+            let url = rig.app.dir.appendingPathComponent("\(id).latentstock")
+            try AddonLibrary.shared.exportStockTemplate(from: "liminal_640t", to: url)
+            var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            json["id"] = id
+            json["name"] = name
+            json["hasRemjet"] = hasRemjet
+            if let remjetRemoved {
+                json["remjetRemoved"] = remjetRemoved
+            } else {
+                json.removeValue(forKey: "remjetRemoved")
+            }
+            if var optics = json["optics"] as? [String: Any] {
+                optics["halationStrength"] = [halationR, 0.02, 0.0]
+                json["optics"] = optics
+            }
+            try JSONSerialization.data(withJSONObject: json, options: .sortedKeys).write(to: url)
+            return url
+        }
+
+        let aeroURL = try makeStock(id: "test_aero_like", name: "Aerocolor Like", hasRemjet: false, remjetRemoved: nil, halationR: 0.14)
+        let cineURL = try makeStock(id: "test_cine_remjet", name: "Cine With Remjet", hasRemjet: true, remjetRemoved: nil, halationR: 0.02)
+        rig.model.importAddons(urls: [aeroURL, cineURL], mayApply: false)
+
+        let markedRecipeURL = rig.app.dir.appendingPathComponent("marked_recipe.latentrecipe")
+        try JSONEncoder().encode(DarkroomRecipe(id: "marked_recipe", name: "Marked Recipe", stockID: "liminal_640t")).write(to: markedRecipeURL)
+        let unmarkedRecipeURL = rig.app.dir.appendingPathComponent("unmarked_recipe.latentrecipe")
+        try JSONEncoder().encode(DarkroomRecipe(id: "unmarked_recipe", name: "Unmarked Recipe", stockID: "test_aero_like")).write(to: unmarkedRecipeURL)
+        rig.model.importAddons(urls: [markedRecipeURL, unmarkedRecipeURL], mayApply: false)
+
+        try await rig.start()
+        let films = await rig.call("list_films")
+        let byID = Dictionary(try rows(films).map { row in (row["id"].flatMap { if case let .string(id) = $0 { id } else { nil } } ?? "", row) }) { a, _ in a }
+        #expect(byID["stock:liminal_640t"]?["remjet_removed"] == .bool(true))
+        #expect(byID["recipe:marked_recipe"]?["remjet_removed"] == .bool(true))
+        #expect(byID["stock:test_aero_like"]?["remjet_removed"] == nil)
+        #expect(byID["stock:test_cine_remjet"]?["remjet_removed"] == nil)
+        #expect(byID["recipe:unmarked_recipe"]?["remjet_removed"] == nil)
     }
 }

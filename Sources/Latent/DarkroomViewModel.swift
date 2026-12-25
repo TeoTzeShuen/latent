@@ -2953,12 +2953,14 @@ final class DarkroomViewModel {
 
     /// Stocks grouped by kind (load order within a group), then recipes.
     func stripItems(for stocks: [LoadedStock]) -> [FilmStripItem] {
+        let markedStockIDs = Set(loadedStocks.lazy.filter { $0.profile.remjetRemoved == true }.map(\.profile.id))
         let stockItems = stocks.map { item in
             FilmStripItem(
                 id: "stock:\(item.profile.id)",
                 title: item.profile.name,
                 group: .stock(StockGroup(item.profile)),
-                kind: .stock(id: item.profile.id, fileURL: item.source.fileURL)
+                kind: .stock(id: item.profile.id, fileURL: item.source.fileURL),
+                remjetRemoved: item.profile.remjetRemoved == true
             )
         }
         let sortedStocks = stockItems.enumerated().sorted { a, b in
@@ -2969,7 +2971,8 @@ final class DarkroomViewModel {
                 id: "recipe:\(item.recipe.id)",
                 title: item.recipe.name,
                 group: .recipes,
-                kind: .recipe(item.recipe, fileURL: item.source.fileURL)
+                kind: .recipe(item.recipe, fileURL: item.source.fileURL),
+                remjetRemoved: markedStockIDs.contains(item.recipe.stockID)
             )
         }
         return sortedStocks + recipeItems
@@ -3265,7 +3268,7 @@ final class DarkroomViewModel {
 }
 
 extension FilmStockProfile {
-    /// "Kodak Portra 400" → "Portra 400"; "Liminal 640T (Remjet-Free Tungsten)" → "Liminal 640T".
+    /// "Kodak Portra 400" → "Portra 400"; "Liminal 640T (Vision3 500T)" → "Liminal 640T".
     var shortName: String {
         var name = name
         if let paren = name.firstIndex(of: "(") {

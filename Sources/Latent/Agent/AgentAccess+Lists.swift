@@ -196,6 +196,7 @@ extension AgentAccess {
                 ("film", recipe.map { _ in .string(stock?.name ?? stockID) }),
                 ("iso", stock.map { .number(Double($0.iso)) }),
                 ("balance", stock.map { .string("\($0.balancedKelvin < 4500 ? "tungsten" : "daylight") \(Int($0.balancedKelvin)) K") }),
+                ("remjet_removed", stock?.remjetRemoved == true ? .bool(true) : nil),
                 ("white_balance", recipe?.whiteBalanceKelvin.map { .string("\(Int($0)) K") }),
                 ("exposure", exposure == 0 ? nil : .number(Self.rounded(exposure))),
                 ("description", description.map { .string($0) }),

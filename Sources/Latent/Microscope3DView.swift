@@ -51,8 +51,7 @@ final class Microscope3DNSView: NSView {
         let fovUm: Float
         let explode: Float
         let isBW: Bool
-        let hasRemjet: Bool
-        let halationR: Float
+        let backing: Microscope3DBacking
     }
 
     private var crystalMeshBuffer: MTLBuffer?
@@ -368,15 +367,13 @@ final class Microscope3DNSView: NSView {
         halfFov: Float,
         layout: LayerStackLayout,
         isBW: Bool,
-        hasRemjet: Bool,
-        halationR: Float
+        backing: Microscope3DBacking
     ) -> Microscope3DSlabGeometry {
         Microscope3DGeometry.buildSlabGeometry(
             halfFov: halfFov,
             layout: layout,
             isBW: isBW,
-            hasRemjet: hasRemjet,
-            halationR: halationR
+            backing: backing
         )
     }
 
@@ -556,33 +553,27 @@ final class Microscope3DNSView: NSView {
             let tint: NSColor
         }
 
+        let backTint: NSColor = switch data.backing {
+        case .blackAndWhite: NSColor(red: 0.65, green: 0.65, blue: 0.68, alpha: 1)
+        case .carbonRemjet: NSColor(red: 0.72, green: 0.74, blue: 0.78, alpha: 1)
+        case .remjetRemoved, .noAntiHalationLayer: NSColor(red: 1.0, green: 0.45, blue: 0.28, alpha: 1)
+        case .antiHalationDye: NSColor(red: 0.72, green: 0.70, blue: 0.70, alpha: 1)
+        }
         var specs: [LayerSpec] = []
         if data.isBW {
             specs = [
                 LayerSpec(text: " Gelatin + AgX Emulsion ", y: 0.5 * (layout.redMinY + layout.redMaxY), tint: NSColor(red: 0.88, green: 0.90, blue: 0.94, alpha: 1)),
                 LayerSpec(text: " Film Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.72, green: 0.76, blue: 0.84, alpha: 1)),
-                LayerSpec(text: " Anti-Halation Coat ", y: 0.5 * (layout.backMinY + layout.backMaxY), tint: NSColor(red: 0.65, green: 0.65, blue: 0.68, alpha: 1))
+                LayerSpec(text: data.backing.calloutTitle, y: 0.5 * (layout.backMinY + layout.backMaxY), tint: backTint)
             ]
         } else {
-            let backTitle: String
-            let backTint: NSColor
-            if data.hasRemjet {
-                backTitle = " Carbon Remjet Coat "
-                backTint = NSColor(red: 0.72, green: 0.74, blue: 0.78, alpha: 1)
-            } else if data.halationStrength.x > 0.12 {
-                backTitle = " Remjet Removed (Halation) "
-                backTint = NSColor(red: 1.0, green: 0.45, blue: 0.28, alpha: 1)
-            } else {
-                backTitle = " Anti-Halation Backing "
-                backTint = NSColor(red: 0.72, green: 0.70, blue: 0.70, alpha: 1)
-            }
             specs = [
                 LayerSpec(text: " Blue-Sens → Yellow Dye ", y: 0.5 * (layout.blueMinY + layout.blueMaxY), tint: NSColor(red: 0.48, green: 0.76, blue: 1.0, alpha: 1)),
                 LayerSpec(text: " Yellow Filter ", y: 0.5 * (layout.yFilterMinY + layout.yFilterMaxY), tint: NSColor(red: 1.0, green: 0.86, blue: 0.30, alpha: 1)),
                 LayerSpec(text: " Green-Sens → Magenta ", y: 0.5 * (layout.greenMinY + layout.greenMaxY), tint: NSColor(red: 0.46, green: 0.94, blue: 0.56, alpha: 1)),
                 LayerSpec(text: " Red-Sens → Cyan Dye ", y: 0.5 * (layout.redMinY + layout.redMaxY), tint: NSColor(red: 1.0, green: 0.46, blue: 0.40, alpha: 1)),
                 LayerSpec(text: " Film Base (~125 µm) ", y: 0.5 * (layout.baseMinY + layout.baseMaxY), tint: NSColor(red: 0.82, green: 0.74, blue: 0.66, alpha: 1)),
-                LayerSpec(text: backTitle, y: 0.5 * (layout.backMinY + layout.backMaxY), tint: backTint)
+                LayerSpec(text: data.backing.calloutTitle, y: 0.5 * (layout.backMinY + layout.backMaxY), tint: backTint)
             ]
         }
 
@@ -669,15 +660,13 @@ final class Microscope3DNSView: NSView {
         fovUm: Float,
         layout: LayerStackLayout,
         isBW: Bool,
-        hasRemjet: Bool,
-        halationR: Float
+        backing: Microscope3DBacking
     ) {
         let key = SlabCacheKey(
             fovUm: fovUm,
             explode: explode,
             isBW: isBW,
-            hasRemjet: hasRemjet,
-            halationR: halationR
+            backing: backing
         )
         if slabCacheKey == key { return }
 
@@ -685,8 +674,7 @@ final class Microscope3DNSView: NSView {
             halfFov: 0.5 * fovUm,
             layout: layout,
             isBW: isBW,
-            hasRemjet: hasRemjet,
-            halationR: halationR
+            backing: backing
         )
 
         func makeVertexBuffer<T>(_ verts: [T]) -> MTLBuffer? {
@@ -814,8 +802,7 @@ final class Microscope3DNSView: NSView {
                 fovUm: fovUm,
                 layout: layout,
                 isBW: data.isBW,
-                hasRemjet: data.hasRemjet,
-                halationR: data.halationStrength.x
+                backing: data.backing
             )
 
             // 1. Opaque back coat / remjet slab (depth write ON)
@@ -1307,7 +1294,7 @@ private struct CutawayInspector: View {
                                 .controlSize(.small)
                             statRow("Rendered", DarkroomViewModel.formatCrystals(UInt64(d.instanceCount)))
                             statRow("Grain habit", d.grainHabit.rawValue.capitalized)
-                            statRow("Backing", d.hasRemjet ? "Carbon remjet" : (d.halationStrength.x > 0.12 ? "Remjet removed" : "Anti-halation dye"))
+                            statRow("Backing", d.backing.rowText)
                             statRow("Red halation", String(format: "%.0f%%", d.halationStrength.x * 100.0))
                             statRow("Extract", DarkroomViewModel.formatMs(d.gpuMilliseconds) + " GPU")
                         }
