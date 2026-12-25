@@ -32,7 +32,7 @@ struct RemjetBadge: View {
     var body: some View {
         let width = height * 1.25
         let shape = RoundedRectangle(cornerRadius: height * 0.3, style: .continuous)
-        let slashWidth = height * 0.065
+        let slashWidth = height * 0.08
         let redEdgeWidth = height * 0.030
         let borderWidth = height * 0.040
         let slash = Path { path in
