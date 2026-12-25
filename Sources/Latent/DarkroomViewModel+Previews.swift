@@ -137,7 +137,10 @@ extension DarkroomViewModel {
             frames[i].fullWidth = small.fullWidth
             frames[i].fullHeight = small.fullHeight
             scheduleCatalogSave()
-            if id == stripFrameID, library.tab == .lightTable { scheduleStripRender(delay: 0.05) }
+            if id == stripFrameID, library.tab == .lightTable {
+                scheduleStripRender(delay: 0.05)
+                stockInspector.schedulePhotoRefresh()
+            }
             return true
         } catch {
             guard !Task.isCancelled, let i = library.index(of: id) else { return true }

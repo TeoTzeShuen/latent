@@ -6,6 +6,80 @@ import SwiftUI
 @MainActor @Observable final class StockWindowState {
     var search = ""
     var selectedID: String?
+    var isOpen = false
+    var isComparing = false
+    var showCurves = false
+    var showSource = false
+
+    func prepareOnOpen(defaultStockID: String) {
+        isOpen = true
+        if selectedID == nil {
+            selectedID = defaultStockID
+        }
+    }
+}
+
+/// Pure window sizing and clamping math for showing and hiding the Stock window's inspector panel.
+enum StockWindowGeometry {
+    static let hiddenWidth: CGFloat = 440
+    static let hiddenMinWidth: CGFloat = 420
+    static let panelWidth: CGFloat = 380
+    static let shownWidth: CGFloat = hiddenWidth + panelWidth
+    static let shownMinWidth: CGFloat = hiddenMinWidth + panelWidth
+    static let minHeight: CGFloat = 320
+
+    static func minWidth(showingInspector: Bool) -> CGFloat {
+        showingInspector ? shownMinWidth : hiddenMinWidth
+    }
+
+    /// Computes the next window frame when toggling the inspector panel, keeping the list width and staying inside `screenVisibleFrame`.
+    static func resizedFrame(
+        current: NSRect,
+        showingInspector: Bool,
+        screenVisibleFrame: NSRect
+    ) -> NSRect {
+        let minW = minWidth(showingInspector: showingInspector)
+        let rawWidth = showingInspector
+            ? current.width + panelWidth
+            : current.width - panelWidth
+        let maxWidth = max(screenVisibleFrame.width, 0)
+        let width = min(max(rawWidth, minW), maxWidth)
+        var originX = current.origin.x
+        if originX + width > screenVisibleFrame.maxX {
+            originX = screenVisibleFrame.maxX - width
+        }
+        if originX < screenVisibleFrame.minX {
+            originX = screenVisibleFrame.minX
+        }
+        return NSRect(x: originX, y: current.origin.y, width: width, height: current.height)
+    }
+
+    /// Ensures an initially attached window matches `showingInspector` and stays within `screenVisibleFrame`.
+    static func initialFrame(
+        current: NSRect,
+        showingInspector: Bool,
+        screenVisibleFrame: NSRect
+    ) -> NSRect {
+        let minW = minWidth(showingInspector: showingInspector)
+        let rawWidth: CGFloat
+        if showingInspector && current.width < shownMinWidth {
+            rawWidth = current.width + panelWidth
+        } else if !showingInspector && current.width >= shownMinWidth {
+            rawWidth = current.width - panelWidth
+        } else {
+            rawWidth = current.width
+        }
+        let maxWidth = max(screenVisibleFrame.width, 0)
+        let width = min(max(rawWidth, minW), maxWidth)
+        var originX = current.origin.x
+        if originX + width > screenVisibleFrame.maxX {
+            originX = screenVisibleFrame.maxX - width
+        }
+        if originX < screenVisibleFrame.minX {
+            originX = screenVisibleFrame.minX
+        }
+        return NSRect(x: originX, y: current.origin.y, width: width, height: current.height)
+    }
 }
 
 /// One group of the Stock window's list.
@@ -36,6 +110,121 @@ struct StockWindowView: View {
 
     var body: some View {
         let groups = model.stockWindowGroups(search: state.search)
+        let showInspector = model.stockSettings.showInspector
+        HStack(spacing: 0) {
+            listPane(groups: groups)
+                .frame(minWidth: StockWindowGeometry.hiddenMinWidth, maxWidth: .infinity)
+            if showInspector {
+                StockInspectorPanel(
+                    model: model,
+                    state: state,
+                    inspector: model.stockInspector,
+                    selectedStock: selectedStock
+                )
+                .frame(width: StockWindowGeometry.panelWidth)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: 1)
+                }
+            }
+        }
+        .safeAreaBar(edge: .top) {
+            // Outside the disabled part, so that it isn't dimmed.
+            if model.isLocked {
+                Text(LatentSettingsView.lockedText)
+                    .font(.callout)
+                    .foregroundStyle(DarkroomTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 21)
+                    .padding(.vertical, 6)
+            }
+        }
+        .background { InspectorGround().ignoresSafeArea() }
+        .background { StockWindowFrameSynchronizer(showingInspector: showInspector) }
+        .background {
+            Button("Make Default") { if let id = selection { model.makeDefaultStock(id) } }
+                .keyboardShortcut(.return, modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+        .font(InspectorStyle.labelFont)
+        // Narrower, the search would leave the toolbar.
+        .frame(
+            minWidth: StockWindowGeometry.minWidth(showingInspector: showInspector),
+            minHeight: StockWindowGeometry.minHeight
+        )
+        .navigationTitle("Stocks")
+        .navigationSubtitle("\(model.enabledStocks.count) of \(model.loadedStocks.count) films on")
+        .toolbar {
+            // Separate items so macOS 26 measures each width fresh when toggling instead of overlapping the Inspector button.
+            if showInspector {
+                ToolbarItem(placement: .primaryAction) {
+                    searchField(prompt: "Search films", width: 110, spacing: 6, horizontalPadding: 10)
+                }
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    searchField(prompt: "Search", width: 68, spacing: 4, horizontalPadding: 5)
+                }
+            }
+            // Without this, macOS merges the disabled Search field into the inspector button's glass while locked.
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.stockSettings.showInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.trailing")
+                }
+                .foregroundStyle(showInspector ? DarkroomTheme.amber : .primary)
+                .tint(showInspector ? DarkroomTheme.amber : nil)
+                .help("Show or hide the film inspector")
+            }
+        }
+        .onAppear {
+            state.prepareOnOpen(defaultStockID: model.defaultStockID)
+            syncInspector()
+        }
+        .onChange(of: selection) { _, _ in
+            state.isComparing = false
+            syncInspector()
+        }
+        .onChange(of: showInspector) { _, _ in
+            syncInspector()
+        }
+        .onChange(of: model.inspectorFrameID) { _, _ in
+            refreshInspectorPhotoIfReady()
+        }
+        .onChange(of: model.library.tab) { _, _ in
+            refreshInspectorPhotoIfReady()
+        }
+        .onChange(of: model.isLoadingFrame) { _, isLoading in
+            if !isLoading { refreshInspectorPhotoIfReady() }
+        }
+        .onChange(of: model.defaultStockID) { _, _ in
+            refreshInspectorPhotoIfReady()
+        }
+        .onDisappear {
+            state.isOpen = false
+            state.isComparing = false
+            model.stockInspector.isActive = false
+            state.search = ""
+            state.selectedID = nil
+        }
+    }
+
+    private func searchField(prompt: String, width: CGFloat, spacing: CGFloat, horizontalPadding: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            Image(systemName: "magnifyingglass").foregroundStyle(DarkroomTheme.secondaryText)
+            TextField("Search films", text: $state.search, prompt: Text(prompt))
+                .textFieldStyle(.plain)
+                .frame(width: width)
+        }
+        .padding(.horizontal, horizontalPadding)
+        .disabled(model.isLocked)
+    }
+
+    private func listPane(groups: [StockWindowGroup]) -> some View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: Self.cardGap) {
@@ -61,51 +250,25 @@ struct StockWindowView: View {
                 return .handled
             }
         }
-        .safeAreaBar(edge: .top) {
-            // Outside the disabled part, so that it isn't dimmed.
-            if model.isLocked {
-                Text(LatentSettingsView.lockedText)
-                    .font(.callout)
-                    .foregroundStyle(DarkroomTheme.amber)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 21)
-                    .padding(.vertical, 6)
-            }
-        }
-        .background { InspectorGround().ignoresSafeArea() }
-        .background {
-            Button("Make Default") { if let id = selection { model.makeDefaultStock(id) } }
-                .keyboardShortcut(.return, modifiers: .command)
-                .opacity(0)
-                .accessibilityHidden(true)
-        }
-        .font(InspectorStyle.labelFont)
-        // Narrower, the search would leave the toolbar.
-        .frame(minWidth: 420, minHeight: 320)
-        .navigationTitle("Stocks")
-        .navigationSubtitle("\(model.enabledStocks.count) of \(model.loadedStocks.count) films on")
-        .toolbar {
-            // As in the Light Table.
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(DarkroomTheme.secondaryText)
-                    TextField("Search films", text: $state.search, prompt: Text("Search films"))
-                        .textFieldStyle(.plain)
-                        .frame(width: 110)
-                }
-                .padding(.horizontal, 10)
-                .disabled(model.isLocked)
-            }
-        }
-        .onDisappear {
-            state.search = ""
-            state.selectedID = nil
-        }
+    }
+
+    private func syncInspector() {
+        model.stockInspector.selectedStockID = selection
+        model.stockInspector.isActive = state.isOpen && model.stockSettings.showInspector
+    }
+
+    private func refreshInspectorPhotoIfReady() {
+        guard model.stockInspector.isActive, !model.isLoadingFrame else { return }
+        model.stockInspector.scheduleRender()
     }
 
     /// The selected film, unless the search hides it.
     private var selection: String? { visibleIDs.first { $0 == state.selectedID } }
+
+    private var selectedStock: LoadedStock? {
+        guard let id = selection else { return nil }
+        return model.loadedStocks.first { $0.profile.id == id }
+    }
 
     /// Looked up when a key is pressed: the shortcut's button can hold on to an older list.
     private var visibleIDs: [String] { model.stockWindowGroups(search: state.search).flatMap(\.stocks).map(\.profile.id) }
@@ -261,6 +424,115 @@ struct StockWindowView: View {
     }
 }
 
+/// Resizes the Stock window cleanly when the inspector panel is attached, shown, or hidden.
+private struct StockWindowFrameSynchronizer: NSViewRepresentable {
+    let showingInspector: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.sync(view: view, showingInspector: showingInspector)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.sync(view: view, showingInspector: showingInspector)
+    }
+
+    @MainActor final class Coordinator {
+        private var lastShowingInspector: Bool?
+        private var savedListWidth: CGFloat?
+        private var isUpdating = false
+        private var isToggling = false
+        private weak var observedWindow: NSWindow?
+        nonisolated(unsafe) private var resizeObserver: NSObjectProtocol?
+
+        deinit {
+            if let resizeObserver {
+                NotificationCenter.default.removeObserver(resizeObserver)
+            }
+        }
+
+        private func observeResize(of window: NSWindow) {
+            guard observedWindow !== window else { return }
+            if let resizeObserver {
+                NotificationCenter.default.removeObserver(resizeObserver)
+            }
+            observedWindow = window
+            resizeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window, !self.isUpdating, !self.isToggling,
+                          let showing = self.lastShowingInspector else { return }
+                    let width = window.frame.width
+                    self.savedListWidth = showing
+                        ? max(StockWindowGeometry.hiddenMinWidth, width - StockWindowGeometry.panelWidth)
+                        : max(StockWindowGeometry.hiddenMinWidth, width)
+                }
+            }
+        }
+
+        func sync(view: NSView, showingInspector: Bool) {
+            guard !isUpdating else { return }
+            if let previous = lastShowingInspector, previous != showingInspector {
+                // Ignore any intermediate resize SwiftUI emits while updating minWidth before our frame adjustment runs.
+                isToggling = true
+            }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let window = view.window else { return }
+                self.observeResize(of: window)
+                let minW = StockWindowGeometry.minWidth(showingInspector: showingInspector)
+                window.contentMinSize = NSSize(width: minW, height: StockWindowGeometry.minHeight)
+
+                let previous = self.lastShowingInspector
+                defer {
+                    self.lastShowingInspector = showingInspector
+                    self.isToggling = false
+                }
+
+                guard let screen = window.screen else { return }
+                let target: NSRect
+                if let previous {
+                    guard previous != showingInspector else { return }
+                    let listWidth = self.savedListWidth ?? (
+                        previous
+                            ? max(StockWindowGeometry.hiddenMinWidth, window.frame.width - StockWindowGeometry.panelWidth)
+                            : max(StockWindowGeometry.hiddenMinWidth, window.frame.width)
+                    )
+                    // Feed the pre-toggle width so SwiftUI's minWidth bump cannot double-add `panelWidth`.
+                    let baseWidth = showingInspector ? listWidth : listWidth + StockWindowGeometry.panelWidth
+                    let baseFrame = NSRect(x: window.frame.origin.x, y: window.frame.origin.y, width: baseWidth, height: window.frame.height)
+                    target = StockWindowGeometry.resizedFrame(
+                        current: baseFrame,
+                        showingInspector: showingInspector,
+                        screenVisibleFrame: screen.visibleFrame
+                    )
+                } else {
+                    target = StockWindowGeometry.initialFrame(
+                        current: window.frame,
+                        showingInspector: showingInspector,
+                        screenVisibleFrame: screen.visibleFrame
+                    )
+                }
+
+                if abs(target.origin.x - window.frame.origin.x) > 0.5
+                    || abs(target.width - window.frame.width) > 0.5 {
+                    self.isUpdating = true
+                    window.setFrame(target, display: true)
+                    self.isUpdating = false
+                }
+                self.savedListWidth = showingInspector
+                    ? max(StockWindowGeometry.hiddenMinWidth, window.frame.width - StockWindowGeometry.panelWidth)
+                    : max(StockWindowGeometry.hiddenMinWidth, window.frame.width)
+            }
+        }
+    }
+}
+
 /// The shade behind the main window's inspector. The inspector's own glass only comes with a split view; this material looks the same.
 private struct InspectorGround: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
@@ -283,9 +555,19 @@ extension DarkroomViewModel {
     /// Groups and order are the film strip's. A group in which nothing is found is left out.
     func stockWindowGroups(search: String) -> [StockWindowGroup] {
         let words = search.split(whereSeparator: \.isWhitespace)
+        func isNamed(_ film: FilmStockProfile) -> Bool { words.allSatisfy { film.name.localizedStandardContains($0) } }
+        // Descriptions name other films to compare with, so they only count when no film's name matches.
+        let namesOnly = loadedStocks.contains { isNamed($0.profile) }
         return StockGroup.allCases.compactMap { group in
             let all = loadedStocks.filter { StockGroup($0.profile) == group }
-            let found = all.filter { stock in words.allSatisfy { stock.profile.name.localizedStandardContains($0) } }
+            let found = all.filter { stock in
+                if namesOnly { return isNamed(stock.profile) }
+                let look = stock.profile.lookDescription
+                return words.allSatisfy { word in
+                    stock.profile.name.localizedStandardContains(word)
+                        || (look?.localizedStandardContains(word) == true)
+                }
+            }
             if found.isEmpty { return nil }
             return StockWindowGroup(
                 group: group, enabledCount: all.count { isStockEnabled($0.profile.id) }, count: all.count, stocks: found

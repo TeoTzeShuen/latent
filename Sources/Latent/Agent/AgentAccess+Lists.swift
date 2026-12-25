@@ -171,7 +171,7 @@ extension AgentAccess {
             case let .stock(id, _):
                 stockID = id
                 let stock = model.stocks.first { $0.id == id }
-                description = stock?.description
+                description = stock?.lookDescription
                 type = switch stock?.kind {
                 case .bwNegative: "black and white"
                 case .colorReversal: "slide"

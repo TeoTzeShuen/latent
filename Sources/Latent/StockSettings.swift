@@ -8,12 +8,15 @@ import Observation
     fileprivate(set) var disabledIDs: Set<String> { didSet { defaults.set(disabledIDs.sorted(), forKey: Key.disabled) } }
     /// The chosen default film, even while it isn't installed.
     fileprivate(set) var chosenDefaultID: String { didSet { defaults.set(chosenDefaultID, forKey: Key.chosenDefault) } }
+    /// Whether the Stock window's right-hand inspector panel is shown. Saved per Mac; shown at first.
+    var showInspector: Bool { didSet { defaults.set(showInspector, forKey: Key.showInspector) } }
 
     static let builtInDefaultID = "liminal_640t"
 
     enum Key {
         static let disabled = "disabledFilmStocks"
         static let chosenDefault = "defaultFilmStock"
+        static let showInspector = "showStockInspector"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -22,6 +25,7 @@ import Observation
         self.defaults = defaults
         disabledIDs = Set(defaults.object(forKey: Key.disabled) as? [String] ?? [])
         chosenDefaultID = defaults.object(forKey: Key.chosenDefault) as? String ?? Self.builtInDefaultID
+        showInspector = defaults.object(forKey: Key.showInspector) as? Bool ?? true
     }
 }
 

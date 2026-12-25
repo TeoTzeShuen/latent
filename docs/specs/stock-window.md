@@ -56,7 +56,7 @@ films look and export exactly as before; and when a new default film shows up on
   Tooltip: "Slow to develop". No seconds, because they depend on the Mac and the photo.
 - **Right click:** Make Default, Show in Finder (not for the built-in film). No Remove.
 - ISO and colour balance are in a row's tooltip.
-- **Search** filters by name; the counts stay those of all films.
+- **Search** filters by name, or by the first paragraph of the description if no name matches; the counts stay those of all films.
 - Resizable. It doesn't open by itself at launch, and closes with the main window, so that Latent still quits then.
 - While an agent works the window is locked, with the same sentence as Settings.
 
@@ -110,7 +110,7 @@ Then the whole suite, and a run in the test app (never on the user's catalog or 
 ## 7. Not in this version
 
 Papers, LUTs and recipes; turning a whole group on or off; disabling from the strip; renaming; removing several films; pointing out the same
-film from two packs; a default recipe or default settings; thumbnails or a detail pane.
+film from two packs; a default recipe or default settings. (The inspector panel is specified in `stock-inspector.md`.)
 
 ## 8. Outcome
 
@@ -120,6 +120,6 @@ film from two packs; a default recipe or default settings; thumbnails or a detai
 - Films copied into the add-ons folder by hand keep their old switch; only Import turns a new film on.
 - Keys: arrows select, Space switches, ⌘↩ makes the selected film the default, ⌘F goes to the search. Undo and the menu's plain keys do nothing in this window.
 - The window closes one turn after the main one: SwiftUI closes and shows the main window again when a file is opened from the Finder.
-- At least 420 points wide; below that the search leaves the toolbar.
+- At least 420 points wide when the inspector is hidden (800 when shown); below that the search leaves the toolbar.
 - With 2000 photos and 51 films (median): opens in 72 ms, a switch takes 36 ms.
 - Known: after an agent's session, search text typed before it stays slightly dimmed until the next key. Not checked: VoiceOver by ear, macOS 26.

@@ -267,6 +267,13 @@ actor RenderWorker {
     func removeCachedProxies(frameID: UUID) {
         proxyCache.removeAll { $0.frameID == frameID }
         if tableStrip?.source.frameID == frameID { tableStrip = nil }
+        switch inspectorPhotoSession?.key {
+        case let .activeProxy(key) where key.frameID == frameID,
+             let .image(key) where key.frameID == frameID:
+            inspectorPhotoSession = nil
+        default:
+            break
+        }
     }
 
     /// True when a Develop of the active frame must first decode the full-resolution image.
@@ -333,6 +340,121 @@ actor RenderWorker {
 
     /// Session of the Light Table's film strip (the focused photo, which needn't be the active frame).
     private var tableStrip: (source: ProxyCacheKey, session: FilmRenderSession)?
+    /// Isolated sessions for the Stock window inspector so its renders never disturb Darkroom or strip sessions.
+    private var inspectorPhotoSession: (key: InspectorPhotoCacheKey, session: FilmRenderSession)?
+    private var inspectorSyntheticChart: LinearImage?
+    private var inspectorGrainSession: FilmRenderSession?
+
+    func clearInspectorCaches() {
+        inspectorPhotoSession = nil
+        inspectorGrainSession = nil
+    }
+
+    func renderInspectorPhoto(
+        source: InspectorPhotoSource,
+        options: RenderOptions,
+        crop: FrameCrop?,
+        maxLongEdge: Int = 800
+    ) throws -> CGImage? {
+        let session: FilmRenderSession
+        switch source {
+        case let .activeProxy(frameID, key):
+            guard activeFrameID == frameID, let proxy = activeProxy else { return nil }
+            let cacheKey = InspectorPhotoCacheKey.activeProxy(key)
+            if let existing = inspectorPhotoSession, existing.key == cacheKey {
+                session = existing.session
+            } else {
+                let created = try FilmRenderSession(pipeline: pipeline, image: proxy.downsampled(maxLongEdge: maxLongEdge))
+                inspectorPhotoSession = (cacheKey, created)
+                session = created
+            }
+        case let .image(key, image):
+            let cacheKey = InspectorPhotoCacheKey.image(key)
+            if let existing = inspectorPhotoSession, existing.key == cacheKey {
+                session = existing.session
+            } else {
+                let created = try FilmRenderSession(pipeline: pipeline, image: image.downsampled(maxLongEdge: maxLongEdge))
+                inspectorPhotoSession = (cacheKey, created)
+                session = created
+            }
+        case .syntheticChart:
+            let cacheKey = InspectorPhotoCacheKey.syntheticChart
+            if let existing = inspectorPhotoSession, existing.key == cacheKey {
+                session = existing.session
+            } else {
+                let chart = inspectorSyntheticChart ?? RawLoader.makeSyntheticChart(width: 720, height: 480, colorSpace: .linearDisplayP3)
+                inspectorSyntheticChart = chart
+                let created = try FilmRenderSession(pipeline: pipeline, image: chart)
+                inspectorPhotoSession = (cacheKey, created)
+                session = created
+            }
+        }
+        var opts = options
+        opts.grainMode = .none
+        let (tex, _) = try session.renderTexture(options: opts)
+        return try makeDisplayP3CGImage(
+            from: try pipeline.cropped(tex, crop: crop),
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: maxLongEdge
+        )
+    }
+
+    func renderInspectorGrainPatch(stockID: String, fovMm: Float, outputSize: Int = 400) throws -> CGImage {
+        let session: FilmRenderSession
+        if let existing = inspectorGrainSession {
+            session = existing
+        } else {
+            let side = 64
+            var pixels = [Float](repeating: 0.18, count: side * side * 4)
+            for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = 1.0 }
+            let image = LinearImage(width: side, height: side, colorSpace: .linearDisplayP3, pixels: pixels)
+            let created = try FilmRenderSession(pipeline: pipeline, image: image)
+            inspectorGrainSession = created
+            session = created
+        }
+        let options = RenderOptions(stockID: stockID, readout: .scanner, grainMode: .crystal, seed: 42)
+        let (tex, _) = try session.renderMicroscopeTexture(
+            options: options,
+            centerNormX: 0.5,
+            centerNormY: 0.5,
+            fovMm: fovMm,
+            outputSize: outputSize
+        )
+        return try makeDisplayP3CGImage(
+            from: tex,
+            linearColorSpace: session.colorSpace.linearCGColorSpace,
+            maxLongEdge: outputSize
+        )
+    }
+
+    private func makeDisplayP3CGImage(
+        from texture: MTLTexture,
+        linearColorSpace: CGColorSpace,
+        maxLongEdge: Int
+    ) throws -> CGImage {
+        guard var image = CIImage(mtlTexture: texture, options: [.colorSpace: linearColorSpace]) else {
+            throw PreviewThumbnailError.textureUnreadable
+        }
+        // Flip Y from Metal's bottom-left origin so row 0 lands at the top of the CGImage.
+        let extent = image.extent
+        image = image.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -extent.height))
+        let longEdge = max(extent.width, extent.height)
+        if maxLongEdge > 0, longEdge > CGFloat(maxLongEdge) {
+            let scale = CGFloat(maxLongEdge) / longEdge
+            if let filter = CIFilter(name: "CILanczosScaleTransform") {
+                filter.setValue(image, forKey: kCIInputImageKey)
+                filter.setValue(scale, forKey: kCIInputScaleKey)
+                filter.setValue(1.0, forKey: kCIInputAspectRatioKey)
+                if let scaled = filter.outputImage { image = scaled }
+            }
+        }
+        guard let p3 = CGColorSpace(name: CGColorSpace.displayP3),
+              let cgImage = thumbnailCIContext().createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: p3)
+        else {
+            throw PreviewThumbnailError.encodingFailed
+        }
+        return cgImage
+    }
 
     /// Film-strip thumbnail for the Light Table from a small copy of the photo.
     func renderTableStripThumbnail(
@@ -551,6 +673,7 @@ final class DarkroomViewModel {
     let library = LibraryModel()
     let agent: AgentAccess
     let stockSettings: StockSettings
+    let stockInspector = StockInspector()
     /// An agent is at work: until its session ends, nothing else may change photos, the catalog, add-ons or settings.
     var isLocked: Bool { agent.session != nil }
     let loupeStore = LoupeStore()
@@ -799,7 +922,7 @@ final class DarkroomViewModel {
     /// The decode the open photo is waiting for.
     private var loadDecodeTask: Task<DecodedFrame, Error>?
     /// The open photo's file when it was last loaded, or failed to load.
-    private var loadedStamp: FileStamp?
+    private(set) var loadedStamp: FileStamp?
     // Preview queue (DarkroomViewModel+Previews.swift)
     var previewTask: Task<Void, Never>?
     var previewQueue: [UUID] = []
@@ -886,6 +1009,7 @@ final class DarkroomViewModel {
         library.model = self
         exportTab.model = self
         agent.model = self
+        stockInspector.model = self
         reloadAddons(triggerRender: false)
         if let initial = stocks.first(where: { $0.id == defaultStockID }) {
             self.stockID = initial.id
@@ -1371,6 +1495,7 @@ final class DarkroomViewModel {
         self.loadedPapers = AddonLibrary.shared.loadedPrintPapers
         self.loadedLUTs = AddonLibrary.shared.loadedLUTs
         self.loadedRecipes = AddonLibrary.shared.loadedRecipes
+        stockInspector.handleAddonsReloaded()
         // Photos whose film was missing show fallback thumbnails until it is installed.
         startLibrarySweep()
         self.addonWarnings = AddonLibrary.shared.loadWarnings
@@ -1847,6 +1972,7 @@ final class DarkroomViewModel {
             self.worker = w
             self.metalContext = ctx
             self.gpuInfo = info
+            if stockInspector.isActive { stockInspector.scheduleRender() }
 
             if !pendingLaunchURLs.isEmpty {
                 let queued = pendingLaunchURLs
@@ -2335,6 +2461,9 @@ final class DarkroomViewModel {
         scheduleHistogramUpdate()
         scheduleThumbnailUpdate()
         scheduleStripRender()
+        if stockInspector.isActive {
+            stockInspector.schedulePhotoRefresh()
+        }
         keepMicroscopeInsideCrop()
     }
 
@@ -2376,6 +2505,9 @@ final class DarkroomViewModel {
             scheduleMicroscope3DExtract()
         }
         scheduleStripRender()
+        if stockInspector.isActive {
+            stockInspector.schedulePhotoRefresh()
+        }
     }
 
     func scheduleProxyRender() {

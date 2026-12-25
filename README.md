@@ -61,11 +61,11 @@ Latent ships with **1 built-in film stock**, `liminal_640t`: an invented tungste
 
 Importing a stock, paper or recipe again replaces the installed one with the same `id`. A different LUT whose file name is taken is kept next to the first one, as `name_2`.
 
-**Stock → Manage Stocks…** opens a small window where you turn films off that you don't use: they leave the film strip and the film menu, but their files stay, and photos that use them look and export as before. It is also where you choose the default film, the one photos without a film get.
+**Stock → Manage Stocks…** opens a window where you turn films off that you don't use: they leave the film strip and the film menu, but their files stay, and photos that use them look and export as before. It is also where you choose the default film, the one photos without a film get. A panel beside the list shows the selected film on your photo, its grain, description, data and curves.
 
 ### Generating Additional MIT Packs
 
-[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy). It checks every profile against the app's main limits before writing. For 24 of the 35 color negatives upstream has no separate dye curves, so their dyes are estimated from the published neutral and D-min curves, as upstream does; each of those profiles says so in its description. Each pack includes the upstream licence text:
+[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy). It checks every profile against the app's main limits before writing. For 24 of the 35 color negatives upstream has no separate dye curves, so their dyes are estimated from the published neutral and D-min curves, as upstream does; each of those profiles says so in its description. How each film looks is described in [scripts/stock_descriptions.json](scripts/stock_descriptions.json), written from measured renders. Each pack includes the upstream licence text:
 
 ```bash
 # Generate all 4 MIT packs into Packs/Generated/

@@ -109,7 +109,10 @@ struct LatentApp: App {
             StockWindowView(model: model, state: stockWindow)
                 .preferredColorScheme(.dark)
         }
-        .defaultSize(width: 440, height: 690)
+        .defaultSize(
+            width: model.stockSettings.showInspector ? StockWindowGeometry.shownWidth : StockWindowGeometry.hiddenWidth,
+            height: 690
+        )
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
         // Next to a full-screen main window, not in a space of its own.

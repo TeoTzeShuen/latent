@@ -39,6 +39,8 @@ from typing import Any
 import numpy as np
 
 UPSTREAM_REPO = "https://github.com/JanLohse/spectral_film_lut.git"
+# How each film looks in Latent, by film ID, written from measurements of its renders (docs/specs/stock-inspector.md).
+LOOKS = json.loads((pathlib.Path(__file__).parent / "stock_descriptions.json").read_text(encoding="utf-8"))
 WAVELENGTHS = np.arange(380.0, 780.1, 5.0, dtype=np.float64)  # 81 bands, 380-780 nm
 BAND_COUNT = 81
 
@@ -728,13 +730,16 @@ def build_stock_profile(fd: Any) -> dict[str, Any] | None:
 
     grain = calibrate_grain(fd.rms, iso=iso, is_bw=is_bw, rms_curve=fd.rms_curve, is_reversal=is_reversal)
     stock_id = sanitize_id(fd.name)
+    name = fd.name.replace("Trix-X", "Tri-X")  # Upstream's typo; the ID keeps it, because photos refer to it.
+    source_notes = f"{name} ({fd.year or 'datasheet'}), adapted from spectral_film_lut (MIT).{dyes_note}"
 
     return {
         "schemaVersion": 1,
         "id": stock_id,
-        "name": fd.name,
+        "name": name,
         "author": "Jan Lohse (spectral_film_lut) / Latent Pack Generator",
-        "description": f"{fd.manufacturer} {fd.name} ({fd.year or 'datasheet'}) — adapted from spectral_film_lut (MIT).{dyes_note}",
+        # The app shows the first paragraph as the look and the rest as the source.
+        "description": "\n\n".join(filter(None, [LOOKS.get(stock_id), source_notes])),
         "license": "MIT",
         "kind": "bwNegative" if is_bw else ("colorReversal" if is_reversal else "colorNegative"),
         "iso": iso,

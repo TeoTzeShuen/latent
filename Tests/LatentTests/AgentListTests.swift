@@ -182,4 +182,37 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         if case let .string(text) = recipe["description"] { #expect(text.count == 201) } else { Issue.record("no description") }
         #expect(films.text.hasPrefix("Each film is balanced"))
     }
+
+    @Test func listFilmsReturnsFirstParagraphOnlyWhenLookExists() async throws {
+        let rig = try await AgentRig([], session: false)
+
+        func makeStock(id: String, name: String, description: String) throws -> URL {
+            let url = rig.app.dir.appendingPathComponent("\(id).latentstock")
+            try AddonLibrary.shared.exportStockTemplate(from: "liminal_640t", to: url)
+            var json = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            json["id"] = id
+            json["name"] = name
+            json["description"] = description
+            try JSONSerialization.data(withJSONObject: json, options: .sortedKeys).write(to: url)
+            return url
+        }
+
+        let withSplit = try makeStock(
+            id: "test_agent_split",
+            name: "Split Film",
+            description: "Soft contrast, muted greens.\n\nSource notes from upstream datasheet."
+        )
+        let withoutSplit = try makeStock(
+            id: "test_agent_whole",
+            name: "Whole Film",
+            description: "Single paragraph without an empty line."
+        )
+        rig.model.importAddons(urls: [withSplit, withoutSplit], mayApply: false)
+        try await rig.start()
+
+        let films = await rig.call("list_films")
+        let byID = Dictionary(try rows(films).map { row in (row["id"].flatMap { if case let .string(id) = $0 { id } else { nil } } ?? "", row) }) { a, _ in a }
+        #expect(byID["stock:test_agent_split"]?["description"] == "Soft contrast, muted greens.")
+        #expect(byID["stock:test_agent_whole"]?["description"] == "Single paragraph without an empty line.")
+    }
 }
