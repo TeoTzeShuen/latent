@@ -30,6 +30,20 @@ extension AgentAccess {
         return output == file
     }
 
+    /// Each picture as a JPEG of its own, at its size; nil for a note.
+    private func jpegs(_ cells: [ContactSheet.Cell?]) async throws -> [Data?] {
+        let result = await Task.detached(priority: .userInitiated) {
+            cells.map { cell -> Data? in
+                guard case let .picture(image) = cell else { return nil }
+                return ContactSheet.jpeg(image, size: CGSize(width: image.width, height: image.height))
+            }
+        }.value
+        try Task.checkCancellation()
+        return result
+    }
+
+    private static func place(of file: URL) -> String { "Files are in \(file.deletingLastPathComponent().path) until the session ends." }
+
     /// Saves a picture in the session's folder. The number keeps an earlier picture of the same photo. On the main actor, so that
     /// nothing is written while the session ends and its folder goes.
     private func save(_ jpeg: Data?, _ id: String, plain: Bool) throws -> URL {
@@ -114,14 +128,7 @@ extension AgentAccess {
         let short = shortIDs()
         var files: [Int: URL] = [:]
         if asFiles {
-            let ready = cells
-            let jpegs = await Task.detached(priority: .userInitiated) {
-                ready.map { cell -> Data? in
-                    guard case let .picture(image) = cell else { return nil }
-                    return ContactSheet.jpeg(image, size: CGSize(width: image.width, height: image.height))
-                }
-            }.value
-            try Task.checkCancellation()
+            let jpegs = try await jpegs(cells)
             for (i, cell) in cells.enumerated() {
                 guard case .picture = cell, let frame = try? found[i].get() else { continue }
                 files[i] = try save(jpegs[i], short[frame.id] ?? frame.id.uuidString, plain: plain)
@@ -153,7 +160,7 @@ extension AgentAccess {
             lines.append("Never edited photos are shown in the default film.")
         }
 
-        if let folder = files.values.first?.deletingLastPathComponent() { lines.append("Files are in \(folder.path) until the session ends.") }
+        if let file = files.values.first { lines.append(Self.place(of: file)) }
 
         let sheet = cells.compactMap { $0 }
         let hasPicture = sheet.contains { if case .picture = $0 { true } else { false } }
@@ -262,7 +269,8 @@ extension AgentAccess {
     // MARK: - Films side by side
 
     func compareFilms(_ input: AgentArguments) async throws -> AgentAnswer {
-        try input.allow("id", "films", "exposure")
+        try input.allow("id", "films", "exposure", "output")
+        let asFiles = try wantsFile(input, "sheet", "files")
         let id = try input.required("id", input.string("id"))
         let filmIDs = try input.strings("films", count: Self.filmCount)
         let exposure = try input.number("exposure", in: Self.exposureRange)
@@ -320,8 +328,19 @@ extension AgentAccess {
             lines.append("\(cells.count). \(Self.quoted(item.title)) (\(item.id))")
         }
         guard cells.count > 1 else { throw AgentProblem("None of these could be rendered. " + unusable.joined(separator: "; ")) }
+        if asFiles {
+            // The first line is the photo's name, then one per picture.
+            var file: URL?
+            for (i, jpeg) in try await jpegs(cells).enumerated() {
+                let saved = try save(jpeg, shortIDs()[frame.id] ?? frame.id.uuidString, plain: i == 0)
+                lines[i + 1] += " – \(saved.lastPathComponent)"
+                file = saved
+            }
+            if let file { lines.append(Self.place(of: file)) }
+        }
         if !unusable.isEmpty { lines.append("Not compared: " + unusable.joined(separator: "; ")) }
         lines.append("Nothing was changed. No grain.")
+        if asFiles { return AgentAnswer(lines.joined(separator: "\n")) }
 
         let sheet = cells
         let jpeg = await Task.detached(priority: .userInitiated) { ContactSheet.jpeg(sheet) }.value

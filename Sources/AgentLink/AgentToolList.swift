@@ -105,10 +105,12 @@ public enum AgentToolList {
             return make("List films", "Lists the installed film stocks and recipes with their ids (like stock:portra_400 or recipe:my_recipe), "
                 + "descriptions, colour or black and white, ISO, colour balance, and whether something is missing to use them.")
         case .compareFilms:
-            return make("Compare films", "Shows one photo in up to 8 films or recipes on one numbered sheet, using the same session-start base as apply_film, plain first. Changes nothing.", [
+            return make("Compare films", "Shows one photo in up to 8 films or recipes on one numbered sheet, or saves one JPEG each, using the same session-start base as apply_film, plain first. Changes nothing.", [
                 "id": id,
                 "films": ["type": "array", "items": ["type": "string"], "minItems": 1, "maxItems": 8, "description": "Film ids from list_films."],
-                "exposure": exposure
+                "exposure": exposure,
+                "output": output("sheet", "files", "“files”: saves the plain photo and each film as a JPEG of its own (up to 640 px) and returns the paths "
+                    + "instead of a picture. Deleted when the session ends.")
             ], required: ["id", "films"])
         case .setMarks:
             let photo = object([

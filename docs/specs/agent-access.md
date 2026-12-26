@@ -34,11 +34,11 @@ A pick or reject needs a comment, except on a photo with a user comment: the fla
 
 ## Tools
 
-`start_session`, `finish_session`, `list_photos` (marks allowed photos with `"editable": true` and supports `editable_only` and `flag`: pick, reject or none; `unedited_only` means no edits yet), `get_previews` (up to 12 photos on a numbered sheet, or up to 50 as files), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
+`start_session`, `finish_session`, `list_photos` (marks allowed photos with `"editable": true` and supports `editable_only` and `flag`: pick, reject or none; `unedited_only` means no edits yet), `get_previews` (up to 12 photos on a numbered sheet, or up to 50 as files), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet, or as files), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
 
 - Photo IDs are the first 8 characters of the photo's UUID, the same in every session.
 - Pictures are sRGB JPEGs of at most 1568 px, without grain. Lists give folder names, never paths.
-- `output: "files"` in `get_previews` and `output: "file"` in `inspect_photo` save the pictures and answer with their paths, without a picture, so that an agent can hand them to other tools. `get_previews` saves one JPEG per photo, at most 640 px (the thumbnail's size, so a current one needs no render); larger ones come from `inspect_photo`. The files are in a folder Latent makes in the Mac's temporary folder, `LatentAgent-…`, named by photo ID, look and a running number, so none is overwritten. The folder is deleted however the session ends; one left by a crash goes when the next is made.
+- `output: "files"` in `get_previews` and `compare_films` and `output: "file"` in `inspect_photo` save the pictures and answer with their paths, without a picture, so that an agent can hand them to other tools. `get_previews` saves one JPEG per photo, at most 640 px (the thumbnail's size, so a current one needs no render); larger ones come from `inspect_photo`. `compare_films` saves the plain photo and each film as a JPEG of its own, at most 640 px, not the sheet. The files are in a folder Latent makes in the Mac's temporary folder, `LatentAgent-…`, named by photo ID, look and a running number, so none is overwritten. The folder is deleted however the session ends; one left by a crash goes when the next is made.
 - 12 photos without previews (42 MP Sony and 12 MP iPhone RAWs) took about 8 s on an M4; after 20 s a call returns with what is ready and names the rest.
 
 ## Limits

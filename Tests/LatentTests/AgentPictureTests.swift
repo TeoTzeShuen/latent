@@ -312,6 +312,39 @@ struct ContactSheetTests {
         #expect(await rig.call("compare_films", ["id": id, "films": ["stock:trix_400"], "exposure": 9]).isError)
     }
 
+    @Test func comparedFilmsAsFiles() async throws {
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400)
+        let id = try rig.id("a.tif")
+        let before = rig.model.frames[try rig.index("a.tif")]
+        let input: [String: JSONValue] = ["id": .string(id), "films": ["stock:nope", "stock:liminal_640t"], "exposure": 1]
+        let answer = await rig.call("compare_films", input.merging(["output": "files"]) { $1 })
+        #expect(!answer.isError && answer.jpeg == nil, "\(answer.text)")
+        #expect(answer.text.contains("1. plain photo – \(id)-plain-1.jpg\n2. "))
+        #expect(answer.text.contains("(stock:liminal_640t) – \(id)-film-2.jpg\nFiles are in "))
+        #expect(answer.text.contains("Not compared: \"stock:nope\""))
+        let saved = try files(answer)
+        #expect(saved.count == 2)
+        let pictures = try saved.map { try decode(Data(contentsOf: $0)) }
+        #expect(pictures.allSatisfy { $0.width == 600 && $0.height == 400 })
+
+        // The same pictures as on the sheet, in the same order.
+        let sheet = await rig.call("compare_films", input)
+        let expected = try decode(ContactSheet.jpeg(pictures.map { .picture($0) }))
+        let shown = try decode(sheet.jpeg)
+        #expect(shown.width == expected.width && shown.height == expected.height)
+        for x in [0.0, 0.5] {
+            for y in [0.0, 0.5] {
+                let part = CGRect(x: x, y: y, width: 0.5, height: 0.5)
+                #expect(difference(try mean(shown, part), try mean(expected, part)) < 3)
+            }
+        }
+        #expect(difference(try mean(pictures[0]), try mean(pictures[1])) > 3)
+
+        let after = rig.model.frames[try rig.index("a.tif")]
+        #expect(after.edit == before.edit && after.history == before.history)
+        #expect(await rig.call("compare_films", input.merging(["output": "file"]) { $1 }).isError)
+    }
+
     @Test func compareFilmsMatchesApplyFilmBaseAfterEarlierEdit() async throws {
         let rig = try await AgentRig(["a.tif"], width: 600, height: 400, session: false)
         let pack = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Packs/KodakStarterPack")
