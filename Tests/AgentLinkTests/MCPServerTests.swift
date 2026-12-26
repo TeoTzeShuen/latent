@@ -243,4 +243,35 @@ private func code(_ answer: JSONValue) -> JSONValue? { answer["error"]?["code"] 
         let changing: [AgentTool] = [.startSession, .finishSession, .setMarks, .applyFilm]
         #expect(AgentToolList.all.filter { !$0.readOnly }.map(\.tool) == changing)
     }
+
+    @Test func toolDescriptionsMatchCurrentRules() throws {
+        let byTool = Dictionary(uniqueKeysWithValues: AgentToolList.all.map { ($0.tool, $0) })
+        let listPhotos = try #require(byTool[.listPhotos])
+        #expect(listPhotos.inputSchema["properties"]?["editable_only"]?["type"] == "boolean")
+
+        let applyFilm = try #require(byTool[.applyFilm])
+        let required = applyFilm.inputSchema["properties"]?["photos"]?["items"]?["required"]?.items.compactMap(\.text) ?? []
+        #expect(required == ["id"])
+
+        func descriptions(in value: JSONValue) -> [String] {
+            switch value {
+            case let .object(fields):
+                var found: [String] = []
+                if let text = fields["description"]?.text { found.append(text) }
+                for child in fields.values { found.append(contentsOf: descriptions(in: child)) }
+                return found
+            case let .array(items):
+                return items.flatMap(descriptions(in:))
+            default:
+                return []
+            }
+        }
+        let forbidden = ["never edited", "isn’t yours", "isn't yours", "Only where the photo has none"]
+        let texts = [AgentToolList.instructions] + AgentToolList.all.flatMap { [$0.title, $0.description] + descriptions(in: $0.inputSchema) }
+        for text in texts {
+            for phrase in forbidden {
+                #expect(!text.localizedCaseInsensitiveContains(phrase), "\(phrase) in: \(text)")
+            }
+        }
+    }
 }

@@ -67,6 +67,7 @@ final class LibraryModel {
     /// How many photos of the whole catalog were given each film, and how many have none, for the Stock window.
     private(set) var photosByStockID: [String: Int] = [:]
     private(set) var photosWithoutStock = 0
+    private(set) var hasAnyAgentEdit = false
     /// Bumped when anything a cell shows may have changed.
     private(set) var revision = 0
     @ObservationIgnored private var indexByID: [UUID: Int] = [:]
@@ -90,7 +91,8 @@ final class LibraryModel {
         refreshTask?.cancel()
         refreshTask = nil
         indexByID = Dictionary(uniqueKeysWithValues: model.frames.enumerated().map { ($1.id, $0) })
-        let items = model.frames.compactMap(Self.item)
+        let defaultEdit = model.defaultFrameEdit()
+        let items = model.frames.compactMap { Self.item($0, defaultEdit: defaultEdit) }
 
         var counts: [LibrarySource: Int] = [.all: items.count, .missing: items.count(where: \.isMissing)]
         let lastImport = LibraryQuery.lastImportID(items)
@@ -111,6 +113,8 @@ final class LibraryModel {
         if photosWithoutStock != self.photosWithoutStock { self.photosWithoutStock = photosWithoutStock }
         let stocks = photosByStockID.keys.sorted()
         if stocks != usedStockIDs { usedStockIDs = stocks }
+        let hasAnyAgentEdit = items.contains { $0.hasAgentEdit }
+        if hasAnyAgentEdit != self.hasAnyAgentEdit { self.hasAnyAgentEdit = hasAnyAgentEdit }
         if source == .missing, counts[.missing] == 0 { source = .all; return }
 
         let sections = LibraryQuery.sections(
@@ -149,13 +153,14 @@ final class LibraryModel {
         }
     }
 
-    private static func item(_ frame: RollFrame) -> LibraryPhoto? {
+    private static func item(_ frame: RollFrame, defaultEdit: CatalogFrameEdit) -> LibraryPhoto? {
         // The HDR test chart isn't a photo.
         guard frame.fileRef != nil else { return nil }
         return LibraryPhoto(
             id: frame.id, name: frame.name, folder: frame.folderPath, date: frame.capture?.date ?? frame.addedAt,
             addedAt: frame.addedAt, flag: frame.flag, rating: frame.rating, comment: frame.comment?.text,
-            stockID: frame.edit?.settings.stockID, camera: frame.capture?.camera, importID: frame.importID, isMissing: frame.isOffline
+            stockID: frame.edit?.settings.stockID, camera: frame.capture?.camera, importID: frame.importID, isMissing: frame.isOffline,
+            agentMayEdit: frame.agentMayEdit, hasAgentEdit: frame.hasUndoableAgentEdit(defaultEdit: defaultEdit)
         )
     }
 
@@ -337,16 +342,31 @@ final class LibraryModel {
     // MARK: - Messages
 
     struct Message: Equatable {
+        enum Action: Equatable {
+            case undo
+            case allowAgain([UUID])
+        }
+
         var text: String
-        var canUndo: Bool
+        var action: Action?
+        var canUndo: Bool { action == .undo }
         let id = UUID()
     }
 
     private(set) var message: Message?
 
     func show(_ text: String, canUndo: Bool = false) {
-        let new = Message(text: text, canUndo: canUndo)
+        show(Message(text: text, action: canUndo ? .undo : nil))
+    }
+
+    func show(_ text: String, allowAgain ids: [UUID]) {
+        show(Message(text: text, action: ids.isEmpty ? nil : .allowAgain(ids)))
+    }
+
+    private func show(_ new: Message) {
         message = new
+        // The user may be with the agent when its session ends, so this one waits for them.
+        if case .allowAgain = new.action { return }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(6))
             if self?.message == new { self?.message = nil }
@@ -369,10 +389,32 @@ final class LibraryModel {
         }
     }
     private struct Look: Equatable { var edit: CatalogFrameEdit?; var history: EditHistory? }
+    private struct AgentEditPair: Equatable { var before: AgentEdit?; var after: AgentEdit? }
+    private struct AgentUndoSnap: Equatable {
+        var flag: PhotoFlag?
+        var rating: Int
+        var comment: PhotoComment?
+        var edit: CatalogFrameEdit?
+        var history: EditHistory?
+        var agentEdit: AgentEdit?
+        var touchedLook: Bool
+
+        init(_ frame: RollFrame, touchedLook: Bool) {
+            flag = frame.flag
+            rating = frame.rating
+            comment = frame.comment
+            edit = frame.edit
+            history = frame.history
+            agentEdit = frame.agentEdit
+            self.touchedLook = touchedLook
+        }
+    }
     private enum Change {
-        case marks(before: [UUID: Marks], after: [UUID: Marks])
-        case look(before: [UUID: Look], after: [UUID: Look])
+        case marks(before: [UUID: Marks], after: [UUID: Marks], agentEdits: [UUID: AgentEditPair] = [:])
+        case look(before: [UUID: Look], after: [UUID: Look], agentEdits: [UUID: AgentEditPair] = [:])
         case rolls(before: [CatalogRoll], after: [CatalogRoll])
+        case agentPermission(before: [UUID: Bool], after: [UUID: Bool])
+        case agentUndo(before: [UUID: AgentUndoSnap], after: [UUID: AgentUndoSnap])
         /// Frames with their index in the catalog, in ascending order.
         case removal(frames: [(Int, RollFrame)], rollsBefore: [CatalogRoll])
     }
@@ -441,6 +483,13 @@ final class LibraryModel {
             model.frames[i].comment = old.comment
             got.append("comment")
         }
+        if !model.frames[i].agentMayEdit, old.agentMayEdit {
+            model.frames[i].agentMayEdit = true
+            got.append("agent permission")
+        }
+        if model.frames[i].agentEdit == nil, old.agentEdit != nil {
+            model.frames[i].agentEdit = old.agentEdit
+        }
         return got
     }
 
@@ -452,33 +501,87 @@ final class LibraryModel {
         var note: String?
         model.commitPendingHistory()
         switch change {
-        case let .marks(before, after):
+        case let .marks(before, after, agentEdits):
+            var updatedAgentEdits: [UUID: AgentEditPair] = [:]
             for (id, marks) in forward ? after : before {
                 guard let i = index(of: id) else { continue }
                 model.frames[i].flag = marks.flag
                 model.frames[i].rating = marks.rating
                 // A photo may have got a comment back since a step that was only about its flag.
                 if before[id]?.comment != after[id]?.comment { model.frames[i].comment = marks.comment }
+                if let pair = agentEdits[id], model.frames[i].agentEdit == (forward ? pair.before : pair.after) {
+                    model.frames[i].agentEdit = forward ? pair.after : pair.before
+                    updatedAgentEdits[id] = pair
+                }
             }
-        case let .look(before, after):
+            done = .marks(before: before, after: after, agentEdits: updatedAgentEdits)
+        case let .look(before, after, agentEdits):
             let expected = forward ? before : after
             let skipped = expected.compactMap { id, look in
                 frame(id).flatMap { Look(edit: $0.edit, history: $0.history) == look ? nil : id }
             }
             note = leftAlone(skipped)
             let looks = (forward ? after : before).filter { !skipped.contains($0.key) }
-            done = looks.isEmpty ? nil : .look(
-                before: before.filter { looks[$0.key] != nil }, after: after.filter { looks[$0.key] != nil }
-            )
             if let active = model.activeFrameID, looks[active] != nil { model.releaseActiveFrame() }
+            var updatedAgentEdits: [UUID: AgentEditPair] = [:]
             for (id, look) in looks {
                 guard let i = index(of: id) else { continue }
                 model.frames[i].edit = look.edit
                 model.frames[i].history = look.history
+                if let pair = agentEdits[id], model.frames[i].agentEdit == (forward ? pair.before : pair.after) {
+                    model.frames[i].agentEdit = forward ? pair.after : pair.before
+                    updatedAgentEdits[id] = pair
+                }
             }
+            done = looks.isEmpty ? nil : .look(
+                before: before.filter { looks[$0.key] != nil },
+                after: after.filter { looks[$0.key] != nil },
+                agentEdits: updatedAgentEdits
+            )
             model.requestPreviews(Array(looks.keys))
         case let .rolls(before, after):
             rolls = forward ? after : before
+        case let .agentPermission(before, after):
+            let values = forward ? after : before
+            for (id, allowed) in values {
+                guard let i = index(of: id) else { continue }
+                model.frames[i].agentMayEdit = allowed
+            }
+            redrawCells(Array(values.keys))
+        case let .agentUndo(before, after):
+            let expected = forward ? before : after
+            let target = forward ? after : before
+            let skipped = expected.compactMap { id, snap -> UUID? in
+                guard snap.touchedLook else { return nil }
+                return frame(id).flatMap {
+                    Look(edit: $0.edit, history: $0.history) == Look(edit: snap.edit, history: snap.history) ? nil : id
+                }
+            }
+            note = leftAlone(skipped)
+            let applied = target.filter { !skipped.contains($0.key) }
+            done = applied.isEmpty ? nil : .agentUndo(
+                before: before.filter { applied[$0.key] != nil },
+                after: after.filter { applied[$0.key] != nil }
+            )
+            if let active = model.activeFrameID, applied[active]?.touchedLook == true { model.releaseActiveFrame() }
+            var lookIDs: [UUID] = []
+            for (id, snap) in applied {
+                guard let i = index(of: id), let prev = expected[id] else { continue }
+                if prev.flag != snap.flag { model.frames[i].flag = snap.flag }
+                if prev.rating != snap.rating { model.frames[i].rating = snap.rating }
+                if prev.comment != snap.comment { model.frames[i].comment = snap.comment }
+                if snap.touchedLook {
+                    model.frames[i].edit = snap.edit
+                    model.frames[i].history = snap.history
+                    lookIDs.append(id)
+                }
+                model.frames[i].agentEdit = snap.agentEdit
+            }
+            if !lookIDs.isEmpty {
+                model.requestPreviews(lookIDs)
+                model.scheduleStripRender(delay: 0.15)
+            }
+            redrawCells(Array(applied.keys))
         case let .removal(frames, rollsBefore):
             if forward {
                 // As they are now: they may have been edited since the undo brought them back.
@@ -516,6 +619,171 @@ final class LibraryModel {
         return (done, note)
     }
 
+    // MARK: - Agent permissions
+
+    var canUndoAgentEdits: Bool {
+        let defaults = model.defaultFrameEdit()
+        return targets.contains { frame($0)?.hasUndoableAgentEdit(defaultEdit: defaults) == true }
+    }
+
+    func setAgentMayEdit(_ allowed: Bool, for ids: [UUID]? = nil) {
+        if model.isLocked { return }
+        var before: [UUID: Bool] = [:]
+        var after: [UUID: Bool] = [:]
+        for id in ids ?? targets {
+            guard let i = index(of: id), model.frames[i].agentMayEdit != allowed else { continue }
+            before[id] = model.frames[i].agentMayEdit
+            after[id] = allowed
+            model.frames[i].agentMayEdit = allowed
+        }
+        guard !before.isEmpty else { return }
+        let changed = Array(before.keys)
+        let text = (allowed ? "Allowed agent edits" : "Closed to agents") + subject(changed)
+        record(text, .agentPermission(before: before, after: after))
+        if before.count > 1 { show(text, canUndo: true) }
+        refresh()
+        redrawCells(changed)
+        model.scheduleCatalogSave()
+    }
+
+    func toggleAgentMayEdit() {
+        if model.isLocked { return }
+        let frames = targets.compactMap(frame)
+        guard !frames.isEmpty else { return }
+        setAgentMayEdit(!frames.allSatisfy(\.agentMayEdit))
+    }
+
+    func allowAgain(_ ids: [UUID]) {
+        guard !model.isLocked, model.agent.isAllowed else { return }
+        let existing = ids.filter { index(of: $0) != nil }
+        guard !existing.isEmpty else {
+            if case .allowAgain = message?.action { dismissMessage() }
+            return
+        }
+        setAgentMayEdit(true, for: existing)
+        if case .allowAgain = message?.action { dismissMessage() }
+    }
+
+    /// Closes all photos to agents without adding an undo step, and prevents undo/redo of earlier steps from reopening them.
+    func closeAllAgentPermissions() {
+        var changed: [UUID] = []
+        for i in model.frames.indices where model.frames[i].agentMayEdit {
+            model.frames[i].agentMayEdit = false
+            changed.append(model.frames[i].id)
+        }
+        func clean(_ steps: inout [Step]) {
+            steps = steps.compactMap { step in
+                switch step.change {
+                case .agentPermission:
+                    return nil
+                case let .removal(frames, rollsBefore):
+                    let cleared = frames.map { index, frame -> (Int, RollFrame) in
+                        var copy = frame
+                        copy.agentMayEdit = false
+                        return (index, copy)
+                    }
+                    return Step(label: step.label, change: .removal(frames: cleared, rollsBefore: rollsBefore))
+                case .marks, .look, .rolls, .agentUndo:
+                    return step
+                }
+            }
+        }
+        clean(&undoSteps)
+        clean(&redoSteps)
+        refresh()
+        redrawCells(changed.isEmpty ? nil : changed)
+    }
+
+    /// Undoes agent edits on the selected photos, keeping any newer user changes per kind.
+    func undoAgentEdits() {
+        guard !model.isLocked else { return }
+        commitComment()
+        model.commitPendingHistory()
+        let defaults = model.defaultFrameEdit()
+        var before: [UUID: AgentUndoSnap] = [:]
+        var after: [UUID: AgentUndoSnap] = [:]
+        var keptNewerCount = 0
+        var lookChangedIDs: [UUID] = []
+
+        for id in targets {
+            guard let i = index(of: id),
+                  let ae = model.frames[i].agentEdit,
+                  model.frames[i].hasUndoableAgentEdit(defaultEdit: defaults) else { continue }
+            let orig = model.frames[i]
+            var keptNewerMark = false
+            var touchedLook = false
+
+            if ae.before.flag != ae.after.flag {
+                if model.frames[i].flag == ae.after.flag {
+                    model.frames[i].flag = ae.before.flag
+                } else if model.frames[i].flag != ae.before.flag {
+                    keptNewerMark = true
+                }
+            }
+            if (ae.before.rating ?? 0) != (ae.after.rating ?? 0) {
+                if model.frames[i].rating == (ae.after.rating ?? 0) {
+                    model.frames[i].rating = ae.before.rating ?? 0
+                } else if model.frames[i].rating != (ae.before.rating ?? 0) {
+                    keptNewerMark = true
+                }
+            }
+            if ae.before.comment != ae.after.comment {
+                if model.frames[i].comment == ae.after.comment {
+                    model.frames[i].comment = ae.before.comment
+                } else if model.frames[i].comment != ae.before.comment {
+                    keptNewerMark = true
+                }
+            }
+            if ae.before.edit != ae.after.edit {
+                if model.frames[i].edit == ae.after.edit {
+                    if id == model.activeFrameID { model.releaseActiveFrame() }
+                    model.frames[i].edit = ae.before.edit
+                    model.frames[i].history = ae.historyBefore
+                    touchedLook = true
+                } else if model.frames[i].edit != ae.before.edit {
+                    let target = ae.before.edit ?? defaults
+                    if model.frames[i].edit != target {
+                        if id == model.activeFrameID { model.releaseActiveFrame() }
+                        model.ensureHistory(at: i)
+                        model.frames[i].history?.record(target, label: "Undo Agent Edits")
+                        model.frames[i].edit = target
+                        touchedLook = true
+                    }
+                }
+            }
+
+            model.frames[i].agentEdit = nil
+            before[id] = AgentUndoSnap(orig, touchedLook: touchedLook)
+            after[id] = AgentUndoSnap(model.frames[i], touchedLook: touchedLook)
+            if touchedLook { lookChangedIDs.append(id) }
+            if keptNewerMark { keptNewerCount += 1 }
+        }
+
+        guard !before.isEmpty else { return }
+        let changedIDs = Array(before.keys)
+        let label = "Undo Agent Edits" + subject(changedIDs)
+        record(label, .agentUndo(before: before, after: after))
+
+        var text = "Undid agent edits" + subject(changedIDs) + "."
+        if keptNewerCount > 0 {
+            text += changedIDs.count == 1
+                ? " Kept a newer flag, stars or comment."
+                : " \(keptNewerCount) kept a newer flag, stars or comment."
+        }
+        show(text, canUndo: true)
+
+        if !lookChangedIDs.isEmpty {
+            model.requestPreviews(lookChangedIDs)
+            model.scheduleStripRender(delay: 0.15)
+        }
+        refresh()
+        if !model.agent.isAllowed && !hasAnyAgentEdit && filter.agent != .any {
+            filter.agent = .any
+        }
+        redrawCells(changedIDs)
+        model.scheduleCatalogSave()
+    }
+
     // MARK: - Flags, stars and comments
 
     func setFlag(_ flag: PhotoFlag?) {
@@ -540,21 +808,27 @@ final class LibraryModel {
     }
 
     /// Doesn't ask whether the window is locked: the agent's marks come through here too.
-    func setMarks(_ ids: [UUID], label: String, _ change: (inout RollFrame) -> Void) {
+    func setMarks(_ ids: [UUID], label: String, recordAgentEdit: Bool = false, _ change: (inout RollFrame) -> Void) {
         var before: [UUID: Marks] = [:]
         var after: [UUID: Marks] = [:]
+        var agentEdits: [UUID: AgentEditPair] = [:]
         for id in ids {
             guard let i = index(of: id) else { continue }
-            var frame = model.frames[i]
+            let previous = model.frames[i]
+            var frame = previous
             change(&frame)
-            guard Marks(frame) != Marks(model.frames[i]) else { continue }
-            before[id] = Marks(model.frames[i])
+            guard Marks(frame) != Marks(previous) else { continue }
+            before[id] = Marks(previous)
             after[id] = Marks(frame)
+            if recordAgentEdit {
+                frame.recordAgentChange(from: previous)
+                agentEdits[id] = AgentEditPair(before: previous.agentEdit, after: frame.agentEdit)
+            }
             model.frames[i] = frame
         }
         guard !before.isEmpty else { return }
         let text = label + subject(Array(before.keys))
-        record(text, .marks(before: before, after: after))
+        record(text, .marks(before: before, after: after, agentEdits: agentEdits))
         // One photo at a time the change is visible on the photo; no message needed.
         if before.count > 1 { show(text, canUndo: true) }
         refresh()
@@ -646,32 +920,54 @@ final class LibraryModel {
         model.scheduleStripRender(delay: 0.15)
     }
 
-    /// An agent's films, each with the label of its history step, as one undo step here. nil takes the look away: the photo is then as if
-    /// it had never been edited.
+    enum AgentLook: Equatable {
+        case set(edit: CatalogFrameEdit, label: String)
+        case restore(edit: CatalogFrameEdit?, history: EditHistory?)
+    }
+
     func setLooks(_ looks: [UUID: (edit: CatalogFrameEdit, label: String)?], label: String) {
+        setLooks(
+            looks.mapValues { $0.map { .set(edit: $0.edit, label: $0.label) } ?? .restore(edit: nil, history: nil) },
+            label: label,
+            recordAgentEdit: false
+        )
+    }
+
+    /// An agent's look changes as one undo step here. `.restore` brings back the photo's exact edit and history from before.
+    func setLooks(_ looks: [UUID: AgentLook], label: String, recordAgentEdit: Bool = true) {
         if let active = model.activeFrameID, looks[active] != nil { model.releaseActiveFrame() }
         var before: [UUID: Look] = [:]
         var after: [UUID: Look] = [:]
+        var agentEdits: [UUID: AgentEditPair] = [:]
         for (id, look) in looks {
-            guard let i = index(of: id), look?.edit != model.frames[i].edit else { continue }
-            before[id] = Look(edit: model.frames[i].edit, history: model.frames[i].history)
-            if let look {
-                if model.frames[i].history == nil, look.edit == model.defaultFrameEdit() {
+            guard let i = index(of: id) else { continue }
+            let previous = model.frames[i]
+            switch look {
+            case let .set(edit, stepLabel):
+                guard edit != previous.edit else { continue }
+                before[id] = Look(edit: previous.edit, history: previous.history)
+                if previous.history == nil, edit == model.defaultFrameEdit() {
                     // The default film chosen on purpose: no change that could be a step, so the choice is the first one.
-                    model.frames[i].history = EditHistory(baseline: look.edit, label: look.label)
+                    model.frames[i].history = EditHistory(baseline: edit, label: stepLabel)
                 } else {
                     model.ensureHistory(at: i)
-                    model.frames[i].history?.record(look.edit, label: look.label)
+                    model.frames[i].history?.record(edit, label: stepLabel)
                 }
-                model.frames[i].edit = look.edit
-            } else {
-                model.frames[i].edit = nil
-                model.frames[i].history = nil
+                model.frames[i].edit = edit
+            case let .restore(edit, history):
+                guard edit != previous.edit || history != previous.history else { continue }
+                before[id] = Look(edit: previous.edit, history: previous.history)
+                model.frames[i].edit = edit
+                model.frames[i].history = history
+            }
+            if recordAgentEdit {
+                model.frames[i].recordAgentChange(from: previous)
+                agentEdits[id] = AgentEditPair(before: previous.agentEdit, after: model.frames[i].agentEdit)
             }
             after[id] = Look(edit: model.frames[i].edit, history: model.frames[i].history)
         }
         guard !before.isEmpty else { return }
-        record(label + subject(Array(before.keys)), .look(before: before, after: after))
+        record(label + subject(Array(before.keys)), .look(before: before, after: after, agentEdits: agentEdits))
         refresh()
         model.requestPreviews(Array(before.keys))
         model.scheduleCatalogSave()

@@ -10,7 +10,7 @@ enum EditedBefore: CaseIterable {
 
 enum BadCall: CaseIterable {
     case flagWord, starsRange, starsType, starsFraction, commentType, commentLong, nothing, unknownArgument, unknownNull, noID, idType,
-         sameTwice, empty, tooMany, notAList, extraTop, filmMissing, exposureRange, exposureType
+         sameTwice, empty, tooMany, notAList, extraTop, filmAndExposureMissing, filmNullWithExposure, exposureRange, exposureType
 }
 
 @Suite @MainActor struct AgentChangesTests {
@@ -32,12 +32,17 @@ enum BadCall: CaseIterable {
         await f.mark(0, ["flag": "pick", "stars": 2, "comment": "Again"])
         await f.call("finish_session")
 
+        // Closed after finishing until the user allows it again.
+        f.library.setAgentMayEdit(true, for: [f.ids[0]])
         try await f.start()
-        answer = await f.mark(0, ["flag": "none", "stars": 0, "comment": ""])
-        #expect(answer.isError, "\(answer.text)")
+        // Clearing comment alone while flagged is refused.
+        answer = await f.mark(0, ["comment": ""])
+        #expect(answer.isError && answer.text.contains("comment (a flag needs a reason; remove the flag too)"), "\(answer.text)")
+        // Agent's comment, flag and stars from an earlier session may be replaced or cleared on an allowed photo.
         answer = await f.mark(0, ["flag": "reject", "stars": 5, "comment": "Other"])
-        #expect(answer.isError, "\(answer.text)")
-        #expect(f.frame(0).flag == .pick && f.frame(0).rating == 2 && f.frame(0).comment?.text == "Again")
+        #expect(!answer.isError && f.frame(0).flag == .reject && f.frame(0).rating == 5 && f.frame(0).comment?.text == "Other", "\(answer.text)")
+        answer = await f.mark(0, ["flag": "none", "stars": 0, "comment": ""])
+        #expect(!answer.isError && f.frame(0).flag == nil && f.frame(0).rating == 0 && f.frame(0).comment == nil, "\(answer.text)")
     }
 
     @Test(arguments: ["flag", "stars", "comment", "lightroom"]) func eachKindTheUserHasIsKeptByItself(_ kind: String) async throws {
@@ -52,16 +57,20 @@ enum BadCall: CaseIterable {
         let mine = f.frame(0)
         try await f.start()
         let answer = await f.mark(0, ["flag": "pick", "stars": 3, "comment": "Theirs"])
-        #expect(answer.text.contains("REFUSED"), "\(answer.text)")
         let now = f.frame(0)
         switch kind {
-        case "flag": #expect(now.flag == .reject && now.rating == 3 && now.comment?.text == "Theirs")
-        case "stars": #expect(now.flag == .pick && now.rating == 5 && now.comment?.text == "Theirs")
-        // No flag either: its reason couldn't be written.
-        case "comment": #expect(now.flag == nil && now.rating == 3 && now.comment == mine.comment)
-        default: #expect(now.flag == .reject && now.rating == 5 && now.comment?.text == "Theirs")
+        case "flag":
+            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
+        case "stars":
+            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
+        case "comment":
+            #expect(!answer.isError && answer.text.contains("REFUSED: comment (written by the user)"), "\(answer.text)")
+            #expect(answer.text.contains("final message"), "\(answer.text)")
+            #expect(now.flag == .pick && now.rating == 3 && now.comment == mine.comment)
+        default:
+            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
         }
-        // Whatever it tries next, what was the user's stays.
+        // Whatever it tries next, the user's comment is never modified or removed.
         for flag in ["pick", "reject", "none"] {
             for stars in [0, 2] {
                 for comment in ["", "x"] {
@@ -69,8 +78,6 @@ enum BadCall: CaseIterable {
                     await f.mark(0, ["flag": .string(flag), "comment": .string(comment)])
                     await f.mark(0, ["stars": .number(Double(stars)), "comment": .string(comment)])
                     let frame = f.frame(0)
-                    if mine.flag != nil { #expect(frame.flag == mine.flag) }
-                    if mine.rating != 0 { #expect(frame.rating == mine.rating) }
                     if mine.comment != nil { #expect(frame.comment == mine.comment) }
                 }
             }
@@ -142,12 +149,16 @@ enum BadCall: CaseIterable {
             f.library.adjustExposure(by: 1.0 / 3)
         }
         let mine = f.frame(0)
+        let targetStock = String(films(f)[0].dropFirst("stock:".count))
         try await f.start()
-        for film in [JSONValue.string(films(f)[0]), .null] {
-            let answer = await apply(f, 0, film, exposure: 0.5)
-            #expect(answer.isError && answer.text.contains("edits that aren’t yours"), "\(answer.text)")
-            #expect(f.frame(0).edit == mine.edit && f.frame(0).history == mine.history)
-        }
+        let answer = await apply(f, 0, .string(films(f)[0]), exposure: 0.5)
+        #expect(!answer.isError, "\(answer.text)")
+        var expected = (mine.edit ?? defaults).applyingStock(targetStock)
+        expected.settings.exposureEV = 0.5
+        #expect(f.frame(0).edit == expected)
+        let restored = await apply(f, 0, .null)
+        #expect(!restored.isError, "\(restored.text)")
+        #expect(f.frame(0).edit == mine.edit && f.frame(0).history == mine.history)
     }
 
     @Test func ownFilmCanBeChangedAndTakenAway() async throws {
@@ -181,9 +192,13 @@ enum BadCall: CaseIterable {
         #expect(f.frame(0).history?.steps.map { $0.label.hasPrefix("Agent: ") } == [true])
         await f.call("finish_session")
         #expect(f.agentRolls.first?.frameIDs == [f.ids[0]])
-        // And in the next session it is no longer the agent's to change.
+        // Closed after finishing until the user allows it again.
+        let closed = await apply(f, 0, .null)
+        #expect(closed.isError)
+        f.library.setAgentMayEdit(true, for: [f.ids[0]])
         try await f.start()
-        #expect(await apply(f, 0, .null).isError)
+        #expect(await apply(f, 0, .null).isError == false)
+        #expect(f.frame(0).edit == defaults)
     }
 
     @Test func recipesAndMissingAddons() async throws {
@@ -225,6 +240,8 @@ enum BadCall: CaseIterable {
         let f = try await AgentFixture()
         f.library.select([f.ids[2]], focus: f.ids[2])
         f.library.setRating(5)
+        let idx2 = try #require(f.library.index(of: f.ids[2]))
+        f.model.frames[idx2].agentMayEdit = false
         let before = f.model.frames.map { [$0.flag as AnyHashable?, $0.rating, $0.comment?.text, $0.edit == nil, $0.history == nil] }
         let film = films(f)[0]
         try await f.start()
@@ -236,7 +253,7 @@ enum BadCall: CaseIterable {
         ]])
         #expect(!answer.isError && answer.text.hasPrefix("2 of 4"), "\(answer.text)")
         #expect(answer.text.contains("\(f.id(0)) \"p0.tif\": picked, comment") && answer.text.contains("\(f.id(1)) \"p1.tif\": 2 stars"))
-        #expect(answer.text.contains("\(f.id(2)) \"p2.tif\": REFUSED: stars") && answer.text.contains("\"00000000\": REFUSED: no photo"))
+        #expect(answer.text.contains("\(f.id(2)) \"p2.tif\": REFUSED: not open to agents") && answer.text.contains("\"00000000\": REFUSED: no photo"))
         answer = await f.call("apply_film", ["photos": [
             ["id": .string(f.id(0)), "film": .string(film)], ["id": .string(f.id(1)), "film": .string(film)],
         ]])
@@ -286,7 +303,8 @@ enum BadCall: CaseIterable {
         case .tooMany: ("set_marks", ["photos": .array(Array(repeating: first, count: 201))])
         case .notAList: ("set_marks", ["photos": first])
         case .extraTop: ("set_marks", ["photos": [first], "all": true])
-        case .filmMissing: looks(["exposure": 1])
+        case .filmAndExposureMissing: looks([:])
+        case .filmNullWithExposure: looks(["film": .null, "exposure": 1])
         case .exposureRange: looks(["film": .string(films(f)[0]), "exposure": 4.5])
         case .exposureType: looks(["film": .string(films(f)[0]), "exposure": "1"])
         }
@@ -305,5 +323,111 @@ enum BadCall: CaseIterable {
         }
         let answer = await f.call("set_marks", ["photos": [["id": .string(f.id(0).lowercased()), "stars": 1]]])
         #expect(!answer.isError && f.frame(0).rating == 1)
+    }
+
+    // MARK: - Permission rules and apply_film on photo's own look
+
+    @Test func disallowedPhotosRefuseEveryKindIncludingClears() async throws {
+        let f = try await AgentFixture(photos: 2, allow: false)
+        let idx0 = try #require(f.library.index(of: f.ids[0]))
+        f.model.frames[idx0].agentMayEdit = true
+        let stock = films(f)[0]
+        let stockID = String(stock.dropFirst("stock:".count))
+        let recipe = DarkroomRecipe(id: "r", name: "R", stockID: stockID, seed: 3)
+        f.model.loadedRecipes = [LoadedRecipe(recipe: recipe, source: .builtIn)]
+        try await f.start()
+        let expected = "not open to agents; the user can allow it in the Light Table"
+        let calls: [(String, [String: JSONValue])] = [
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "flag": "pick", "comment": "Why"]]]),
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "flag": "none"]]]),
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "stars": 3]]]),
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "stars": 0]]]),
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "comment": "Note"]]]),
+            ("set_marks", ["photos": [["id": .string(f.id(1)), "comment": ""]]]),
+            ("apply_film", ["photos": [["id": .string(f.id(1)), "film": .string(stock)]]]),
+            ("apply_film", ["photos": [["id": .string(f.id(1)), "film": "recipe:r"]]]),
+            ("apply_film", ["photos": [["id": .string(f.id(1)), "film": .null]]]),
+            ("apply_film", ["photos": [["id": .string(f.id(1)), "exposure": 1]]]),
+        ]
+        for (tool, args) in calls {
+            let answer = await f.call(tool, args)
+            #expect(answer.isError && answer.text.contains(expected), "\(tool) \(args): \(answer.text)")
+        }
+        #expect(f.frame(1).flag == nil && f.frame(1).rating == 0 && f.frame(1).comment == nil && f.frame(1).edit == nil)
+    }
+
+    @Test func flagWithUserCommentKeepsCommentAndAsksForReason() async throws {
+        let f = try await AgentFixture(photos: 1)
+        f.library.setComments([f.ids[0]: "Keep this note"], by: .user)
+        let original = f.frame(0).comment
+        try await f.start()
+        var answer = await f.mark(0, ["flag": "pick"])
+        #expect(!answer.isError && answer.text.contains("final message"), "\(answer.text)")
+        #expect(f.frame(0).flag == .pick && f.frame(0).comment == original)
+
+        answer = await f.mark(0, ["flag": "reject", "comment": "Agent note"])
+        #expect(!answer.isError && answer.text.contains("REFUSED: comment (written by the user)"), "\(answer.text)")
+        #expect(answer.text.contains("final message"), "\(answer.text)")
+        #expect(f.frame(0).flag == .reject && f.frame(0).comment == original)
+
+        answer = await f.mark(0, ["comment": ""])
+        #expect(answer.isError && answer.text.contains("comment (written by the user)"), "\(answer.text)")
+        #expect(f.frame(0).comment == original)
+    }
+
+    @Test func applyFilmPreservesUserLookAndExposureBuildsOnCurrent() async throws {
+        let f = try await AgentFixture(photos: 1)
+        let choices = films(f)
+        let stockA = String(choices[0].dropFirst("stock:".count))
+        let stockB = String(choices[1].dropFirst("stock:".count))
+        let idx = try #require(f.library.index(of: f.ids[0]))
+        var start = f.model.defaultFrameEdit()
+        start.crop = FrameCrop(quarterTurns: 1, rect: .init(centerX: 0.4, centerY: 0.5, width: 0.6, height: 0.8))
+        start.settings.whiteBalanceKelvin = 4200
+        start.settings.whiteBalanceDuv = 0.01
+        start.settings.exposureEV = 0.75
+        start.decodeMode = .autoWB
+        start.highlightMode = .clip
+        var userHistory = EditHistory(baseline: f.model.defaultFrameEdit(), label: "Import")
+        userHistory.record(start, label: "User look")
+        f.model.frames[idx].edit = start
+        f.model.frames[idx].history = userHistory
+        let recipe = DarkroomRecipe(id: "rec", name: "Rec", stockID: stockA, exposureEV: -0.5, whiteBalanceKelvin: 6000)
+        f.model.loadedRecipes = [LoadedRecipe(recipe: recipe, source: .builtIn)]
+
+        try await f.start()
+        // 1. Stock change preserves crop, WB, exposure, decode/highlight mode.
+        var answer = await apply(f, 0, .string(choices[0]))
+        #expect(!answer.isError, "\(answer.text)")
+        #expect(f.frame(0).edit == start.applyingStock(stockA))
+
+        // 2. Exposure alone builds on the CURRENT look (stockA), not start.
+        answer = await f.call("apply_film", ["photos": [["id": .string(f.id(0)), "exposure": 1.25]]])
+        #expect(!answer.isError, "\(answer.text)")
+        var withExposure = start.applyingStock(stockA)
+        withExposure.settings.exposureEV = 1.25
+        #expect(f.frame(0).edit == withExposure)
+        #expect(f.frame(0).history?.steps.last?.label == "Agent: Exposure +1.25 EV")
+
+        // 3. Second film choice starts from session start (nothing left of stockA or +1.25 EV).
+        answer = await apply(f, 0, .string(choices[1]))
+        #expect(!answer.isError, "\(answer.text)")
+        #expect(f.frame(0).edit == start.applyingStock(stockB))
+
+        // 4. Recipe replaces recipe settings while keeping crop, decode, highlight mode, and seed.
+        answer = await apply(f, 0, "recipe:rec")
+        #expect(!answer.isError, "\(answer.text)")
+        #expect(f.frame(0).edit == start.applyingRecipe(recipe))
+        #expect(f.frame(0).edit?.crop == start.crop)
+        #expect(f.frame(0).edit?.decodeMode == start.decodeMode)
+        #expect(f.frame(0).edit?.highlightMode == start.highlightMode)
+        #expect(f.frame(0).edit?.settings.seed == start.settings.seed)
+
+        // 5. film: null restores exact look and history from start of session.
+        answer = await apply(f, 0, .null)
+        #expect(!answer.isError, "\(answer.text)")
+        #expect(f.frame(0).edit == start)
+        #expect(f.frame(0).history == userHistory)
+        #expect(f.agent.changedCount == 0)
     }
 }

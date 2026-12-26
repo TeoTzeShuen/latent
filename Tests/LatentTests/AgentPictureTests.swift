@@ -243,6 +243,80 @@ struct ContactSheetTests {
         #expect(await rig.call("compare_films", ["id": id, "films": ["stock:trix_400"], "exposure": 9]).isError)
     }
 
+    @Test func compareFilmsMatchesApplyFilmBaseAfterEarlierEdit() async throws {
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400, session: false)
+        let pack = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Packs/KodakStarterPack")
+        rig.model.importAddons(urls: [pack.appendingPathComponent("Stocks/trix_400.latentstock").standardizedFileURL])
+        let i = try rig.index("a.tif")
+        var start = rig.model.defaultFrameEdit()
+        start.crop = FrameCrop(quarterTurns: 1, rect: .init(centerX: 0.4, centerY: 0.5, width: 0.6, height: 0.8))
+        start.settings.whiteBalanceKelvin = 4200
+        start.settings.exposureEV = 1.0
+        rig.model.frames[i].edit = start
+        try await rig.previewsBuilt()
+        try await rig.start()
+        let id = JSONValue.string(try rig.id("a.tif"))
+
+        // First change in this session shifts stock and exposure drastically.
+        let applied = await rig.call("apply_film", ["photos": [["id": id, "film": "stock:trix_400", "exposure": -2.5]]])
+        #expect(!applied.isError, "\(applied.text)")
+
+        // compare_films must still render on the session-start base (crop, WB, +1.0 EV), not on the intermediate edit.
+        let compared = await rig.call("compare_films", ["id": id, "films": ["stock:liminal_640t"]])
+        #expect(!compared.isError, "\(compared.text)")
+        let comparedSheet = try decode(compared.jpeg)
+
+        let small = try #require(await rig.model.smallCopy(of: rig.model.frames[i].id))
+        let worker = try #require(rig.model.worker)
+        let film = try rig.agent.film("stock:liminal_640t")
+        let expectedPlain = try #require(ThumbnailStore.decode(await worker.makeUnprocessedImage(small.image, exposureEV: start.settings.exposureEV, crop: start.crop)))
+        let expectedOptions = try #require(rig.model.batchRenderOptions(for: AgentAccess.look(film, exposure: nil, on: start)))
+        let expectedFilm = try #require(ThumbnailStore.decode(await worker.makeBatchThumbnail(
+            proxy: small.image, options: expectedOptions, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: start.crop
+        )))
+        let expectedSheet = try decode(ContactSheet.jpeg([.picture(expectedPlain), .picture(expectedFilm)]))
+        #expect(comparedSheet.width == expectedSheet.width && comparedSheet.height == expectedSheet.height)
+        #expect(difference(try mean(comparedSheet), try mean(expectedSheet)) < 1)
+
+        // Applying that same film via apply_film yields the exact edit used to render compare_films.
+        let appliedLiminal = await rig.call("apply_film", ["photos": [["id": id, "film": "stock:liminal_640t"]]])
+        #expect(!appliedLiminal.isError, "\(appliedLiminal.text)")
+        #expect(rig.model.frames[i].edit == AgentAccess.look(film, exposure: nil, on: start))
+
+        // Contrast against the intermediate -2.5 EV edit: must differ clearly.
+        let wrongEdit = start.applyingStock("trix_400")
+        var wrongWithExposure = wrongEdit
+        wrongWithExposure.settings.exposureEV = -2.5
+        let wrongPlain = try #require(ThumbnailStore.decode(await worker.makeUnprocessedImage(small.image, exposureEV: wrongWithExposure.settings.exposureEV, crop: wrongWithExposure.crop)))
+        let wrongOptions = try #require(rig.model.batchRenderOptions(for: AgentAccess.look(film, exposure: nil, on: wrongWithExposure)))
+        let wrongFilm = try #require(ThumbnailStore.decode(await worker.makeBatchThumbnail(
+            proxy: small.image, options: wrongOptions, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: wrongWithExposure.crop
+        )))
+        let wrongSheet = try decode(ContactSheet.jpeg([.picture(wrongPlain), .picture(wrongFilm)]))
+        #expect(difference(try mean(comparedSheet), try mean(wrongSheet)) > 15)
+
+        // Also check an unedited photo after apply_film: compare_films must still use session start (defaultFrameEdit), not frame.edit.
+        let rig2 = try await AgentRig(["b.tif"], width: 600, height: 400, session: false)
+        try await rig2.previewsBuilt()
+        try await rig2.start()
+        let id2 = JSONValue.string(try rig2.id("b.tif"))
+        let i2 = try rig2.index("b.tif")
+        #expect(await rig2.call("apply_film", ["photos": [["id": id2, "exposure": -2.5]]]).isError == false)
+        let compared2 = await rig2.call("compare_films", ["id": id2, "films": ["stock:liminal_640t"]])
+        let comparedSheet2 = try decode(compared2.jpeg)
+        let small2 = try #require(await rig2.model.smallCopy(of: rig2.model.frames[i2].id))
+        let worker2 = try #require(rig2.model.worker)
+        let defEdit = rig2.model.defaultFrameEdit()
+        let defPlain = try #require(ThumbnailStore.decode(await worker2.makeUnprocessedImage(small2.image, exposureEV: defEdit.settings.exposureEV, crop: defEdit.crop)))
+        let defFilmItem = try rig2.agent.film("stock:liminal_640t")
+        let defOptions = try #require(rig2.model.batchRenderOptions(for: AgentAccess.look(defFilmItem, exposure: nil, on: defEdit)))
+        let defFilm = try #require(ThumbnailStore.decode(await worker2.makeBatchThumbnail(
+            proxy: small2.image, options: defOptions, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: defEdit.crop
+        )))
+        let defSheet = try decode(ContactSheet.jpeg([.picture(defPlain), .picture(defFilm)]))
+        #expect(difference(try mean(comparedSheet2), try mean(defSheet)) < 1)
+    }
+
     @Test func stopEndsAWaitingCall() async throws {
         let rig = try await AgentRig(["a.tif", "b.tif"], session: false)
         rig.model.cancelBatchPreviews()

@@ -22,7 +22,13 @@ final class AgentAccess {
         didSet {
             guard isAllowed != oldValue else { return }
             defaults.set(isAllowed, forKey: "allowAgents")
-            if !isAllowed { end(.notAllowed) }
+            if !isAllowed {
+                end(.notAllowed)
+                if !model.library.hasAnyAgentEdit || model.library.filter.agent == .allowed,
+                   model.library.filter.agent != .any {
+                    model.library.filter.agent = .any
+                }
+            }
             onAllowedChange(isAllowed)
         }
     }
@@ -61,13 +67,12 @@ final class AgentAccess {
 
     struct Session {
         let client: UUID
+        /// All photos open to agents when the session started.
+        let allowedIDs: [UUID]
         /// The photos it has changed, as they were before.
         var original: [UUID: RollFrame] = [:]
-        /// What it last wrote itself and may change again. A cleared value is gone from here.
+        /// The flags it set itself. A cleared one is gone from here.
         var flags: [UUID: PhotoFlag] = [:]
-        var stars: [UUID: Int] = [:]
-        var comments: [UUID: PhotoComment] = [:]
-        var looks: [UUID: CatalogFrameEdit] = [:]
     }
 
     private(set) var session: Session?
@@ -86,7 +91,8 @@ final class AgentAccess {
         guard let session, !session.original.isEmpty else { return [] }
         return model.frames.filter { frame in
             session.original[frame.id].map {
-                $0.flag != frame.flag || $0.rating != frame.rating || $0.comment != frame.comment || $0.edit != frame.edit
+                $0.flag != frame.flag || $0.rating != frame.rating || $0.comment != frame.comment
+                    || $0.edit != frame.edit || $0.history != frame.history
             } ?? false
         }.map(\.id)
     }
@@ -99,6 +105,7 @@ final class AgentAccess {
     /// Why no session can start now; nil if one can.
     var startRefusal: String? {
         if session != nil { return "Another agent is using Latent. Try again when it has finished." }
+        if model.pendingCatalogUpdate != nil { return "Latent is waiting to update its catalog. Ask the user to update it first." }
         if model.worker == nil { return "Latent is still starting. Try again in a few seconds." }
         if let reason = model.unsavedReason { return "Latent can’t save changes now, so agents can’t work in it. \(reason)" }
         if hasOpenDialog() { return "A dialog is open in Latent. Ask the user to close it, then try again." }
@@ -108,6 +115,9 @@ final class AgentAccess {
         if model.isDeveloping { return "Latent is developing a photo. Try again when it has finished." }
         if model.isCropping { return "A photo is being cropped in Latent. Ask the user to finish the crop, then try again." }
         if model.filesBeingAdded > 0 { return "Photos are being added to Latent. Try again in a few seconds." }
+        if !photos.contains(where: \.agentMayEdit) {
+            return "No photo is open to agents. Ask the user to select photos in the Light Table and turn on “Allow agent edits”."
+        }
         return nil
     }
 
@@ -124,7 +134,7 @@ final class AgentAccess {
         lastEnd = nil
         notice = nil
         activity = "Getting started"
-        session = Session(client: client)
+        session = Session(client: client, allowedIDs: photos.filter(\.agentMayEdit).map(\.id))
         wakefulness = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "An agent is at work")
         DarkroomViewModel.showMainWindow()
         return AgentAnswer(welcome())
@@ -132,7 +142,9 @@ final class AgentAccess {
 
     /// Ends the session. What was done stays, in a roll of its own, and is saved. Returns what to tell the agent.
     @discardableResult func end(_ reason: End) -> String {
-        guard let client = session?.client else { return End.finished.problem }
+        guard let active = session else { return End.finished.problem }
+        let client = active.client
+        let allowed = active.allowedIDs
         let changed = changedIDs
         session = nil
         lastEnd = (client, reason)
@@ -145,11 +157,17 @@ final class AgentAccess {
         let library = model.library
         var summary = "No photo was changed."
         if !changed.isEmpty {
+            library.closeAllAgentPermissions()
             let photos = "\(changed.count) photo\(changed.count == 1 ? "" : "s")"
             let name = Self.rollName(on: Date(), taken: library.rolls.map(\.name))
             library.addRoll(named: name, with: changed)
             if let roll = library.rolls.last { library.reveal(changed, in: .roll(roll.id)) }
-            library.show([reason.note, "The agent marked \(photos)."].compactMap { $0 }.joined(separator: " "))
+            let text = [reason.note, "The agent changed \(photos)."].compactMap { $0 }.joined(separator: " ")
+            if isAllowed && reason != .quitting {
+                library.show(text, allowAgain: allowed)
+            } else {
+                library.show(text)
+            }
             summary = "\(photos) changed. The user finds them in the roll “\(name)”."
         } else {
             library.show(reason.note ?? "The agent finished without changing a photo.")

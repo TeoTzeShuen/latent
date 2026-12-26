@@ -106,6 +106,7 @@ enum LibraryKeys {
         case "p": return { library.setFlag(.pick) }
         case "x": return { library.setFlag(.reject) }
         case "u": return { library.setFlag(nil) }
+        case "a" where onTable: return { if model.agent.isAllowed { library.toggleAgentMayEdit() } }
         case let key? where key.count == 1 && "012345".contains(key): return { library.setRating(Int(key)!) }
         case " " where onTable: return { library.toggleLoupe() }
         case "\\" where onTable: return { if library.isLoupeOpen { library.showsBefore.toggle() } }
@@ -121,7 +122,7 @@ enum LibraryKeys {
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "g": return { library.switchTab(to: .lightTable) }
         case "d": return { library.switchTab(to: .darkroom) }
-        case let key? where key.count == 1 && "pxu012345rmb\\z".contains(key): return {}
+        case let key? where key.count == 1 && "pxu012345rmb\\za".contains(key): return {}
         // delete. Space and return belong to the control that has the keyboard focus.
         default: return [51, 117].contains(event.keyCode) ? {} : nil
         }

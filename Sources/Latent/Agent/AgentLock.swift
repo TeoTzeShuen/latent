@@ -92,7 +92,7 @@ struct AgentLockSpot: NSViewRepresentable {
 
         private func watch() {
             withObservationTracking {
-                _ = model.isLocked
+                _ = model.isAgentLocked
             } onChange: { [weak self] in
                 // Called before the change, so look again afterwards.
                 Task { @MainActor in
@@ -103,7 +103,7 @@ struct AgentLockSpot: NSViewRepresentable {
         }
 
         private func update() {
-            guard model.isLocked, let window, let frameView = window.contentView?.superview else {
+            guard model.isAgentLocked, let window, let frameView = window.contentView?.superview else {
                 cover?.remove()
                 cover = nil
                 return

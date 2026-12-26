@@ -21,6 +21,7 @@ struct LightTableInspector: View {
                     cull(photos)
                     comment(photos)
                     look(photos)
+                    mcp(photos)
                     info(photos)
                 }
                 .padding(10)
@@ -152,6 +153,54 @@ struct LightTableInspector: View {
         }
     }
 
+    @ViewBuilder
+    private func mcp(_ photos: [RollFrame]) -> some View {
+        let defaultEdit = model.defaultFrameEdit()
+        let undoable = photos.filter { $0.hasUndoableAgentEdit(defaultEdit: defaultEdit) }
+        if model.agent.isAllowed || !undoable.isEmpty {
+            let allAllowed = photos.allSatisfy(\.agentMayEdit)
+            let isMixed = !allAllowed && photos.contains(where: \.agentMayEdit)
+            card("MCP") {
+                if model.agent.isAllowed {
+                    HStack(spacing: 6) {
+                        Text("Allow agent edits")
+                        Spacer()
+                        if isMixed {
+                            Text("Mixed").foregroundStyle(DarkroomTheme.secondaryText)
+                        }
+                        Toggle("Allow agent edits", isOn: Binding(
+                            get: { allAllowed },
+                            set: { library.setAgentMayEdit($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(DarkroomTheme.amberFill)
+                        .controlSize(.small)
+                        .disabled(model.isLocked)
+                        .accessibilityLabel("Allow agent edits")
+                        .accessibilityValue(isMixed ? "Mixed" : allAllowed ? "On" : "Off")
+                    }
+                    .font(.system(size: 11.5))
+                }
+                if !undoable.isEmpty {
+                    let summary: String = {
+                        if photos.count == 1, let edit = undoable[0].agentEdit {
+                            let kinds = undoable[0].agentEditKinds(defaultEdit: defaultEdit).joined(separator: ", ")
+                            return "\(Self.agentDate.string(from: edit.date)) · \(kinds)"
+                        }
+                        return "\(undoable.count) of \(photos.count) photos"
+                    }()
+                    row("Last agent edit", summary)
+                    Button { library.undoAgentEdits() } label: {
+                        Text("Undo Agent Edits").frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isLocked)
+                }
+            }
+        }
+    }
+
     private func info(_ photos: [RollFrame]) -> some View {
         card("Info") {
             row("Captured", common(photos) { photo in
@@ -183,6 +232,13 @@ struct LightTableInspector: View {
         let first = value(photos[0])
         return photos.allSatisfy { value($0) == first } ? first ?? "–" : "Mixed"
     }
+
+    private static let agentDate: DateFormatter = {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "d MMM"
+        return format
+    }()
 
     private static let day: DateFormatter = {
         let format = DateFormatter()

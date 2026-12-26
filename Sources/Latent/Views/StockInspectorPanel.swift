@@ -188,7 +188,7 @@ struct StockInspectorPanel: View {
             )
             .disabled(presentation.isDefault || model.isLocked)
             .help(
-                model.isLocked
+                model.isAgentLocked
                     ? LatentSettingsView.lockedText
                     : presentation.isDefault
                         ? "This is the default film, so it can’t be turned off. Make another film the default first."

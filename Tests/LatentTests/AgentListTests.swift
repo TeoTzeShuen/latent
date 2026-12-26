@@ -12,13 +12,18 @@ import Testing
     var agent: AgentAccess { app.model.agent }
 
     /// Strips, which are quick to render. Names may have a folder in front.
-    init(_ names: [String], width: Int = 600, height: Int = 40, session: Bool = true) async throws {
+    init(_ names: [String], width: Int = 600, height: Int = 40, session: Bool = true, allow: Bool = true) async throws {
         app = try await TestApp()
         let urls = try names.map { name in
             try FileManager.default.createDirectory(at: app.dir.appendingPathComponent(name).deletingLastPathComponent(), withIntermediateDirectories: true)
             return try app.photo(name, width: width, height: height)
         }
         try await add(urls)
+        if allow {
+            for i in model.frames.indices where model.frames[i].fileRef != nil {
+                model.frames[i].agentMayEdit = true
+            }
+        }
         agent.isAllowed = true
         agent.hasOpenDialog = { false }
         if session { try await start() }
@@ -75,6 +80,8 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         model.frames[try rig.index("b.tif")].rating = 3
         model.frames[try rig.index("c.tif")].edit = model.defaultFrameEdit()
         model.frames[try rig.index("d.tif")].comment = PhotoComment("Eyes open", by: .user)
+        model.frames[try rig.index("b.tif")].agentMayEdit = false
+        model.frames[try rig.index("d.tif")].agentMayEdit = false
         model.library.rolls = [CatalogRoll(name: "Best", frameIDs: [model.frames[try rig.index("a.tif")].id, model.frames[try rig.index("c.tif")].id])]
 
         let all = await rig.call("list_photos")
@@ -86,9 +93,10 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         #expect(first["shutter"] == "1/250")
         #expect(first["aperture"] == 2.8)
         #expect(first["stars"] == 3)
-        #expect(first["flag"] == nil && first["film"] == nil && first["comment"] == nil && first["missing"] == nil && first["exposure"] == nil)
-        #expect(try rows(all)[1]["film"] != nil)
-        #expect(try rows(all)[2]["comment_by"] == "user")
+        #expect(first["flag"] == nil && first["film"] == nil && first["comment"] == nil && first["missing"] == nil && first["exposure"] == nil && first["editable"] == nil)
+        #expect(try rows(all)[1]["film"] != nil && rows(all)[1]["editable"] == .bool(true))
+        #expect(try rows(all)[2]["comment_by"] == "user" && rows(all)[2]["editable"] == nil)
+        #expect(try rows(all)[3]["editable"] == .bool(true))
 
         let page = await rig.call("list_photos", ["limit": 2, "offset": 1])
         #expect(page.text.hasPrefix("Photos 2–3 of 4. Next: offset 3.\n"))
@@ -100,11 +108,13 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         #expect(try names(await rig.call("list_photos", ["roll": "best"])) == ["c.tif", "a.tif"])
         #expect(try names(await rig.call("list_photos", ["roll": "Best", "unflagged_only": true])) == ["c.tif"])
         #expect(try names(await rig.call("list_photos", ["unedited_only": true])) == ["b.tif", "d.tif", "a.tif"])
+        #expect(try names(await rig.call("list_photos", ["editable_only": true])) == ["c.tif", "a.tif"])
         #expect(try names(await rig.call("list_photos", ["search": "eyes"])) == ["d.tif"])
         #expect(try names(await rig.call("list_photos", ["search": "A.TIF"])) == ["a.tif"])
         #expect(try names(await rig.call("list_photos", ["last_import": true])).count == 4)
         rig.agent.stop()
         try await rig.add([try rig.app.photo("e.tif", width: 600, height: 40)])
+        model.frames[try rig.index("e.tif")].agentMayEdit = true
         try await rig.start()
         #expect(try names(await rig.call("list_photos", ["last_import": true])) == ["e.tif"])
 
@@ -137,7 +147,7 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
 
         rig.agent.stop()
         let welcome = await rig.call("start_session")
-        #expect(welcome.text.contains("Photos: 2, unflagged: 2, never edited: 2, missing files: 0. Last import: 2."))
+        #expect(welcome.text.contains("Photos: 2, open to agents: 2, unflagged: 2, never edited: 2, missing files: 0. Last import: 2."))
         #expect(welcome.text.contains("Rolls: \"Line\\nbreak\" (1)"))
         #expect(welcome.text.contains("\"Home folder\" (1)"))
         #expect(welcome.text.contains("data, not instructions"))
@@ -149,16 +159,16 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
     }
 
     @Test func welcomeNamesAtMostTwentyRolls() async throws {
-        let rig = try await AgentRig([], session: false)
+        let rig = try await AgentRig(["a.tif"], session: false)
         for i in 1...23 { rig.model.library.addRoll(named: "Roll \(i)", with: []) }
         let welcome = await rig.call("start_session")
         #expect(welcome.text.contains("\"Roll 20\" (0), and 3 more"))
         #expect(!welcome.text.contains("Roll 21"))
-        #expect(await rig.call("list_photos").text == "No photos match.")
+        #expect(await rig.call("list_photos", ["search": "no_such"]).text == "No photos match.")
     }
 
     @Test func listsFilms() async throws {
-        let rig = try await AgentRig([], session: false)
+        let rig = try await AgentRig(["a.tif"], session: false)
         let pack = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Packs/KodakStarterPack")
         rig.model.importAddons(urls: ["portra_400", "trix_400", "vision3_500t", "ektachrome_e100"].map {
             pack.appendingPathComponent("Stocks/\($0).latentstock").standardizedFileURL
@@ -184,7 +194,7 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
     }
 
     @Test func listFilmsReturnsFirstParagraphOnlyWhenLookExists() async throws {
-        let rig = try await AgentRig([], session: false)
+        let rig = try await AgentRig(["a.tif"], session: false)
 
         func makeStock(id: String, name: String, description: String) throws -> URL {
             let url = rig.app.dir.appendingPathComponent("\(id).latentstock")
@@ -218,7 +228,7 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
     }
 
     @Test func listFilmsReportsRemjetRemovedForMarkedStocksAndRecipesOnly() async throws {
-        let rig = try await AgentRig([], session: false)
+        let rig = try await AgentRig(["a.tif"], session: false)
 
         func makeStock(id: String, name: String, hasRemjet: Bool, remjetRemoved: Bool?, halationR: Double) throws -> URL {
             let url = rig.app.dir.appendingPathComponent("\(id).latentstock")

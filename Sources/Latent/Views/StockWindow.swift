@@ -131,7 +131,7 @@ struct StockWindowView: View {
         }
         .safeAreaBar(edge: .top) {
             // Outside the disabled part, so that it isn't dimmed.
-            if model.isLocked {
+            if model.isAgentLocked {
                 Text(LatentSettingsView.lockedText)
                     .font(.callout)
                     .foregroundStyle(DarkroomTheme.amber)

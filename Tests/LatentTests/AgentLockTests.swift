@@ -15,6 +15,9 @@ extension WorkSafetyTests {
         if count > 0 {
             app.model.importFiles(urls: try (0..<count).map { try app.photo("\($0).tif", height: 40) })
             try await app.wait("the photos") { app.model.library.ids.count == count }
+            for i in app.model.frames.indices where app.model.frames[i].fileRef != nil {
+                app.model.frames[i].agentMayEdit = true
+            }
         }
         app.model.library.setTab(.lightTable)
         app.model.agent.isAllowed = true
@@ -176,7 +179,7 @@ extension WorkSafetyTests {
     }
 
     @Test func droppedAndOpenedFilesWait() async throws {
-        let app = try await app()
+        let app = try await app(photos: 1)
         let window = window(app)
         defer { window.close() }
         let url = try app.photo("late.tif", height: 40)
@@ -184,7 +187,7 @@ extension WorkSafetyTests {
         try await app.wait("the cover") { cover(in: window) != nil }
         #expect(try #require(cover(in: window)).registeredDraggedTypes.contains(.fileURL))
         app.model.importFiles(urls: [url], fromFinder: true)
-        #expect(app.model.frames.allSatisfy { $0.sourceURL == nil })
+        #expect(app.model.frames.allSatisfy { $0.sourceURL != url })
         #expect(app.model.agent.notice != nil)
     }
 
@@ -209,7 +212,7 @@ extension WorkSafetyTests {
     // MARK: - The cover
 
     @Test func theCoverTakesEveryClickButTheWindowButtons() async throws {
-        let app = try await app()
+        let app = try await app(photos: 1)
         let window = window(app)
         defer { window.close() }
         let frameView = try #require(window.contentView?.superview)
@@ -259,7 +262,7 @@ extension WorkSafetyTests {
     }
 
     @Test func stopEndsTheSessionAndEscapeDoesNot() async throws {
-        let app = try await app()
+        let app = try await app(photos: 1)
         let window = window(app)
         defer { window.close() }
         try await start(app)

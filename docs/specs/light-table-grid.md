@@ -57,18 +57,18 @@ running, search in file names and comments, film strip toggle, "…" menu, inspe
 - *Folders:* every folder that holds a catalog photo. Read-only.
 - *"+":* Add Photos or Folder…, New Roll, New Roll from Selection, Merge HDR Brackets…, HDR Test Chart.
 
-**Filter row.** Picks / Unflagged / Rejects (combine freely), minimum stars, film (including "Not edited yet"), camera, Clear filters,
+**Filter row.** Picks / Unflagged / Rejects (combine freely), minimum stars, film (including "Not edited yet"), camera, Agent (Any, "Agent can edit", "Edited by agent"; hidden while agents are off unless a photo has undoable agent edits), Clear filters,
 and on the right the sort order: capture time (default), date added, file name, rating. Filters stay on when you change source.
 
 **Grid.** Sorted by capture time, photos are grouped under day headers (View ▸ Group by Day turns this off). A cell shows the whole
-photo uncropped, file name, film tag (only once edited, same colours as the film strip), stars, and a flag badge. Rejects are dimmed. Selected
+photo uncropped, file name, film tag (only once edited, same colours as the film strip), stars, a flag badge, and a small badge when agents may edit the photo. Rejects are dimmed. Selected
 cells are lighter; the focused photo has an amber ring. Missing files keep their thumbnail with a badge and "Locate…".
 
 **Film strip.** The Darkroom's strip, in the same place. It previews every film on the focused photo; one click applies it to the whole
 selection. The caption says how many photos that is.
 
 **Inspector.** Cull (flag, stars), Comment (by the user or an agent; Escape or a click elsewhere saves it), Look (film, exposure ±⅓ EV,
-copy, paste, reset), Info (capture details, folder, rolls). With several photos selected, differing values read "Mixed"; the exposure
+copy, paste, reset), MCP ("Allow agent edits" switch, showing "Mixed" when selections differ, plus "Last agent edit" and "Undo Agent Edits" when undoable; hidden while agents are off unless something is undoable), Info (capture details, folder, rolls). With several photos selected, differing values read "Mixed"; the exposure
 buttons shift each photo from its own value.
 
 **Loupe.** Fills the grid's area. One photo selected: that photo, large. Two to four: side by side. Five or more: one at a time, with the
@@ -92,7 +92,7 @@ photo in the loupe, also side by side.
 | Space | Loupe on/off | ⇧⌘C / ⇧⌘V / ⇧⌘R | Copy / paste / reset settings |
 | Esc | Leave loupe, then deselect | ⌥⇧⌘V | Paste without exposure and white balance |
 | ⌘Z / ⇧⌘Z | Undo / redo | ⌫ | Remove from roll, or from the catalog |
-| ⌘F | Search by file name | | |
+| ⌘F | Search by file name | `A` | Allow / close agent edits (Light Table) |
 
 - A held key acts once; only the arrow keys repeat.
 - Single-letter keys must not fire while typing in search or a roll name. `M` and `\` keep their Darkroom meaning there.
@@ -100,7 +100,7 @@ photo in the loupe, also side by side.
 - With several photos selected, Darkroom opens the focused one.
 
 **Undo.** In the Light Table ⌘Z undoes the last Light Table action as one step, however many photos it touched: flags, stars, looks, roll
-changes, removals. The undo list lasts until quit. A photo whose look was changed afterwards in the Darkroom or its sidebar is left alone, and
+changes, removals, agent permissions, and **Undo Agent Edits** (which restores each photo's user version per kind while keeping newer user changes). Closing permissions at session end clears earlier permission undo entries so ⌘Z cannot reopen them. The undo list lasts until quit. A photo whose look was changed afterwards in the Darkroom or its sidebar is left alone, and
 the message says so, so undo can't overwrite newer work. Look changes also add one normal step to each photo's own history. The Darkroom's ⌘Z is unchanged.
 
 **Removing.** ⌫ in a roll removes from the roll. In All Photos, folders and Last Import it removes from the catalog, after a confirmation that
@@ -135,6 +135,7 @@ Catalog schema 2. All additions are optional, so schema 1 files load unchanged.
   length). Existing frames get `capture` filled in the background; ImageIO returned the capture date for all 21 photos tried.
 - `LatentCatalog`: `rolls`, each with id, name and frame ids.
 - Schema 4 (2026-12-24) adds `comment` to `CatalogFrame`: its text and its author (user or agent).
+- Schema 5 (2026-12-26) adds optional `agentMayEdit` and `agentEdit` (the user's `before`/`historyBefore` and the agent's `after` states, plus `date`) to `CatalogFrame`. Older catalogs show an update screen and are backed up before saving as version 5.
 - Previews grow from 256 to 640 px on the long edge (27–97 KB each in testing). Old ones are shown until replaced.
 
 **Risk: older builds.** The current app ignores the schema number and drops unknown fields when it saves, so running an old

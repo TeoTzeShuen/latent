@@ -114,13 +114,13 @@ Both ways of exporting write TIFF (16-bit or 32-bit float), 16-bit PNG or JPEG, 
 
 ## AI Agents
 
-An AI agent can make the first pass over a shoot: look at the photos, pick and reject, give stars, write its reason in each photo's comment and choose films, for you to review. It works through `latent-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server inside the app bundle. Turn on **Allow agents to use Latent** in Latent's Settings (off by default), keep Latent open, and connect your agent. For Claude Code:
+An AI agent can make the first pass over a shoot: look at the photos, pick and reject, give stars, write its reason in each photo's comment and choose films, for you to review. It works through `latent-mcp`, a [Model Context Protocol](https://modelcontextprotocol.io) server inside the app bundle. Turn on **Allow agents to use Latent** in Settings (off by default), select photos in the Light Table and allow agent edits (`A` or the inspector), then connect your agent. For Claude Code:
 
 ```bash
 claude mcp add --scope user latent -- /Applications/Latent.app/Contents/MacOS/latent-mcp
 ```
 
-Previews of your photos go to the agent's model. While an agent works, the window is locked and **Stop** ends its session. It can't change flags, stars, comments or edits you made, and can't remove, import or export anything.
+Previews of your photos go to the agent's model. While an agent works, the window is locked and **Stop** ends its session. It can only change allowed photos, never changes your comments, and can't remove, import or export anything. Allowed photos close again when the session ends if anything changed (**Allow Again** reopens them for another round), and **Undo Agent Edits** restores your version per photo.
 
 ## Quick Start
 

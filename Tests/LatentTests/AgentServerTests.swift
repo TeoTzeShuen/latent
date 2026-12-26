@@ -170,6 +170,7 @@ private final class Client: Sendable {
         #expect(try await first.ask(2, "set_marks", s.oneStar()).isError == false)
         first.leave()
         try await s.fixture.app.wait("the session to end") { !s.fixture.model.isLocked }
+        s.fixture.library.setAgentMayEdit(true, for: [s.fixture.ids[0]])
         #expect(try await second.ask(3, "start_session").isError == false)
     }
 

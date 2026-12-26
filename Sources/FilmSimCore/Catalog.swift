@@ -158,6 +158,41 @@ public struct CatalogRoll: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct AgentEdit: Codable, Sendable, Equatable {
+    public struct State: Codable, Sendable, Equatable {
+        public var flag: PhotoFlag?
+        public var rating: Int?
+        public var comment: PhotoComment?
+        public var edit: CatalogFrameEdit?
+
+        public init(
+            flag: PhotoFlag? = nil,
+            rating: Int? = nil,
+            comment: PhotoComment? = nil,
+            edit: CatalogFrameEdit? = nil
+        ) {
+            self.flag = flag
+            self.rating = rating
+            self.comment = comment
+            self.edit = edit
+        }
+    }
+
+    /// As the user left it.
+    public var before: State
+    public var historyBefore: EditHistory?
+    /// As the agent left it, to tell the user's later changes apart.
+    public var after: State
+    public var date: Date
+
+    public init(before: State, historyBefore: EditHistory? = nil, after: State, date: Date = Date()) {
+        self.before = before
+        self.historyBefore = historyBefore
+        self.after = after
+        self.date = date
+    }
+}
+
 public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID
     public var name: String
@@ -182,6 +217,10 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
     public var capture: CaptureInfo?
     /// `PreviewKey` of the edit the saved thumbnail shows; nil or different = the thumbnail is out of date.
     public var previewKey: String?
+    /// Agents may change this photo. nil = no.
+    public var agentMayEdit: Bool?
+    /// The user's version and the agent's, while there are agent edits to undo.
+    public var agentEdit: AgentEdit?
 
     public init(
         id: UUID = UUID(),
@@ -198,7 +237,9 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         comment: PhotoComment? = nil,
         importID: UUID? = nil,
         capture: CaptureInfo? = nil,
-        previewKey: String? = nil
+        previewKey: String? = nil,
+        agentMayEdit: Bool? = nil,
+        agentEdit: AgentEdit? = nil
     ) {
         self.id = id
         self.name = name
@@ -215,11 +256,13 @@ public struct CatalogFrame: Codable, Sendable, Equatable, Identifiable {
         self.importID = importID
         self.capture = capture
         self.previewKey = previewKey
+        self.agentMayEdit = agentMayEdit
+        self.agentEdit = agentEdit
     }
 }
 
 public struct LatentCatalog: Codable, Sendable, Equatable {
-    public static let currentSchemaVersion = 4
+    public static let currentSchemaVersion = 5
     public static let empty = LatentCatalog()
 
     public var schemaVersion: Int
@@ -266,7 +309,7 @@ private extension KeyedDecodingContainer {
 /// A photo without the parts that can't be read. Only one without a readable ID or file is left out.
 private struct SalvagedFrame: Decodable {
     private enum Key: String, CodingKey {
-        case id, name, file, brackets, addedAt, fullWidth, fullHeight, edit, history, flag, rating, comment, importID, capture, previewKey
+        case id, name, file, brackets, addedAt, fullWidth, fullHeight, edit, history, flag, rating, comment, importID, capture, previewKey, agentMayEdit, agentEdit
     }
 
     var frame: CatalogFrame?
@@ -291,7 +334,9 @@ private struct SalvagedFrame: Decodable {
             comment: c.salvage(PhotoComment.self, .comment, &lost),
             importID: c.salvage(UUID.self, .importID, &lost),
             capture: c.salvage(CaptureInfo.self, .capture, &lost),
-            previewKey: c.salvage(String.self, .previewKey, &lost)
+            previewKey: c.salvage(String.self, .previewKey, &lost),
+            agentMayEdit: c.salvage(Bool.self, .agentMayEdit, &lost),
+            agentEdit: c.salvage(AgentEdit.self, .agentEdit, &lost)
         )
     }
 }
@@ -354,6 +399,28 @@ private struct SalvagedCatalog: Decodable {
         warn("Parts of these rolls couldn't be read", rolls.filter { $0.roll != nil && !$0.isWhole }.map(\.name))
         if lost.contains("rolls") { warnings.append("The rolls couldn't be read.") }
         if warnings.isEmpty { warnings.append("A part of the catalog couldn't be read.") }
+    }
+}
+
+public struct CatalogUpdate: Sendable, Equatable {
+    public let sourceURL: URL
+    public let fromVersion: Int
+    public let photoCount: Int
+
+    public init(sourceURL: URL, fromVersion: Int, photoCount: Int) {
+        self.sourceURL = sourceURL
+        self.fromVersion = fromVersion
+        self.photoCount = photoCount
+    }
+}
+
+public enum CatalogUpdateError: LocalizedError, Sendable {
+    case readOnly(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .readOnly(let message): return message
+        }
     }
 }
 
@@ -446,6 +513,65 @@ public struct CatalogStore: Sendable {
         let reason = "Another copy of Latent is already open. Changes made here won't be saved. To save, quit both and open one."
         result.warning = [reason, result.warning].compactMap { $0 }.joined(separator: " ")
         result.isReadOnly = true
+        return result
+    }
+
+    /// Checks whether the catalog on disk is from an older schema version without changing anything on disk.
+    public func pendingUpdate() -> CatalogUpdate? {
+        var mainDamaged = false
+        let mainData: Data?
+        do {
+            mainData = try Self.contents(of: catalogURL)
+        } catch {
+            return nil
+        }
+        if let mainData {
+            if let probed = Self.probeUpdate(at: catalogURL, data: mainData) {
+                return probed.update
+            }
+            mainDamaged = true
+        }
+
+        let backupData: Data?
+        do {
+            backupData = try Self.contents(of: backupURL)
+        } catch {
+            return nil
+        }
+        if let backupData, let probed = Self.probeUpdate(at: backupURL, data: backupData) {
+            return probed.update
+        }
+
+        guard FileManager.default.fileExists(atPath: legacyCatalogURL.path) else { return nil }
+        for url in [legacyCatalogURL, legacyBackupURL] {
+            guard let data = try? Data(contentsOf: url),
+                  let probed = Self.probeUpdate(at: url, data: data)
+            else { continue }
+            if mainDamaged && probed.reading.result.catalog.frames.isEmpty { return nil }
+            return probed.update
+        }
+        return nil
+    }
+
+    /// Saves a byte-for-byte copy of `pending.sourceURL`, loads the catalog, and writes it out at the current schema version.
+    public func update(from pending: CatalogUpdate, now: Date = Date()) throws -> CatalogLoadResult {
+        let original = try Data(contentsOf: pending.sourceURL)
+        let copyVersion: Int
+        if let version = (try? Self.makeDecoder().decode(SchemaProbe.self, from: original))?.schemaVersion {
+            if version >= LatentCatalog.currentSchemaVersion {
+                throw CatalogUpdateError.readOnly("The catalog on disk changed before it could be updated.")
+            }
+            copyVersion = version
+        } else {
+            copyVersion = pending.fromVersion
+        }
+        _ = try keepCopy(original, prefix: "catalog-v\(copyVersion)-", now: now)
+        var result = load()
+        if result.isReadOnly {
+            throw CatalogUpdateError.readOnly(result.warning ?? "The catalog couldn't be updated.")
+        }
+        result.catalog.schemaVersion = LatentCatalog.currentSchemaVersion
+        try save(result.catalog)
         return result
     }
 
@@ -547,6 +673,14 @@ public struct CatalogStore: Sendable {
     /// `isComplete`: everything in the file is in the catalog.
     private struct Reading { var result: CatalogLoadResult; var isComplete: Bool }
 
+    private static func probeUpdate(at url: URL, data: Data) -> (reading: Reading, update: CatalogUpdate?)? {
+        guard let reading = decoded(data, warnings: []) else { return nil }
+        guard let version = (try? makeDecoder().decode(SchemaProbe.self, from: data))?.schemaVersion,
+              version < LatentCatalog.currentSchemaVersion
+        else { return (reading, nil) }
+        return (reading, CatalogUpdate(sourceURL: url, fromVersion: version, photoCount: reading.result.catalog.frames.count))
+    }
+
     /// The catalog in `data` (the main file or its backup), without what can't be read; nil if that is all of it. One from a newer
     /// Latent is read-only.
     private static func decoded(_ data: Data, warnings: [String]) -> Reading? {
@@ -638,29 +772,33 @@ public struct CatalogStore: Sendable {
 
     /// An unused name for a damaged catalog. `canPrune` knows it by its start.
     private func corruptURL() -> URL {
+        datedURL(prefix: Self.corruptPrefix)
+    }
+
+    private func datedURL(prefix: String, now: Date = Date()) -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: Date())
-        var target = directory.appendingPathComponent("\(Self.corruptPrefix)\(stamp).json")
+        let stamp = formatter.string(from: now)
+        var target = directory.appendingPathComponent("\(prefix)\(stamp).json")
         var n = 1
         while FileManager.default.fileExists(atPath: target.path) {
             n += 1
-            target = directory.appendingPathComponent("\(Self.corruptPrefix)\(stamp)-\(n).json")
+            target = directory.appendingPathComponent("\(prefix)\(stamp)-\(n).json")
         }
         return target
     }
 
     /// Launches that end without saving read the same file again, and one copy of it is enough.
-    private func keepCopy(_ data: Data) throws -> URL {
+    private func keepCopy(_ data: Data, prefix: String = corruptPrefix, now: Date = Date()) throws -> URL {
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
         if let same = files.first(where: {
-            $0.lastPathComponent.hasPrefix(Self.corruptPrefix)
+            $0.lastPathComponent.hasPrefix(prefix)
                 && (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize == data.count && (try? Data(contentsOf: $0)) == data
         }) {
             return same
         }
-        let copy = corruptURL()
+        let copy = datedURL(prefix: prefix, now: now)
         try data.write(to: copy, options: .atomic)
         return copy
     }
@@ -710,12 +848,26 @@ public struct CatalogStore: Sendable {
         var reset: [String] = []
         var historyReset: [String] = []
         var cropDropped: [String] = []
+        var agentEditDropped: [String] = []
+        func isValidEdit(_ edit: CatalogFrameEdit?) -> Bool {
+            guard let edit else { return true }
+            return (try? edit.settings.validate()) != nil && (edit.crop?.isValid ?? true)
+        }
         for i in catalog.frames.indices {
             var droppedCrop = false
             if catalog.frames[i].history?.dropInvalidCrops() == true { droppedCrop = true }
             if let history = catalog.frames[i].history, !history.isValid {
                 catalog.frames[i].history = nil
                 historyReset.append(catalog.frames[i].name)
+            }
+            if let agentEdit = catalog.frames[i].agentEdit {
+                let historyValid = agentEdit.historyBefore.map {
+                    $0.isValid && $0.steps.allSatisfy { $0.edit.crop?.isValid ?? true }
+                } ?? true
+                if !isValidEdit(agentEdit.before.edit) || !isValidEdit(agentEdit.after.edit) || !historyValid {
+                    catalog.frames[i].agentEdit = nil
+                    agentEditDropped.append(catalog.frames[i].name)
+                }
             }
             guard let edit = catalog.frames[i].edit else {
                 if droppedCrop { cropDropped.append(catalog.frames[i].name) }
@@ -744,6 +896,9 @@ public struct CatalogStore: Sendable {
         }
         if !cropDropped.isEmpty {
             warnings.append("An invalid crop was removed from: \(list(cropDropped)).")
+        }
+        if !agentEditDropped.isEmpty {
+            warnings.append("Saved agent undo data was invalid and was removed for: \(list(agentEditDropped)).")
         }
         return Reading(
             result: CatalogLoadResult(catalog: catalog, warning: warnings.isEmpty ? nil : warnings.joined(separator: " ")),

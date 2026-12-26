@@ -39,7 +39,9 @@ extension DarkroomViewModel {
     func importFiles(urls: [URL], fromFinder: Bool = false) {
         guard !urls.isEmpty else { return }
         if isLocked {
-            agent.notice = "Files can’t be added while an agent works. Add them again when it has finished."
+            if isAgentLocked {
+                agent.notice = "Files can’t be added while an agent works. Add them again when it has finished."
+            }
             return
         }
         if worker == nil {
@@ -190,7 +192,7 @@ extension DarkroomViewModel {
     /// Checks every file (following moves), reads missing capture details, tidies the copy cache and rebuilds previews.
     /// `onlyChanged`: just compares the files' dates and sizes, and sees to the photos where they differ.
     func startLibrarySweep(onlyChanged: Bool = false) {
-        guard worker != nil else { return }
+        guard pendingCatalogUpdate == nil, worker != nil else { return }
         if onlyChanged, sweepTask != nil { return }
         sweepTask?.cancel()
         sweepTask = Task { [weak self] in

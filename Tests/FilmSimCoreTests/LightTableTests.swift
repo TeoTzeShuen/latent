@@ -13,11 +13,13 @@ private let day0 = Date(timeIntervalSince1970: 1_772_000_000 - 1_772_000_000.tru
 
 private func item(
     _ name: String, day: Double = 0, hour: Double = 12, folder: String = "/a", flag: PhotoFlag? = nil, rating: Int = 0,
-    stock: String? = nil, camera: String? = nil, added: Double = 0, importID: UUID? = nil, missing: Bool = false
+    stock: String? = nil, camera: String? = nil, added: Double = 0, importID: UUID? = nil, missing: Bool = false,
+    agentMayEdit: Bool = false, hasAgentEdit: Bool = false
 ) -> LibraryPhoto {
     LibraryPhoto(
         id: UUID(), name: name, folder: folder, date: day0 + day * 86400 + hour * 3600, addedAt: day0 + added,
-        flag: flag, rating: rating, stockID: stock, camera: camera, importID: importID, isMissing: missing
+        flag: flag, rating: rating, stockID: stock, camera: camera, importID: importID, isMissing: missing,
+        agentMayEdit: agentMayEdit, hasAgentEdit: hasAgentEdit
     )
 }
 
@@ -56,7 +58,7 @@ private func names(_ sections: [LibrarySection], _ items: [LibraryPhoto]) -> [[S
     let dir = try tempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = CatalogStore(directory: dir)
-    for json in [#"{"schemaVersion": 5, "frames": []}"#, #"{"schemaVersion": 5, "photos": "changed"}"#] {
+    for json in [#"{"schemaVersion": 6, "frames": []}"#, #"{"schemaVersion": 6, "photos": "changed"}"#] {
         try Data(json.utf8).write(to: store.catalogURL)
         let result = store.load()
         #expect(result.isReadOnly)
@@ -113,6 +115,32 @@ private func names(_ sections: [LibrarySection], _ items: [LibraryPhoto]) -> [[S
     #expect(shown { $0.film = .stock("portra") } == ["pick.dng"])
     #expect(shown { $0.camera = "B" } == ["plain.dng"])
     #expect(shown { $0.search = "REJ" } == ["reject.dng"])
+}
+
+@Test func libraryFiltersByAgent() {
+    let items = [
+        item("plain.dng"),
+        item("open.dng", agentMayEdit: true),
+        item("edited.dng", hasAgentEdit: true),
+        item("both.dng", flag: .pick, agentMayEdit: true, hasAgentEdit: true),
+    ]
+    func shown(_ agent: LibraryAgentFilter, flags: Set<LibraryFlagFilter> = []) -> [String] {
+        var filter = LibraryFilter()
+        filter.agent = agent
+        filter.flags = flags
+        return items.filter(filter.matches).map(\.name)
+    }
+    var activeFilter = LibraryFilter()
+    activeFilter.agent = .allowed
+    #expect(activeFilter.isActive)
+    activeFilter.agent = .edited
+    #expect(activeFilter.isActive)
+    activeFilter.agent = .any
+    #expect(!activeFilter.isActive)
+    #expect(shown(.any) == ["plain.dng", "open.dng", "edited.dng", "both.dng"])
+    #expect(shown(.allowed) == ["open.dng", "both.dng"])
+    #expect(shown(.edited) == ["edited.dng", "both.dng"])
+    #expect(shown(.edited, flags: [.picks]) == ["both.dng"])
 }
 
 @Test func librarySources() {

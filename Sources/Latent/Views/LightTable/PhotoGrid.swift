@@ -211,7 +211,8 @@ struct PhotoGrid: NSViewRepresentable {
                 isMissing: frame.isOffline,
                 failed: model.previewFailures.contains(id),
                 isWaiting: model.queuedPreviews.contains(id),
-                isFocused: id == focus
+                isFocused: id == focus,
+                agentMayEdit: frame.agentMayEdit
             ), image: model.thumbnails.load(id))
         }
 
@@ -290,6 +291,20 @@ struct PhotoGrid: NSViewRepresentable {
             let stars = submenu("Stars")
             for n in 0...5 {
                 add(n == 0 ? "None" : String(repeating: "★", count: n), to: stars) { library.setRating(n) }
+            }
+            let defaultEdit = model.defaultFrameEdit()
+            let frames = library.selectedIDs.compactMap(library.frame)
+            let anyAllowed = frames.contains(where: \.agentMayEdit)
+            let allAllowed = !frames.isEmpty && frames.allSatisfy(\.agentMayEdit)
+            let anyUndoable = frames.contains { $0.hasUndoableAgentEdit(defaultEdit: defaultEdit) }
+            if model.agent.isAllowed || anyUndoable {
+                menu.addItem(.separator())
+                if model.agent.isAllowed {
+                    let item = ClosureMenuItem(title: "Allow Agent Edits") { library.toggleAgentMayEdit() }
+                    item.state = allAllowed ? .on : anyAllowed ? .mixed : .off
+                    menu.addItem(item)
+                }
+                add("Undo Agent Edits", enabled: anyUndoable) { library.undoAgentEdits() }
             }
             menu.addItem(.separator())
             add("Copy Settings") { [weak self] in
@@ -482,6 +497,7 @@ final class PhotoCellView: NSView {
         var failed = false
         var isWaiting = false
         var isFocused = false
+        var agentMayEdit = false
     }
 
     static let captionHeight: CGFloat = 40
@@ -557,6 +573,7 @@ final class PhotoCellView: NSView {
         if let film = content.filmName { parts.append(film) }
         if content.isMissing { parts.append("file missing") }
         if content.failed { parts.append("could not be read") }
+        if content.agentMayEdit { parts.append("agent can edit") }
         setAccessibilityLabel(parts.joined(separator: ", "))
         setAccessibilitySelected(isSelected)
     }
@@ -615,6 +632,9 @@ private final class PhotoCellOverlay: NSView {
         }
         if let flag = content.flag {
             badge(flag == .pick ? "flag.fill" : "xmark", color: flag == .pick ? .white : .systemRed, x: 8)
+        }
+        if content.agentMayEdit {
+            badge("sparkles", color: NSColor(DarkroomTheme.amber), x: content.flag == nil ? 8 : 33)
         }
         if content.isMissing || content.failed {
             badge("exclamationmark.triangle.fill", color: .systemRed, x: bounds.width - 29)

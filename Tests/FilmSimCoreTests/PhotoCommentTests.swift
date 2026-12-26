@@ -49,7 +49,7 @@ import Testing
         try fm.contentsOfDirectory(atPath: store.directory.path).filter { $0.hasPrefix("catalog.corrupt-") }
     }
 
-    @Test func aSchema3CatalogOpensWithNothingLostAndSavesAs4() throws {
+    @Test func aSchema3CatalogOpensWithNothingLostAndSavesAs5() throws {
         try withStore { store in
             let id = UUID(), rollID = UUID()
             func editJSON(_ ev: Int) -> String {
@@ -82,7 +82,7 @@ import Testing
             var catalog = result.catalog
             catalog.schemaVersion = LatentCatalog.currentSchemaVersion
             try store.save(catalog)
-            #expect(try json(store)["schemaVersion"] as? Int == 4)
+            #expect(try json(store)["schemaVersion"] as? Int == 5)
             let again = store.load()
             #expect(again.warning == nil && !again.isReadOnly)
             #expect(again.catalog == catalog)
@@ -153,7 +153,7 @@ import Testing
     @Test func aNewerCatalogShowsItsCommentsAndStaysAsItIs() throws {
         try withStore { store in
             var catalog = LatentCatalog(frames: [photo("a.dng", comment: PhotoComment("from later", by: .agent))])
-            catalog.schemaVersion = 5
+            catalog.schemaVersion = 6
             try store.save(catalog)
             let data = try Data(contentsOf: store.catalogURL)
             let result = store.load()

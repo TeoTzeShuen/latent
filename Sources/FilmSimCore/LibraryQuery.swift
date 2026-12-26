@@ -16,10 +16,13 @@ public struct LibraryPhoto: Sendable, Equatable, Identifiable {
     public var camera: String?
     public var importID: UUID?
     public var isMissing: Bool
+    public var agentMayEdit: Bool
+    public var hasAgentEdit: Bool
 
     public init(
         id: UUID, name: String, folder: String, date: Date, addedAt: Date, flag: PhotoFlag? = nil, rating: Int = 0,
-        comment: String? = nil, stockID: String? = nil, camera: String? = nil, importID: UUID? = nil, isMissing: Bool = false
+        comment: String? = nil, stockID: String? = nil, camera: String? = nil, importID: UUID? = nil, isMissing: Bool = false,
+        agentMayEdit: Bool = false, hasAgentEdit: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -33,6 +36,8 @@ public struct LibraryPhoto: Sendable, Equatable, Identifiable {
         self.camera = camera
         self.importID = importID
         self.isMissing = isMissing
+        self.agentMayEdit = agentMayEdit
+        self.hasAgentEdit = hasAgentEdit
     }
 }
 
@@ -62,11 +67,18 @@ public enum LibraryFilmFilter: Hashable, Sendable {
     case stock(String)
 }
 
+public enum LibraryAgentFilter: Hashable, Sendable {
+    case any
+    case allowed
+    case edited
+}
+
 public struct LibraryFilter: Sendable, Equatable {
     /// Empty = every flag.
     public var flags: Set<LibraryFlagFilter> = []
     public var minimumRating = 0
     public var film: LibraryFilmFilter = .any
+    public var agent: LibraryAgentFilter = .any
     public var camera: String?
     public var search = ""
 
@@ -81,6 +93,11 @@ public struct LibraryFilter: Sendable, Equatable {
         case .any: break
         case .notEdited: if item.stockID != nil { return false }
         case let .stock(id): if item.stockID != id { return false }
+        }
+        switch agent {
+        case .any: break
+        case .allowed: if !item.agentMayEdit { return false }
+        case .edited: if !item.hasAgentEdit { return false }
         }
         if let camera, item.camera != camera { return false }
         return search.isEmpty || item.name.localizedCaseInsensitiveContains(search)

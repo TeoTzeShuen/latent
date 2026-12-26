@@ -239,13 +239,13 @@ extension AgentAccess {
                 : "\(Self.quoted(frame.name)) can’t be read.")
         }
 
-        // What apply_film would give: from the defaults for a photo it may change, else on the user's own edit.
-        let isOwn = frame.edit != nil && session?.looks[frame.id] == frame.edit
-        let base = isOwn ? model.defaultFrameEdit() : frame.edit ?? model.defaultFrameEdit()
+        // Same base as apply_film: the photo's look when the session started.
+        let startFrame = session?.original[frame.id] ?? frame
+        let base = startFrame.edit ?? model.defaultFrameEdit()
         var cells: [ContactSheet.Cell] = []
         var lines = ["\(shortIDs()[frame.id] ?? id) \(Self.quoted(frame.name)):"]
 
-        let plain = try? await worker.makeUnprocessedImage(small.image, exposureEV: base.settings.exposureEV, crop: frame.edit?.crop)
+        let plain = try? await worker.makeUnprocessedImage(small.image, exposureEV: base.settings.exposureEV, crop: base.crop)
         try Task.checkCancellation()
         guard let image = ThumbnailStore.decode(plain) else { throw AgentProblem("\(Self.quoted(frame.name)) can’t be shown.") }
         cells.append(.picture(image))
@@ -255,7 +255,7 @@ extension AgentAccess {
             var data: Data?
             if let options = model.batchRenderOptions(for: Self.look(item, exposure: exposure, on: base)) {
                 data = try? await worker.makeBatchThumbnail(
-                    proxy: small.image, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: frame.edit?.crop
+                    proxy: small.image, options: options, maxLongEdge: PreviewThumbnail.defaultMaxLongEdge, crop: base.crop
                 )
             }
             try Task.checkCancellation()

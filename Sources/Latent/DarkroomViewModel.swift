@@ -20,6 +20,17 @@ final class AtomicCancelFlag: @unchecked Sendable {
     }
 }
 
+extension AgentEdit.State {
+    init(frame: RollFrame) {
+        self.init(
+            flag: frame.flag,
+            rating: frame.rating == 0 ? nil : frame.rating,
+            comment: frame.comment,
+            edit: frame.edit
+        )
+    }
+}
+
 struct RollFrame: Identifiable, Sendable {
     let id: UUID
     var name: String
@@ -49,6 +60,74 @@ struct RollFrame: Identifiable, Sendable {
     var fileStamp: FileStamp? = nil
     /// `DarkroomViewModel.previewKey(for:)` of the look and file the saved thumbnail shows.
     var previewKey: String? = nil
+    /// Agents may change this photo.
+    var agentMayEdit: Bool = false
+    /// The user's version and the agent's, while there are agent edits to undo.
+    var agentEdit: AgentEdit? = nil
+
+    /// True if undoing `agentEdit` would change at least one kind of change the agent made.
+    var hasUndoableAgentEdit: Bool { hasUndoableAgentEdit(defaultEdit: nil) }
+
+    /// Undoable agent edit kinds in display order.
+    var agentEditKinds: [String] { agentEditKinds(defaultEdit: nil) }
+
+    /// True if undoing `agentEdit` would change at least one kind of change the agent made.
+    func hasUndoableAgentEdit(defaultEdit: CatalogFrameEdit? = nil) -> Bool {
+        !agentEditKinds(defaultEdit: defaultEdit).isEmpty
+    }
+
+    /// Undoable agent edit kinds in display order.
+    func agentEditKinds(defaultEdit: CatalogFrameEdit? = nil) -> [String] {
+        guard let ae = agentEdit else { return [] }
+        var kinds: [String] = []
+        if ae.before.edit != ae.after.edit {
+            let lookUndoable: Bool
+            if edit == ae.after.edit {
+                lookUndoable = true
+            } else if edit == ae.before.edit {
+                lookUndoable = false
+            } else if ae.before.edit == nil, let defaultEdit, edit == defaultEdit {
+                lookUndoable = false
+            } else {
+                lookUndoable = true
+            }
+            if lookUndoable {
+                if let beforeEdit = ae.before.edit, let afterEdit = ae.after.edit {
+                    var normalized = afterEdit
+                    normalized.settings.exposureEV = beforeEdit.settings.exposureEV
+                    kinds.append(normalized == beforeEdit ? "exposure" : "film")
+                } else {
+                    kinds.append("film")
+                }
+            }
+        }
+        if ae.before.flag != ae.after.flag, flag == ae.after.flag { kinds.append("flag") }
+        if (ae.before.rating ?? 0) != (ae.after.rating ?? 0), rating == (ae.after.rating ?? 0) { kinds.append("stars") }
+        if ae.before.comment != ae.after.comment, comment == ae.after.comment { kinds.append("comment") }
+        return kinds
+    }
+
+    /// Records an agent change from `beforeFrame`. Each kind keeps the user's copy as long as it is still as the agent left it: new
+    /// stars of the user's don't make the agent's film the user's.
+    mutating func recordAgentChange(from beforeFrame: RollFrame, now: Date = Date()) {
+        var before = AgentEdit.State(frame: beforeFrame)
+        var historyBefore = beforeFrame.history
+        if let existing = beforeFrame.agentEdit {
+            if before.flag == existing.after.flag { before.flag = existing.before.flag }
+            if before.rating == existing.after.rating { before.rating = existing.before.rating }
+            if before.comment == existing.after.comment { before.comment = existing.before.comment }
+            if before.edit == existing.after.edit {
+                before.edit = existing.before.edit
+                historyBefore = existing.historyBefore
+            }
+        }
+        let after = AgentEdit.State(frame: self)
+        if after == before && history == historyBefore {
+            agentEdit = nil
+        } else {
+            agentEdit = AgentEdit(before: before, historyBefore: historyBefore, after: after, date: now)
+        }
+    }
 
     /// Pixel size of the picture after its crop, measured on the full-size image; nil until the photo has been loaded once.
     var croppedSize: (width: Int, height: Int)? {
@@ -675,7 +754,9 @@ final class DarkroomViewModel {
     let stockSettings: StockSettings
     let stockInspector = StockInspector()
     /// An agent is at work: until its session ends, nothing else may change photos, the catalog, add-ons or settings.
-    var isLocked: Bool { agent.session != nil }
+    var isAgentLocked: Bool { agent.session != nil }
+    /// Locked either by an active agent session or while waiting for the user to confirm a catalog update.
+    var isLocked: Bool { isAgentLocked || pendingCatalogUpdate != nil }
     let loupeStore = LoupeStore()
     var displayedBeforeTexture: SendableTexture?
     /// Set while the canvas still shows the photo that was open before.
@@ -952,6 +1033,10 @@ final class DarkroomViewModel {
     private let catalogSaveQueue = DispatchQueue(label: "app.latent.catalog-save", qos: .utility)
     /// The catalog on disk belongs to a newer Latent, is in use by another running copy or can't be read now: never write it.
     private var catalogIsReadOnly = false
+    /// Set when the catalog on disk is from an older schema version and waits for the user to confirm updating it.
+    private(set) var pendingCatalogUpdate: CatalogUpdate?
+    /// Error from the last failed catalog update attempt, shown on the update screen.
+    var catalogUpdateError: String?
     /// Why changes aren't being saved, for as long as that is so. Shown in every tab.
     private(set) var unsavedReason: String?
     /// False when the catalog wasn't loaded completely: its photos' thumbnails and copies are kept.
@@ -1016,7 +1101,7 @@ final class DarkroomViewModel {
             self.manualKelvin = initial.balancedKelvin
         }
 
-        restoreCatalog()
+        prepareCatalog()
 
         Task {
             await bootstrapEngine()
@@ -1025,8 +1110,18 @@ final class DarkroomViewModel {
 
     // MARK: - Catalog
 
-    private func restoreCatalog() {
-        let result = catalogStore.reserve() ? catalogStore.load() : catalogStore.loadReadOnly()
+    private func prepareCatalog() {
+        let reserved = catalogStore.reserve()
+        if reserved, let pending = catalogStore.pendingUpdate() {
+            pendingCatalogUpdate = pending
+            catalogIsReadOnly = true
+            return
+        }
+        let result = reserved ? catalogStore.load() : catalogStore.loadReadOnly()
+        applyLoadedCatalog(result)
+    }
+
+    private func applyLoadedCatalog(_ result: CatalogLoadResult) {
         catalogIsReadOnly = result.isReadOnly
         canPrunePhotoFiles = catalogStore.canPrune(after: result)
         var refreshedAny = false
@@ -1047,7 +1142,9 @@ final class DarkroomViewModel {
                 comment: entry.comment,
                 importID: entry.importID,
                 capture: entry.capture,
-                previewKey: entry.previewKey
+                previewKey: entry.previewKey,
+                agentMayEdit: entry.agentMayEdit == true,
+                agentEdit: entry.agentEdit
             )
             if var history = entry.history {
                 if let edit = entry.edit {
@@ -1075,9 +1172,26 @@ final class DarkroomViewModel {
         if let id = restoredActiveFrameID ?? library.ids.first { library.select([id], focus: id) }
     }
 
+    @discardableResult func confirmCatalogUpdate() -> Bool {
+        guard let pending = pendingCatalogUpdate else { return false }
+        catalogUpdateError = nil
+        do {
+            let result = try catalogStore.update(from: pending)
+            pendingCatalogUpdate = nil
+            applyLoadedCatalog(result)
+            if worker != nil { finishEngineStartup() }
+            return true
+        } catch {
+            catalogUpdateError = error.localizedDescription
+            catalogIsReadOnly = true
+            return false
+        }
+    }
+
     /// Saves within a second. Later changes join the pending save instead of postponing it, so a long run of small changes
     /// (previews building, culling) still reaches the disk.
     func scheduleCatalogSave() {
+        guard pendingCatalogUpdate == nil else { return }
         library.scheduleRefresh()
         guard catalogSaveTask == nil else { return }
         catalogSaveTask = Task { [weak self] in
@@ -1113,6 +1227,7 @@ final class DarkroomViewModel {
 
     /// Saves and waits for the file to be written (on quit). Returns why that failed.
     @discardableResult func saveCatalogNow() -> String? {
+        guard pendingCatalogUpdate == nil else { return nil }
         // Quitting applies an open crop; the periodic saves must not end a session.
         endCropSession(apply: true)
         let failure = saveCatalog(wait: true)
@@ -1123,6 +1238,7 @@ final class DarkroomViewModel {
     /// The last resort when the app ends: saves only what has changed since `shouldTerminate` saved, and doesn't try again
     /// what the user chose to give up.
     func saveCatalogIfChangedSinceQuitting() {
+        guard pendingCatalogUpdate == nil else { return }
         endCropSession(apply: true)
         commitPendingHistory()
         library.commitComment()
@@ -1132,14 +1248,14 @@ final class DarkroomViewModel {
     @discardableResult private func saveCatalog(wait: Bool) -> String? {
         // Only on quit: a periodic save in the middle of a slider drag must not split it into several history steps, nor
         // may it end the typing of a comment.
-        // An edit saved ahead of its history is put right by `restoreCatalog`.
+        // An edit saved ahead of its history is put right by `applyLoadedCatalog`.
         if wait {
             commitPendingHistory()
             library.commitComment()
         }
         catalogSaveTask?.cancel()
         catalogSaveTask = nil
-        guard !catalogIsReadOnly else { return nil }
+        guard pendingCatalogUpdate == nil, !catalogIsReadOnly else { return nil }
         let catalog = currentCatalog()
         let store = catalogStore
         let write: @Sendable () -> String? = { [weak self] in
@@ -1172,7 +1288,9 @@ final class DarkroomViewModel {
                 comment: frame.comment,
                 importID: frame.importID,
                 capture: frame.capture,
-                previewKey: frame.previewKey
+                previewKey: frame.previewKey,
+                agentMayEdit: frame.agentMayEdit ? true : nil,
+                agentEdit: frame.agentEdit
             )
         }
         let activeID = (activeFrameID ?? restoredActiveFrameID).flatMap { id in
@@ -1973,20 +2091,24 @@ final class DarkroomViewModel {
             self.metalContext = ctx
             self.gpuInfo = info
             if stockInspector.isActive { stockInspector.scheduleRender() }
-
-            if !pendingLaunchURLs.isEmpty {
-                let queued = pendingLaunchURLs
-                pendingLaunchURLs.removeAll()
-                importFiles(urls: queued, fromFinder: true)
-            } else if library.tab == .darkroom, activeFrameID == nil, let id = library.focusID {
-                selectFrame(id)
-            }
-            library.engineReady()
-            startLibrarySweep()
-            watchForFileChanges()
+            guard pendingCatalogUpdate == nil else { return }
+            finishEngineStartup()
         } catch {
             self.errorMessage = "Metal initialization failed: \(error.localizedDescription)"
         }
+    }
+
+    private func finishEngineStartup() {
+        if !pendingLaunchURLs.isEmpty {
+            let queued = pendingLaunchURLs
+            pendingLaunchURLs.removeAll()
+            importFiles(urls: queued, fromFinder: true)
+        } else if library.tab == .darkroom, activeFrameID == nil, let id = library.focusID {
+            selectFrame(id)
+        }
+        library.engineReady()
+        startLibrarySweep()
+        watchForFileChanges()
     }
 
     // MARK: - Frame Import & Selection

@@ -219,6 +219,7 @@ extension DarkroomViewModel {
         ask: @MainActor (QuitQuestion) -> QuitChoice = DarkroomViewModel.askAboutExport,
         quitUnsaved: @MainActor (_ failure: String) -> Bool = DarkroomViewModel.askToQuitUnsaved
     ) -> NSApplication.TerminateReply {
+        guard pendingCatalogUpdate == nil else { return .terminateNow }
         agent.end(.quitting)
         // Reading only, nothing is saved anyway, and the notice in the window has said so all along.
         func mayQuit() -> Bool { saveCatalogNow().map(quitUnsaved) ?? true }

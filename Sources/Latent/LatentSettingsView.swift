@@ -5,6 +5,7 @@ import SwiftUI
 struct LatentSettingsView: View {
     /// The Stock window says the same.
     static let lockedText = "An agent is using Latent, so settings can’t be changed until it has finished."
+    static let agentsFooterText = "An agent sees your photos’ names and previews, which go to its model, and Latent’s window is locked while it works. It can change only photos you allow in the Light Table, and never changes your comments."
 
     @Bindable var model: DarkroomViewModel
 
@@ -63,7 +64,7 @@ struct LatentSettingsView: View {
             } header: {
                 Text("Agents")
             } footer: {
-                Text("An agent sees your photos’ names and previews, which go to its model, and Latent’s window is locked while it works. It never changes a flag, star, comment or edit of yours, but can add what a photo doesn’t have yet.")
+                Text(Self.agentsFooterText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -71,8 +72,16 @@ struct LatentSettingsView: View {
         .disabled(model.isLocked)
         // Outside the disabled form, so that it isn't dimmed.
         .safeAreaInset(edge: .top, spacing: 0) {
-            if model.isLocked {
+            if model.isAgentLocked {
                 Text(Self.lockedText)
+                    .font(.callout)
+                    .foregroundStyle(DarkroomTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 30)
+                    .padding(.top, 20)
+            } else if model.pendingCatalogUpdate != nil {
+                Text("Update your catalog in the main window first.")
                     .font(.callout)
                     .foregroundStyle(DarkroomTheme.amber)
                     .fixedSize(horizontal: false, vertical: true)

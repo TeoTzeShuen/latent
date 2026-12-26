@@ -79,19 +79,25 @@ struct LatentApp: App {
         // Single main window: Finder "Open With" of several files must not spawn a window per file
         // (all windows would share the one model anyway).
         Window("Latent", id: "main") {
-            DarkroomRootView(model: model)
-                .preferredColorScheme(.dark)
-                .frame(minWidth: 1180, minHeight: 720)
-                .onAppear {
-                    LibraryKeys.install(model)
-                    model.agent.serve(in: model.catalogStore.directory)
-                    appDelegate.onOpenURLs = { urls in
-                        model.importFiles(urls: urls, fromFinder: true)
-                    }
-                    appDelegate.onShouldTerminate = { model.shouldTerminate() }
-                    appDelegate.onWillTerminate = { model.saveCatalogIfChangedSinceQuitting() }
-                    appDelegate.quitsWithLastWindow = { model.quitsWithLastWindow }
+            Group {
+                if let pending = model.pendingCatalogUpdate {
+                    CatalogUpdateView(model: model, pending: pending)
+                } else {
+                    DarkroomRootView(model: model)
+                        .onAppear {
+                            LibraryKeys.install(model)
+                            model.agent.serve(in: model.catalogStore.directory)
+                            appDelegate.onOpenURLs = { urls in
+                                model.importFiles(urls: urls, fromFinder: true)
+                            }
+                            appDelegate.onShouldTerminate = { model.shouldTerminate() }
+                            appDelegate.onWillTerminate = { model.saveCatalogIfChangedSinceQuitting() }
+                            appDelegate.quitsWithLastWindow = { model.quitsWithLastWindow }
+                        }
                 }
+            }
+            .preferredColorScheme(.dark)
+            .frame(minWidth: 1180, minHeight: 720)
         }
         .defaultSize(width: 1460, height: 920)
         .windowToolbarStyle(.unified)
@@ -279,6 +285,15 @@ struct PhotoCommands: View {
                 }
             }
             .disabled(none)
+            Divider()
+            let allAllowed = !none && library.targets.allSatisfy { library.frame($0)?.agentMayEdit == true }
+            Toggle("Allow Agent Edits", isOn: Binding(
+                get: { allAllowed },
+                set: { _ in library.toggleAgentMayEdit() }
+            ))
+            .disabled(none || library.tab != .lightTable || !model.agent.isAllowed)
+            Button("Undo Agent Edits") { library.undoAgentEdits() }
+                .disabled(none || library.tab != .lightTable || !library.canUndoAgentEdits)
             Divider()
             Button("New Roll from Selection…") { library.newRoll(with: library.targets) }.disabled(none)
             Button("Read Lightroom Flags and Ratings") { model.importLightroomMarks(for: library.targets) }.disabled(none)

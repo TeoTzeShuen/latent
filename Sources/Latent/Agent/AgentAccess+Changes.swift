@@ -2,11 +2,12 @@ import AgentLink
 import FilmSimCore
 import Foundation
 
-// What an agent may change, checked here and nowhere else: a flag, stars or a comment where the photo has none, a film where it was never
-// edited, and what it set itself in this session. Each call is one undo step in the Light Table.
+// What an agent may change, checked here and nowhere else: only photos the user opened to agents in the Light Table, never changing or
+// removing a comment written by the user. Each call is one undo step in the Light Table.
 extension AgentAccess {
     /// Several photos in one call.
     static let changeLimit = 1...200
+    static let notOpenText = "not open to agents; the user can allow it in the Light Table"
 
     /// What happened to one photo of a call.
     private struct Outcome {
@@ -73,22 +74,25 @@ extension AgentAccess {
             case let .failure(problem): outcome.refused.append(problem.text); continue
             case let .success(photo): frame = photo
             }
+            guard frame.agentMayEdit else {
+                outcome.refused.append(Self.notOpenText)
+                continue
+            }
             var marks = Marks(flag: frame.flag, rating: frame.rating, comment: frame.comment)
             let ownFlag = frame.flag != nil && session.flags[frame.id] == frame.flag
-            let ownComment = frame.comment != nil && session.comments[frame.id] == frame.comment
+            let userComment = frame.comment?.author == .user
+            let agentComment = frame.comment?.author == .agent
             // Invisible characters alone are no reason either.
             let isBlank = text?.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters)).isEmpty ?? true
             let comment = isBlank ? nil : text.flatMap { PhotoComment($0, by: .agent) }
-            let othersComment = frame.comment != nil && !ownComment
 
             if let flagText {
                 let flag = PhotoFlag(rawValue: flagText)
-                if frame.flag != nil, !ownFlag {
-                    outcome.refused.append("flag (it already has one that isn’t yours)")
-                } else if flag != nil, othersComment {
-                    // A flag the agent can't give its reason for would look like the user's own choice.
-                    outcome.refused.append("flag (the photo has a comment that isn’t yours, so your reason can’t be written)")
-                } else if flag != nil, comment == nil, !(ownComment && text == nil) {
+                if flag != nil, userComment {
+                    marks.flag = flag
+                    let verb = flag == .pick ? "picked" : "rejected"
+                    outcome.done.append("\(verb) (the user’s comment was kept; give your reason in your final message)")
+                } else if flag != nil, comment == nil, !(agentComment && text == nil) {
                     outcome.refused.append("flag (it needs a comment with the reason)")
                 } else {
                     marks.flag = flag
@@ -96,18 +100,14 @@ extension AgentAccess {
                 }
             }
             if let stars {
-                if frame.rating != 0, session.stars[frame.id] != frame.rating {
-                    outcome.refused.append("stars (it already has some that aren’t yours)")
-                } else {
-                    marks.rating = stars
-                    outcome.done.append("\(stars) star\(stars == 1 ? "" : "s")")
-                }
+                marks.rating = stars
+                outcome.done.append("\(stars) star\(stars == 1 ? "" : "s")")
             }
             if text != nil {
-                if othersComment {
-                    outcome.refused.append("comment (it already has one that isn’t yours)")
-                } else if comment == nil, marks.flag != nil, ownFlag {
-                    outcome.refused.append("comment (your flag needs one; remove the flag too)")
+                if userComment {
+                    outcome.refused.append("comment (written by the user)")
+                } else if comment == nil, marks.flag != nil, ownFlag || agentComment {
+                    outcome.refused.append("comment (a flag needs a reason; remove the flag too)")
                 } else {
                     marks.comment = comment
                     outcome.done.append(comment == nil ? "comment removed" : "comment")
@@ -117,7 +117,7 @@ extension AgentAccess {
         }
 
         let before = Dictionary(uniqueKeysWithValues: new.keys.compactMap { id in model.library.frame(id).map { (id, $0) } })
-        model.library.setMarks(Array(new.keys), label: "Agent: flags, stars and comments") { frame in
+        model.library.setMarks(Array(new.keys), label: "Agent: flags, stars and comments", recordAgentEdit: true) { frame in
             guard let marks = new[frame.id] else { return }
             frame.flag = marks.flag
             frame.rating = marks.rating
@@ -129,8 +129,6 @@ extension AgentAccess {
                 if session.original[id] == nil { session.original[id] = frame }
                 // Only what this call changed: a value of the user's that stayed is not the agent's.
                 if marks.flag != frame.flag { session.flags[id] = marks.flag }
-                if marks.rating != frame.rating { session.stars[id] = marks.rating == 0 ? nil : marks.rating }
-                if marks.comment != frame.comment { session.comments[id] = marks.comment }
             }
         }
         activity = "Flagging and rating"
@@ -166,40 +164,53 @@ extension AgentAccess {
     static let exposureRange = Double(CatalogFrameEdit.exposureRange.lowerBound)...Double(CatalogFrameEdit.exposureRange.upperBound)
 
     func applyFilm(_ input: AgentArguments) throws -> AgentAnswer {
-        // nil takes the film away again.
-        var new: [UUID: (edit: CatalogFrameEdit, label: String)?] = [:]
+        var new: [UUID: LibraryModel.AgentLook] = [:]
         var outcomes: [Outcome] = []
         guard let session else { throw AgentProblem(End.finished.problem) }
 
         for (name, item, found) in try items(input) {
             try item.allow("id", "film", "exposure")
             let filmID = try item.string("film")
+            let hasNullFilm = item.nulls.contains("film")
             let exposure = try item.number("exposure", in: Self.exposureRange)
-            guard filmID != nil || item.nulls.contains("film") else {
-                throw AgentProblem("“film” of \(name) is missing. It is an id from list_films, or null to take your film away again. Nothing was changed.")
+            guard filmID != nil || hasNullFilm || exposure != nil else {
+                throw AgentProblem("“\(name)” needs “film” (an id from list_films, or null to restore the start of the session) or “exposure”. Nothing was changed.")
+            }
+            if hasNullFilm && exposure != nil {
+                throw AgentProblem("“film” of \(name) can’t be null with “exposure”. Nothing was changed.")
             }
 
             var outcome = Outcome(photo: name)
             defer { outcomes.append(outcome) }
             do {
                 let frame = try found.get()
-                let isOwn = frame.edit != nil && session.looks[frame.id] == frame.edit
-                guard isOwn || (frame.edit == nil && frame.history == nil) else {
-                    throw AgentProblem("film (the photo has edits that aren’t yours)")
+                guard frame.agentMayEdit else {
+                    throw AgentProblem(Self.notOpenText)
                 }
-                guard let filmID else {
-                    if isOwn {
-                        new[frame.id] = .some(nil)
-                        outcome.done.append("film taken away")
+                let startFrame = session.original[frame.id] ?? frame
+                let startEdit = startFrame.edit ?? model.defaultFrameEdit()
+                if hasNullFilm {
+                    if frame.edit != startFrame.edit || frame.history != startFrame.history {
+                        new[frame.id] = .restore(edit: startFrame.edit, history: startFrame.history)
+                        outcome.done.append(startFrame.edit == nil ? "film taken away" : "restored")
                     }
                     continue
                 }
-                let film = try film(filmID)
-                // Always from the defaults, so that a second choice has nothing left of the first.
-                let edit = Self.look(film, exposure: exposure, on: model.defaultFrameEdit())
-                let ev = exposure.map { String(format: " %+.2f EV", $0) } ?? ""
-                new[frame.id] = (edit, "Agent: \(film.title)\(ev)")
-                outcome.done.append(film.title + ev)
+                if let filmID {
+                    let film = try film(filmID)
+                    // Always from the start of the session, so that a second choice has nothing left of the first.
+                    let edit = Self.look(film, exposure: exposure, on: startEdit)
+                    let ev = exposure.map { String(format: " %+.2f EV", $0) } ?? ""
+                    new[frame.id] = .set(edit: edit, label: "Agent: \(film.title)\(ev)")
+                    outcome.done.append(film.title + ev)
+                } else if let exposure {
+                    // Exposure alone builds on the look the photo has now.
+                    var edit = frame.edit ?? model.defaultFrameEdit()
+                    edit.settings.exposureEV = Float(exposure)
+                    let ev = String(format: "%+.2f EV", exposure)
+                    new[frame.id] = .set(edit: edit, label: "Agent: Exposure \(ev)")
+                    outcome.done.append("exposure \(ev)")
+                }
             } catch let problem as AgentProblem {
                 outcome.refused.append(problem.text)
             }
@@ -210,7 +221,6 @@ extension AgentAccess {
         note { session in
             for (id, frame) in before {
                 if session.original[id] == nil { session.original[id] = frame }
-                session.looks[id] = new[id]??.edit
             }
         }
         activity = "Choosing films"

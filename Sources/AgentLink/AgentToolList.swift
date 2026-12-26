@@ -6,7 +6,7 @@ public struct AgentToolDefinition: Sendable {
     public let title: String
     public let description: String
     public let inputSchema: JSONValue
-    /// It only looks. Otherwise it changes things in Latent, though never anything of the user's.
+    /// It only looks. Otherwise it changes things in Latent on photos the user opened to agents.
     public let readOnly: Bool
     /// A second call with the same arguments changes nothing more.
     public let idempotent: Bool
@@ -32,8 +32,8 @@ public enum AgentToolList {
     Work in a session: call start_session first and finish_session when you are done. While it runs, Latent’s window is locked for the \
     user. It also ends after 5 minutes without a call. If the user stops it, don’t start another unless they ask.
 
-    You can only change a photo’s flag, stars or comment where it has none, and its film only if it was never edited, plus what you set \
-    yourself in this session. The answer lists what was refused and why; the rest of the call is done.
+    You can only change photos the user opened to agents (editable: true in list_photos). Never change a comment written by the user. \
+    Open photos close when the session ends if you changed anything. The answer lists what was refused and why; the rest of the call is done.
 
     A comment is one short, specific sentence giving the reason, such as “Sharpest of 5 similar frames, eyes open”.
 
@@ -55,23 +55,25 @@ public enum AgentToolList {
         let id: JSONValue = ["type": "string", "minLength": 8, "description": "Photo id from list_photos."]
         let look: JSONValue = ["type": "string", "enum": ["film", "plain"], "default": "film",
                                "description": "“film”: with the photo’s film and exposure. “plain”: the photo without a film."]
-        let exposure: JSONValue = ["type": "number", "minimum": -4, "maximum": 4, "description": "Exposure in EV. Leave out for the default."]
+        let exposure: JSONValue = ["type": "number", "minimum": -4, "maximum": 4,
+                                   "description": "Exposure in EV. Leave out to keep the session-start value."]
 
         switch tool {
         case .startSession:
             return make("Start session", "Starts your session; every other tool needs one. It locks Latent’s window for the user until finish_session. "
-                + "Refused, with the reason, while Latent is busy (export, develop, crop, open dialog). Returns photo counts and how to work.", readOnly: false)
+                + "Refused if no photo is open to agents (allowed in the Light Table) or Latent is busy (export, develop, crop, open dialog). Returns photo counts and how to work.", readOnly: false)
         case .finishSession:
-            return make("Finish session", "Ends your session and unlocks Latent. Call it when you are done. What you changed is saved in a new roll "
-                + "for the user to review. Returns a summary.", readOnly: false)
+            return make("Finish session", "Ends your session and unlocks Latent. Call it when you are done. Changes are saved in a new roll for review, "
+                + "and open photos close again if anything changed. Returns a summary.", readOnly: false)
         case .listPhotos:
-            return make("List photos", "Lists photos: id, name, capture info, flag, stars, film, comment and who wrote it, and whether the file is missing. "
+            return make("List photos", "Lists photos: id, name, capture info, flag, stars, film, comment and who wrote it, editable, and whether the file is missing. "
                 + "Returns one page; follow with offset until all are read. Filters combine.", [
                     "roll": ["type": "string", "description": "Only the photos of the roll with this name."],
                     "folder": ["type": "string", "description": "Only the photos in the folder with this name."],
                     "last_import": ["type": "boolean", "description": "Only the photos added last."],
                     "unflagged_only": ["type": "boolean", "description": "Only photos without pick or reject."],
-                    "unedited_only": ["type": "boolean", "description": "Only photos never edited, the ones that can get a film."],
+                    "unedited_only": ["type": "boolean", "description": "Only photos without any edits yet."],
+                    "editable_only": ["type": "boolean", "description": "Only photos open to agents."],
                     "search": ["type": "string", "description": "Text to find in the name or comment."],
                     "offset": ["type": "integer", "minimum": 0, "default": 0, "description": "How many photos to skip."],
                     "limit": ["type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Photos per page."]
@@ -96,7 +98,7 @@ public enum AgentToolList {
             return make("List films", "Lists the installed film stocks and recipes with their ids (like stock:portra_400 or recipe:my_recipe), "
                 + "descriptions, colour or black and white, ISO, colour balance, and whether something is missing to use them.")
         case .compareFilms:
-            return make("Compare films", "Shows one photo in up to 8 films or recipes on one numbered sheet, with the plain photo first. Changes nothing.", [
+            return make("Compare films", "Shows one photo in up to 8 films or recipes on one numbered sheet, using the same session-start base as apply_film, plain first. Changes nothing.", [
                 "id": id,
                 "films": ["type": "array", "items": ["type": "string"], "minItems": 1, "maxItems": 8, "description": "Film ids from list_films."],
                 "exposure": exposure
@@ -104,23 +106,26 @@ public enum AgentToolList {
         case .setMarks:
             let photo = object([
                 "id": id,
-                "flag": ["type": "string", "enum": ["pick", "reject", "none"], "description": "“none” removes your own flag. A pick or reject needs a comment."],
-                "stars": ["type": "integer", "minimum": 0, "maximum": 5, "description": "0 removes your own stars."],
+                "flag": ["type": "string", "enum": ["pick", "reject", "none"],
+                         "description": "“none” removes a flag. A pick or reject needs a comment unless the user already wrote one."],
+                "stars": ["type": "integer", "minimum": 0, "maximum": 5, "description": "0 removes stars."],
                 "comment": ["type": "string", "maxLength": 300,
-                            "description": "One short, specific sentence with the reason, such as “Sharpest of 5 similar frames, eyes open”. \"\" removes your own comment."]
+                            "description": "One short, specific sentence with the reason, such as “Sharpest of 5 similar frames, eyes open”. \"\" removes an agent comment."]
             ], required: ["id"], description: "At least one of flag, stars and comment.")
-            return make("Set flags, stars and comments", "Sets flag, stars and comment, with separate values per photo. Only where the photo has none, or "
-                + "where you set it in this session: the user’s own are never changed, and a photo with a comment of the user’s can’t be flagged. The answer says per photo what was done or refused.", [
+            return make("Set flags, stars and comments", "Replaces flag, stars and agent comments per photo on photos open to agents. Never changes a comment written by the user; "
+                + "a pick or reject needs a comment unless the user wrote one (give your reason in your final message). The answer says per photo what was done or refused.", [
                     "photos": ["type": "array", "items": photo, "minItems": 1, "maxItems": 200]
                 ], required: ["photos"], readOnly: false)
         case .applyFilm:
             let photo = object([
                 "id": id,
-                "film": ["type": ["string", "null"], "description": "Film id from list_films, or null to take away the film you gave it."],
-                "exposure": exposure
-            ], required: ["id", "film"])
-            return make("Apply film", "Gives photos a film or recipe and optionally an exposure. Only photos never edited, or whose film you set in this "
-                + "session. The answer says per photo what was done or refused.", [
+                "film": ["type": ["string", "null"],
+                         "description": "Film id from list_films, built on the session-start look; or null to restore that look and history."],
+                "exposure": ["type": "number", "minimum": -4, "maximum": 4,
+                             "description": "Exposure in EV. Alone, builds on the current look; with film, overrides the session-start look’s."]
+            ], required: ["id"], description: "At least one of film and exposure.")
+            return make("Apply film", "Applies a film, recipe or exposure to photos open to agents. Film builds on the session-start look (keeping crop, white balance, etc.); "
+                + "exposure alone builds on the current look; film: null restores the session-start look and history. The answer says per photo what was done or refused.", [
                     "photos": ["type": "array", "items": photo, "minItems": 1, "maxItems": 200]
                 ], required: ["photos"], readOnly: false)
         }

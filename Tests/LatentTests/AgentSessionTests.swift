@@ -14,7 +14,7 @@ import Testing
     var agent: AgentAccess { app.model.agent }
     var library: LibraryModel { app.model.library }
 
-    init(photos count: Int = 3) async throws {
+    init(photos count: Int = 3, allow: Bool = true) async throws {
         let launched = try await TestApp()
         app = launched
         let model = launched.model
@@ -30,6 +30,11 @@ import Testing
         model.importFiles(urls: try names.map { try launched.photo($0, width: 600, height: 40) })
         try await launched.wait("the photos") { model.frames.count == count && model.filesBeingAdded == 0 }
         ids = try names.map { name in try #require(model.frames.first { $0.sourceURL?.lastPathComponent == name }).id }
+        if allow {
+            for i in model.frames.indices where ids.contains(model.frames[i].id) {
+                model.frames[i].agentMayEdit = true
+            }
+        }
         model.library.setTab(.lightTable)
         model.library.filter = LibraryFilter()
         model.library.refresh()
@@ -193,7 +198,17 @@ enum Ending: CaseIterable {
         #expect(saved.frames.first { $0.id == f.ids[0] }?.flag == .pick)
         #expect(f.library.source == .roll(roll.id) && Set(f.library.ids) == Set(f.ids[0...1]))
         let note = try #require(f.library.message?.text)
-        #expect(note.contains("The agent marked 2 photos."))
+        #expect(note.contains("The agent changed 2 photos."))
+        // All allowed photos (including untouched photo 2) are closed and saved, with no undo step to reopen them.
+        #expect(f.ids.allSatisfy { f.library.frame($0)?.agentMayEdit == false })
+        #expect(saved.frames.allSatisfy { ($0.agentMayEdit ?? false) == false })
+        if ending == .notAllowed || ending == .quitting {
+            #expect(f.library.message?.action == nil)
+        } else {
+            #expect(f.library.message?.action == .allowAgain(f.ids))
+        }
+        while f.library.undoLabel != nil { f.library.undo() }
+        #expect(f.ids.allSatisfy { f.library.frame($0)?.agentMayEdit == false })
 
         let later = await f.call("set_marks", ["photos": [["id": .string(f.id(2)), "stars": 1]]])
         #expect(later.isError && f.frame(2).rating == 0)
@@ -212,6 +227,87 @@ enum Ending: CaseIterable {
         let answer = await f.call("finish_session")
         #expect(answer.text == "No photo was changed.")
         #expect(f.library.rolls == rolls && f.library.undoLabel == nil)
+        #expect(f.frame(0).agentMayEdit == true)
+        #expect(f.library.message?.action == nil)
+    }
+
+    @Test func noAllowedPhotosRefusesStartAndDoesNotLock() async throws {
+        let expected = "No photo is open to agents. Ask the user to select photos in the Light Table and turn on “Allow agent edits”."
+        let empty = try await AgentFixture(photos: 0, allow: false)
+        let emptyAnswer = await empty.call("start_session")
+        #expect(emptyAnswer.isError && emptyAnswer.text == expected)
+        #expect(!empty.model.isLocked)
+
+        let closed = try await AgentFixture(photos: 2, allow: false)
+        let closedAnswer = await closed.call("start_session")
+        #expect(closedAnswer.isError && closedAnswer.text == expected)
+        #expect(!closed.model.isLocked)
+    }
+
+    @Test func revertedChangesLeaveAllowedPhotosOpen() async throws {
+        let f = try await AgentFixture(photos: 2)
+        try await f.start()
+        await f.mark(0, ["stars": 2])
+        await f.mark(0, ["stars": 0])
+        await f.call("apply_film", ["photos": [["id": .string(f.id(1)), "exposure": 1]]])
+        await f.call("apply_film", ["photos": [["id": .string(f.id(1)), "film": .null]]])
+        #expect(f.agent.changedCount == 0)
+        let answer = await f.call("finish_session")
+        #expect(answer.text == "No photo was changed.")
+        #expect(f.ids.allSatisfy { f.library.frame($0)?.agentMayEdit == true })
+        #expect(f.agentRolls.isEmpty && f.library.message?.action == nil)
+    }
+
+    @Test func allowAgainReopensSurvivingAllowedPhotosAndRespectsLockAndSetting() async throws {
+        let f = try await AgentFixture(photos: 3, allow: false)
+        for i in [0, 1] {
+            let idx = try #require(f.library.index(of: f.ids[i]))
+            f.model.frames[idx].agentMayEdit = true
+        }
+        try await f.start()
+        await f.mark(0, ["stars": 3])
+        await f.call("finish_session")
+        #expect(f.ids.allSatisfy { f.library.frame($0)?.agentMayEdit == false })
+        #expect(f.library.message?.action == .allowAgain([f.ids[0], f.ids[1]]))
+
+        // Refused when agents are turned off.
+        f.agent.isAllowed = false
+        f.library.allowAgain([f.ids[0], f.ids[1]])
+        #expect(f.ids.allSatisfy { f.library.frame($0)?.agentMayEdit == false })
+        f.agent.isAllowed = true
+
+        // Refused while locked by another session.
+        let idx2 = try #require(f.library.index(of: f.ids[2]))
+        f.model.frames[idx2].agentMayEdit = true
+        try await f.start()
+        f.library.allowAgain([f.ids[0], f.ids[1]])
+        #expect(f.frame(0).agentMayEdit == false && f.frame(1).agentMayEdit == false)
+        await f.call("finish_session")
+        // That session changed nothing, so photo 2 stays open.
+        #expect(f.frame(2).agentMayEdit == true)
+        f.model.frames[idx2].agentMayEdit = false
+
+        // Restores both surviving allowed photos as one undo step.
+        f.library.allowAgain([f.ids[0], f.ids[1]])
+        #expect(f.frame(0).agentMayEdit == true && f.frame(1).agentMayEdit == true && f.frame(2).agentMayEdit == false)
+        #expect(f.library.undoLabel == "Allowed agent edits · 2 photos")
+        #expect(f.library.message?.canUndo == true)
+
+        // Skips deleted photos and dismisses the Allow Again message when <= 1 photo remains.
+        f.library.closeAllAgentPermissions()
+        f.library.forget([f.ids[1]])
+        f.library.show("The agent changed 1 photo.", allowAgain: [f.ids[0], f.ids[1]])
+        f.library.allowAgain([f.ids[0], f.ids[1]])
+        #expect(f.library.frame(f.ids[0])?.agentMayEdit == true)
+        #expect(f.library.message == nil)
+
+        // Dismisses stale Allow Again message when 2 survive but only 1 still needed re-allowing.
+        f.library.closeAllAgentPermissions()
+        f.library.setAgentMayEdit(true, for: [f.ids[0]])
+        f.library.show("The agent changed 2 photos.", allowAgain: [f.ids[0], f.ids[2]])
+        f.library.allowAgain([f.ids[0], f.ids[2]])
+        #expect(f.library.frame(f.ids[0])?.agentMayEdit == true && f.library.frame(f.ids[2])?.agentMayEdit == true)
+        #expect(f.library.message == nil)
     }
 
     @Test func aRunningCallIsNotIdle() async throws {
@@ -269,6 +365,7 @@ enum Ending: CaseIterable {
 
         let f = try await AgentFixture()
         for i in 0..<3 {
+            f.library.setAgentMayEdit(true, for: [f.ids[i]])
             try await f.start()
             await f.mark(i, ["stars": 1])
             await f.call("finish_session")
@@ -333,6 +430,7 @@ enum Ending: CaseIterable {
         library.add([f.ids[1]], to: roll.id)
         library.deleteRoll(roll)
         library.forget([f.ids[0]])
+        library.allowAgain(f.ids)
         library.typeComment("typed", for: f.ids[0])
         library.commitComment()
         library.applyImportedMarks([f.ids[1]: PhotoMarks(flag: .reject, rating: 4)])

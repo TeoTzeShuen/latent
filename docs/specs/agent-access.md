@@ -14,8 +14,8 @@ An AI agent makes the first pass over a shoot: it looks at the photos, picks and
 
 `start_session` locks the window, `finish_session` unlocks it; all other tools need a session. Only one connection can have it.
 
-- Refused during an export or its file check, a Develop, an open crop, an open dialog or sheet, while photos are being added, while the engine starts, and when the catalog can't be saved.
-- Ends by `finish_session`, Stop, the client going away, 5 minutes without a call (a running call isn't idle), the setting being turned off, or quitting. However it ends, what was done stays, is saved, and is in a new roll "Agent · 24 Dec" ("(2)" for the next one that day). A change the agent took back doesn't count; without changes there is no roll.
+- Refused when no photo is open to agents, during an export or its file check, a Develop, an open crop, an open dialog or sheet, while photos are being added, while the engine starts, and when the catalog can't be saved.
+- Ends by `finish_session`, Stop, the client going away, 5 minutes without a call (a running call isn't idle), the setting being turned off, or quitting. However it ends, what was done stays, is saved, and is in a new roll "Agent · 24 Dec" ("(2)" for the next one that day). All allowed photos close again unless nothing changed; then they stay open. The message offers **Allow Again** to reopen the same photos. Without changes there is no roll.
 - A call answers within 25 s. What takes longer goes on in the background. If the app's main thread is stuck behind a dialog, the call is refused after 10 s and never carried out.
 
 ## Lock
@@ -26,15 +26,15 @@ An AI agent makes the first pass over a shoot: it looks at the photos, picks and
 
 Checked in `AgentAccess+Changes.swift`, not in the tool descriptions:
 
-- flag, stars and comment, each only where the photo has none of that kind;
-- film, recipe and exposure only on photos that were never edited (a crop, a reset or an undone edit counts as edited);
-- what it set itself in the same session, which it can correct or take away.
+- only photos the user opened to agents in the Light Table (`agentMayEdit`); no tool can grant permission;
+- on an allowed photo, flag, stars, film, recipe and exposure, whoever set them (crop, highlight mode and other settings stay out of reach);
+- never a comment written by the user; an agent comment can be replaced, including from an earlier session.
 
-A pick or reject needs a comment. On a photo with a comment of the user's the agent can't write its reason, so it can't flag it either; stars and film are still possible. A mistake in the arguments changes nothing at all; a refused photo doesn't stop the others, and the answer says per photo what was done and what was refused. Each call is one undo step in the Light Table, and a film is a step in the photo's history whose label starts with "Agent:".
+A pick or reject needs a comment, except on a photo with a user comment: the flag is set and the answer asks the agent to give its reason in its final message. `apply_film` builds a film or recipe on the photo's look from the start of the session (keeping crop, white balance, etc.); `exposure` alone builds on the current look; `film: null` restores the look and history from the start of the session. `compare_films` renders on the same session-start base. A mistake in the arguments changes nothing at all; a refused photo doesn't stop the others, and the answer says per photo what was done and what was refused. Each call is one undo step in the Light Table, a film step starts with "Agent:", and **Undo Agent Edits** restores each photo to the user's last version per kind, keeping newer user changes.
 
 ## Tools
 
-`start_session`, `finish_session`, `list_photos`, `get_previews` (up to 12 photos on a numbered sheet), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
+`start_session`, `finish_session`, `list_photos` (marks allowed photos with `"editable": true` and supports `editable_only`; `unedited_only` means no edits yet), `get_previews` (up to 12 photos on a numbered sheet), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
 
 - Photo IDs are the first 8 characters of the photo's UUID, the same in every session.
 - Pictures are sRGB JPEGs of at most 1568 px, without grain. Lists give folder names, never paths.

@@ -307,10 +307,16 @@ extension WorkSafetyTests {
         #expect(model.stockSettings.showInspector == true)
 
         model.stockSettings.showInspector = false
-        let relaunched = try await TestApp(reusing: app).model
+        let relaunchedApp = try await TestApp(reusing: app)
+        let relaunched = relaunchedApp.model
         #expect(relaunched.stockSettings.showInspector == false)
 
         // Toggling the panel view is still allowed while an agent holds the lock.
+        let lockPhoto = try relaunchedApp.photo("agent_lock.tif", width: 600, height: 40)
+        let lockID = try await relaunchedApp.open(lockPhoto)
+        if let i = relaunched.frames.firstIndex(where: { $0.id == lockID }) {
+            relaunched.frames[i].agentMayEdit = true
+        }
         relaunched.agent.isAllowed = true
         relaunched.agent.hasOpenDialog = { false }
         let client = UUID()
@@ -594,6 +600,9 @@ extension WorkSafetyTests {
 
         // 09: Locked (agent session active -> amber banner, panel readable, switch disabled).
         try await selectAndWait(portraID)
+        if let i = model.frames.firstIndex(where: { $0.fileRef != nil }) {
+            model.frames[i].agentMayEdit = true
+        }
         model.agent.isAllowed = true
         model.agent.hasOpenDialog = { false }
         let client = UUID()
@@ -1025,6 +1034,9 @@ extension WorkSafetyTests {
         // 5. 820pt wide, agent session active (locked amber banner, switches disabled, marked film selected).
         try await selectAndWait(markedOnID)
         scrollLeftPaneToBottom()
+        if let i = model.frames.firstIndex(where: { $0.fileRef != nil }) {
+            model.frames[i].agentMayEdit = true
+        }
         model.agent.isAllowed = true
         model.agent.hasOpenDialog = { false }
         let client = UUID()

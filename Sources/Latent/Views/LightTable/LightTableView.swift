@@ -89,11 +89,24 @@ struct LibraryMessages: View {
             HStack(spacing: 10) {
                 Text(message.text)
                     .lineLimit(2)
-                if message.canUndo {
-                    Button("Undo") { library.undo() }
-                        .buttonStyle(.plain)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(DarkroomTheme.amber)
+                if let action = message.action {
+                    switch action {
+                    case .undo:
+                        Button("Undo") { library.undo() }
+                            .buttonStyle(.plain)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(DarkroomTheme.amber)
+                    case let .allowAgain(ids):
+                        Button("Allow Again") { library.allowAgain(ids) }
+                            .buttonStyle(.plain)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(DarkroomTheme.amber)
+                        Button { library.dismissMessage() } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(DarkroomTheme.secondaryText)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss")
+                    }
                 }
             }
             .font(.system(size: 12))
@@ -115,7 +128,7 @@ struct LibraryMessages: View {
     }
 }
 
-private struct FilterBar: View {
+struct FilterBar: View {
     @Bindable var model: DarkroomViewModel
 
     var body: some View {
@@ -132,7 +145,8 @@ private struct FilterBar: View {
 
     private func row(compact: Bool) -> some View {
         @Bindable var library = model.library
-        return HStack(spacing: 10) {
+        let showsAgent = model.agent.isAllowed || library.hasAnyAgentEdit || library.filter.agent != .any
+        return HStack(spacing: compact ? 6 : 10) {
             HStack(spacing: 2) {
                 flag(.picks, "Picks", "flag.fill", compact)
                 flag(.unflagged, "Unflagged", "circle", compact)
@@ -141,7 +155,7 @@ private struct FilterBar: View {
             .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
 
             StarRating(rating: library.filter.minimumRating) { library.filter.minimumRating = $0 }
-                .padding(.horizontal, 7)
+                .padding(.horizontal, compact ? 5 : 7)
                 .frame(height: 24)
                 .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
                 .help("Show photos with at least this many stars")
@@ -157,7 +171,7 @@ private struct FilterBar: View {
                 }
             }
             .labelsHidden()
-            .frame(width: compact ? 96 : 124)
+            .frame(width: compact ? (showsAgent ? 74 : 96) : 120)
 
             Picker("Camera", selection: $library.filter.camera) {
                 Text("Any camera").tag(String?.none)
@@ -165,7 +179,18 @@ private struct FilterBar: View {
                 ForEach(library.cameras, id: \.self) { Text($0).tag(String?.some($0)) }
             }
             .labelsHidden()
-            .frame(width: compact ? 96 : 124)
+            .frame(width: compact ? (showsAgent ? 74 : 96) : 120)
+
+            if showsAgent {
+                Picker("Agent", selection: $library.filter.agent) {
+                    Text("Agent: Any").tag(LibraryAgentFilter.any)
+                    Divider()
+                    Text("Agent can edit").tag(LibraryAgentFilter.allowed)
+                    Text("Edited by agent").tag(LibraryAgentFilter.edited)
+                }
+                .labelsHidden()
+                .frame(width: compact ? 92 : 128)
+            }
 
             if library.filter.isActive {
                 Button("Clear") { library.filter = LibraryFilter() }
@@ -174,10 +199,10 @@ private struct FilterBar: View {
                     .help("Clear all filters")
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: compact ? 4 : 8)
 
             if let progress = model.batchProgress, progress.total > 1 {
-                HStack(spacing: 8) {
+                HStack(spacing: compact ? 5 : 8) {
                     if !compact {
                         Text("Previews \(progress.done) of \(progress.total)")
                             .monospacedDigit()
@@ -186,7 +211,7 @@ private struct FilterBar: View {
                     }
                     ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
                         .tint(DarkroomTheme.amber)
-                        .frame(width: compact ? 40 : 70)
+                        .frame(width: compact ? 36 : 70)
                     Button { model.cancelBatchPreviews() } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless)
                         .help("Stop building previews")
@@ -216,7 +241,7 @@ private struct FilterBar: View {
                 if !compact { Text(title) }
             }
                 .fixedSize()
-                .padding(.horizontal, 8)
+                .padding(.horizontal, compact ? 6 : 8)
                 .frame(height: 24)
                 .background(isOn ? DarkroomTheme.amberFill : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
