@@ -150,20 +150,6 @@ import Testing
         }
     }
 
-    @Test func aNewerCatalogShowsItsCommentsAndStaysAsItIs() throws {
-        try withStore { store in
-            var catalog = LatentCatalog(frames: [photo("a.dng", comment: PhotoComment("from later", by: .agent))])
-            catalog.schemaVersion = 6
-            try store.save(catalog)
-            let data = try Data(contentsOf: store.catalogURL)
-            let result = store.load()
-            #expect(result.isReadOnly)
-            #expect(result.warning != nil)
-            #expect(result.catalog.frames.first?.comment == catalog.frames[0].comment)
-            #expect(try Data(contentsOf: store.catalogURL) == data)
-        }
-    }
-
     @Test func searchFindsCommentsAndStillFindsNames() {
         func item(_ name: String, _ comment: String? = nil) -> LibraryPhoto {
             LibraryPhoto(id: UUID(), name: name, folder: "/a", date: day, addedAt: day, comment: comment)

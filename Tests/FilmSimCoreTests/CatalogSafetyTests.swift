@@ -171,7 +171,8 @@ import Testing
 
     @Test func aNewerOrReservedCatalogIsReadInPartWithoutTouchingTheDisk() throws {
         try withStore { store in
-            let catalog = LatentCatalog(frames: [photo("a.dng"), photo("b.dng")])
+            var catalog = LatentCatalog(frames: [photo("a.dng"), photo("b.dng")])
+            catalog.frames[1].comment = PhotoComment("from later", by: .agent)
             func files() throws -> [String: Data] {
                 try Dictionary(uniqueKeysWithValues: fm.contentsOfDirectory(atPath: store.directory.path).map {
                     ($0, try Data(contentsOf: store.directory.appendingPathComponent($0)))

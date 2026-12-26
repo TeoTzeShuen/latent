@@ -194,8 +194,8 @@ private func code(_ answer: JSONValue) -> JSONValue? { answer["error"]?["code"] 
         try t.send(initialize("2025-03-26"))
         let answers = try t.one(batch).items
         #expect(answers.count == 4)
-        // Answered ones first, then the calls: JSON-RPC gives the order no meaning.
-        #expect(answers.map { $0["id"] } == [1, .null, 3, 2])
+        // In any order: JSON-RPC gives it no meaning, and the call is answered on another queue.
+        for id in [1, .null, 3, 2] as [JSONValue] { #expect(answers.contains { $0["id"] == id }, "\(id)") }
         #expect(answers.filter { code($0) == -32600 }.count == 2)
         #expect(try t.send(#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#) == [])
         #expect(try code(t.one("[]")) == -32600)

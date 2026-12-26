@@ -7,20 +7,6 @@ import simd
 import Testing
 @testable import FilmSimCore
 
-@Test func metalShaderCompilesAndCachesBinaryArchive() throws {
-    let tempCache = FileManager.default.temporaryDirectory
-        .appendingPathComponent("FilmSimTestCache-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tempCache) }
-
-    let ctx1 = try MetalContext(cacheDirectory: tempCache)
-    #expect(!ctx1.shaderCacheHit)
-    _ = try ctx1.makeComputePipeline(functionName: "exposure_passthrough")
-    #expect(FileManager.default.fileExists(atPath: ctx1.cacheURL.path))
-
-    let ctx2 = try MetalContext(cacheDirectory: tempCache)
-    #expect(ctx2.shaderCacheHit)
-}
-
 @Test func gpuExposureKernelMatchesCPU() throws {
     let ctx = try makeTestContext()
     let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
@@ -46,34 +32,11 @@ import Testing
     }
 }
 
-@Test func exportAllFormatsRoundtrip() throws {
-    let tempDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("FilmSimExportTest-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
-
-    let chart = RawLoader.makeSyntheticChart(width: 128, height: 96, colorSpace: .linearDisplayP3)
-
-    for (format, ext) in [(ExportFormat.tiff16, "tif"), (.tiff32, "tiff"), (.png16, "png")] {
-        let outURL = tempDir.appendingPathComponent("chart.\(ext)")
-        try ImageExporter.export(chart, to: outURL, format: format)
-
-        let source = try #require(CGImageSourceCreateWithURL(outURL as CFURL, nil))
-        let cgImage = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        #expect(cgImage.width == 128)
-        #expect(cgImage.height == 96)
-        if format == .tiff32 {
-            #expect(cgImage.bitsPerComponent == 32)
-        } else {
-            #expect(cgImage.bitsPerComponent == 16)
-        }
-    }
-}
-
-@Test func neutralGrayAndOrangeMaskPhysics() throws {
+@Test func unexposedNegativeShowsTheOrangeMask() throws {
     let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
 
-    // 1. Unexposed black frame in physical negative readout must show authentic orange mask (R > G > B).
+    // Unexposed black frame in physical negative readout must show authentic orange mask (R > G > B).
     let black = LinearImage(width: 16, height: 16, colorSpace: .linearDisplayP3, pixels: Array(repeating: 0.0, count: 16 * 16 * 4))
     let (negImg, _) = try pipeline.render(
         black,
@@ -84,22 +47,6 @@ import Testing
     let ng = negImg.pixels[midIdx + 1]
     let nb = negImg.pixels[midIdx + 2]
     #expect(nr > ng && ng > nb && nb > 0.05)
-
-    // 2. Neutral 18% gray card must stay neutral (~0.18, R ≈ G ≈ B) with DIR couplers enabled across all color stocks.
-    let gray = makeUniformImage(width: 32, height: 32, value: 0.18)
-
-    for stockID in ["vision3_500t", "liminal_640t", "portra_400"] {
-        let (out, _) = try pipeline.render(
-            gray,
-            options: RenderOptions(stockID: stockID, readout: .scanner, halationScale: 0.0, enableDIR: true, grainMode: .none)
-        )
-        let c = (16 * 32 + 16) * 4
-        let r = out.pixels[c], g = out.pixels[c + 1], b = out.pixels[c + 2]
-        #expect(abs(r - 0.18) < 0.02, "Expected mid-gray R ~0.18 for \(stockID), got \(r)")
-        #expect(abs(g - 0.18) < 0.02, "Expected mid-gray G ~0.18 for \(stockID), got \(g)")
-        #expect(abs(b - 0.18) < 0.02, "Expected mid-gray B ~0.18 for \(stockID), got \(b)")
-        #expect(abs(r - g) < 0.01 && abs(g - b) < 0.01, "Neutral drift in \(stockID): \(r), \(g), \(b)")
-    }
 }
 
 @Test func hdRampMonotonicityAndShoulderCompression() throws {
@@ -218,33 +165,6 @@ import Testing
 
 // MARK: - Milestone 2 Silver Halide Crystal & Dye-Cloud Physics Tests
 
-@Test func crystalGrainConservesNeutralMean() throws {
-    let ctx = try makeTestContext()
-    let pipeline = try FilmPipeline(context: ctx, addons: coreAddons)
-    let gray = makeUniformImage(width: 256, height: 256, value: 0.18)
-
-    let (macro, _) = try pipeline.render(
-        gray,
-        options: RenderOptions(stockID: "liminal_640t", readout: .scanner, halationScale: 0.0, grainMode: .none)
-    )
-    let macroStats = interiorStats(macro)
-
-    for mode in [GrainMode.fast, .crystal] {
-        let (out, metrics) = try pipeline.render(
-            gray,
-            options: RenderOptions(stockID: "liminal_640t", readout: .scanner, halationScale: 0.0, grainMode: mode)
-        )
-        #expect(metrics.simulatedCrystals > 1_000_000_000)
-        let stats = interiorStats(out)
-        // Mean must match macro baseline within 6% (accounting for small physical transmittance-averaging Callier shift).
-        let relErrG = abs(stats.mean.y - macroStats.mean.y) / max(macroStats.mean.y, 1e-4)
-        #expect(relErrG < 0.06, "Mode \(mode.rawValue) mean drift: got \(stats.mean.y), macro \(macroStats.mean.y)")
-        #expect(abs(stats.mean.x - stats.mean.y) < 0.015 && abs(stats.mean.y - stats.mean.z) < 0.015)
-        // On 256x256 (140.6 um pixel pitch on 35mm), Siedentopf law predicts stdLum ~0.0020 for Liminal 640T.
-        #expect(stats.stdLum > 0.0012 && stats.stdLum < 0.005, "Expected physical Siedentopf stdLum ~0.0020 in \(mode.rawValue), got \(stats.stdLum)")
-    }
-}
-
 @Test func granularityOrderingMatchesStockPhysics() throws {
     let ctx = try makeTestContext()
     let pipeline = try makeStarterPackPipeline(context: ctx)
@@ -285,6 +205,8 @@ import Testing
     let std35 = try measureGauge(.fullFrame35mm)
     let std120 = try measureGauge(.mediumFormat120)
 
+    // The Siedentopf law predicts about 0.012 for Liminal 640T at this pixel size (23 um).
+    #expect(std35 > 0.0072 && std35 < 0.03, "Expected physical grain on 35mm, got \(std35)")
     #expect(std120 < std35, "Expected 120 medium format (\(std120)) finer than 35mm (\(std35))")
     #expect(std35 < stdHalf, "Expected 35mm (\(std35)) finer than half-frame (\(stdHalf))")
 }

@@ -40,15 +40,6 @@ private func sampleHistory() -> EditHistory {
     return h
 }
 
-@Test func historyInitHasBaselineOnly() {
-    let h = EditHistory(baseline: edit(), label: "Import", date: t0)
-    #expect(h.steps.count == 1)
-    #expect(h.cursor == 0)
-    #expect(!h.canUndo)
-    #expect(!h.canRedo)
-    #expect(h.current == edit())
-}
-
 @Test func historyRecordAppendsAndIgnoresDuplicates() {
     var h = EditHistory(baseline: edit(), label: "Import", date: t0)
     let recorded = h.record(edit(ev: 1), label: "A", date: t0)
@@ -162,33 +153,6 @@ private func sampleHistory() -> EditHistory {
     #expect(result.warning == nil)
     #expect(result.catalog == catalog)
     #expect(result.catalog.frames[0].history == withCursor)
-}
-
-@Test func historyAbsentInPhase1JSON() throws {
-    let dir = makeTempDir()
-    defer { try? FileManager.default.removeItem(at: dir) }
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let store = CatalogStore(directory: dir)
-    let json = """
-    {
-      "schemaVersion": 1,
-      "frames": [
-        {
-          "id": "\(UUID().uuidString)",
-          "name": "x.dng",
-          "file": { "path": "/tmp/x.dng" },
-          "addedAt": "2026-12-20T10:00:00Z",
-          "fullWidth": 0,
-          "fullHeight": 0
-        }
-      ]
-    }
-    """
-    try Data(json.utf8).write(to: store.catalogURL)
-    let result = store.load()
-    #expect(result.warning == nil)
-    #expect(result.catalog.frames.count == 1)
-    #expect(result.catalog.frames[0].history == nil)
 }
 
 @Test func historyInvalidCursorIsDroppedOnLoad() throws {

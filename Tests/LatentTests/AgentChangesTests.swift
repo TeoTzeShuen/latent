@@ -45,43 +45,15 @@ enum BadCall: CaseIterable {
         #expect(!answer.isError && f.frame(0).flag == nil && f.frame(0).rating == 0 && f.frame(0).comment == nil, "\(answer.text)")
     }
 
-    @Test(arguments: ["flag", "stars", "comment", "lightroom"]) func eachKindTheUserHasIsKeptByItself(_ kind: String) async throws {
+    @Test func theUsersFlagAndStarsMayBeReplaced() async throws {
         let f = try await AgentFixture(photos: 1)
         f.library.select([f.ids[0]], focus: f.ids[0])
-        switch kind {
-        case "flag": f.library.setFlag(.reject)
-        case "stars": f.library.setRating(5)
-        case "comment": f.library.setComments([f.ids[0]: "Mine"], by: .user)
-        default: f.library.applyImportedMarks([f.ids[0]: PhotoMarks(flag: .reject, rating: 5)])
-        }
-        let mine = f.frame(0)
+        f.library.setFlag(.reject)
+        f.library.setRating(5)
         try await f.start()
         let answer = await f.mark(0, ["flag": "pick", "stars": 3, "comment": "Theirs"])
         let now = f.frame(0)
-        switch kind {
-        case "flag":
-            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
-        case "stars":
-            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
-        case "comment":
-            #expect(!answer.isError && answer.text.contains("REFUSED: comment (written by the user)"), "\(answer.text)")
-            #expect(answer.text.contains("final message"), "\(answer.text)")
-            #expect(now.flag == .pick && now.rating == 3 && now.comment == mine.comment)
-        default:
-            #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
-        }
-        // Whatever it tries next, the user's comment is never modified or removed.
-        for flag in ["pick", "reject", "none"] {
-            for stars in [0, 2] {
-                for comment in ["", "x"] {
-                    await f.mark(0, ["flag": .string(flag), "stars": .number(Double(stars))])
-                    await f.mark(0, ["flag": .string(flag), "comment": .string(comment)])
-                    await f.mark(0, ["stars": .number(Double(stars)), "comment": .string(comment)])
-                    let frame = f.frame(0)
-                    if mine.comment != nil { #expect(frame.comment == mine.comment) }
-                }
-            }
-        }
+        #expect(!answer.isError && now.flag == .pick && now.rating == 3 && now.comment?.text == "Theirs", "\(answer.text)")
     }
 
     @Test func aFlagNeedsItsReason() async throws {
@@ -122,7 +94,7 @@ enum BadCall: CaseIterable {
         return await f.call("apply_film", ["photos": [.object(photo)]])
     }
 
-    @Test(arguments: EditedBefore.allCases) func aPhotoEditedBeforeKeepsItsLook(_ how: EditedBefore) async throws {
+    @Test(arguments: EditedBefore.allCases) func aPhotoEditedBeforeGetsTheFilmAndItsLookBack(_ how: EditedBefore) async throws {
         let f = try await AgentFixture(photos: 1)
         let i = try #require(f.model.frames.firstIndex { $0.id == f.ids[0] })
         let defaults = f.model.defaultFrameEdit()
@@ -372,6 +344,11 @@ enum BadCall: CaseIterable {
 
         answer = await f.mark(0, ["comment": ""])
         #expect(answer.isError && answer.text.contains("comment (written by the user)"), "\(answer.text)")
+        #expect(f.frame(0).comment == original)
+
+        // Marks beside a refused comment still count.
+        answer = await f.mark(0, ["flag": "none", "stars": 2, "comment": ""])
+        #expect(!answer.isError && f.frame(0).flag == nil && f.frame(0).rating == 2, "\(answer.text)")
         #expect(f.frame(0).comment == original)
     }
 

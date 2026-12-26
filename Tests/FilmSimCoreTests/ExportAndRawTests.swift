@@ -90,7 +90,8 @@ func exportedColoursOpenCorrectlyInAppleSoftware(space: WorkingColorSpace, forma
         SIMD3(0.03, 0.08, 0.85), SIMD3(0.70, 0.30, 0.05), SIMD3(0.01, 0.02, 0.05)
     ]
     try withTempDir { dir in
-        let url = dir.appendingPathComponent("patches.\(format.fileExtension)")
+        // The exporter makes the folder.
+        let url = dir.appendingPathComponent("new folder/patches.\(format.fileExtension)")
         try ImageExporter.export(patchImage(patches, colorSpace: space), to: url, format: format)
         let target = linearSpace(.linearSRGB)
         let opened = try openPatches(url, count: patches.count, format: format, space: space, in: target)

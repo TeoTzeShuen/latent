@@ -1,5 +1,4 @@
 import AppKit
-import CoreGraphics
 import FilmSimCore
 import Foundation
 import SwiftUI
@@ -424,79 +423,6 @@ extension WorkSafetyTests {
         }
         #expect(legacy.model.pendingCatalogUpdate?.fromVersion == 1)
         #expect(legacy.model.pendingCatalogUpdate?.sourceURL.lastPathComponent == "catalog.json")
-    }
-
-    // MARK: - Screenshot rendering (opt-in via LATENT_CAPTURE_UPDATE_SCREEN_SHOTS)
-
-    private static func hasVisibleContent(_ image: CGImage) -> Bool {
-        let rep = NSBitmapImageRep(cgImage: image)
-        var nonUniform = false
-        let baseline = rep.colorAt(x: 4, y: 4)
-        for y in stride(from: 0, to: rep.pixelsHigh, by: max(1, rep.pixelsHigh / 24)) {
-            for x in stride(from: 0, to: rep.pixelsWide, by: max(1, rep.pixelsWide / 32)) {
-                guard let c = rep.colorAt(x: x, y: y), c.alphaComponent > 0.9 else { continue }
-                if let baseline,
-                   abs(c.redComponent - baseline.redComponent) > 0.08
-                   || abs(c.greenComponent - baseline.greenComponent) > 0.08
-                   || abs(c.blueComponent - baseline.blueComponent) > 0.08 {
-                    nonUniform = true
-                    break
-                }
-            }
-            if nonUniform { break }
-        }
-        return nonUniform
-    }
-
-    private static func renderUpdateScreen(model: DarkroomViewModel, pending: CatalogUpdate, to url: URL) throws -> CGImage {
-        let view = CatalogUpdateView(model: model, pending: pending, onClose: {})
-            .frame(width: 1180, height: 720)
-            .environment(\.colorScheme, .dark)
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2.0
-        let image = try #require(renderer.cgImage)
-        let rep = NSBitmapImageRep(cgImage: image)
-        let png = try #require(rep.representation(using: .png, properties: [:]))
-        try png.write(to: url)
-        return image
-    }
-
-    @Test func captureCatalogUpdateScreenshots() async throws {
-        guard let outputPath = ProcessInfo.processInfo.environment["LATENT_CAPTURE_UPDATE_SCREEN_SHOTS"], !outputPath.isEmpty else {
-            return
-        }
-        let outDir = URL(fileURLWithPath: outputPath, isDirectory: true)
-        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-
-        let app = try await TestApp { dir in
-            try writeJSON(
-                LatentCatalog(schemaVersion: 4, frames: [makeFrame()]),
-                to: dir.appendingPathComponent("catalog-v2.json")
-            )
-        }
-        let pending = CatalogUpdate(
-            sourceURL: app.catalogDir.appendingPathComponent("catalog-v2.json"),
-            fromVersion: 4,
-            photoCount: 1204
-        )
-
-        app.model.catalogUpdateError = nil
-        let normal = try Self.renderUpdateScreen(
-            model: app.model,
-            pending: pending,
-            to: outDir.appendingPathComponent("catalog-update-normal.png")
-        )
-        #expect(normal.width == 2360 && normal.height == 1440)
-        #expect(Self.hasVisibleContent(normal))
-
-        app.model.catalogUpdateError = "You don’t have permission to save the file “catalog-v4-20261226-153000.json” in the folder “Catalog”. Check the folder’s permissions and try again."
-        let errored = try Self.renderUpdateScreen(
-            model: app.model,
-            pending: pending,
-            to: outDir.appendingPathComponent("catalog-update-error.png")
-        )
-        #expect(errored.width == 2360 && errored.height == 1440)
-        #expect(Self.hasVisibleContent(errored))
     }
 }
 }

@@ -196,11 +196,6 @@ func halfSizeMetadataReportsFullSizeLargeARW() throws {
     try checkHalfSizeMetadata("sampleLarge.ARW")
 }
 
-@Test(.enabled(if: sampleExists("sampleLargeNightbck.ARW")))
-func halfSizeMetadataReportsFullSizeNightARW() throws {
-    try checkHalfSizeMetadata("sampleLargeNightbck.ARW")
-}
-
 @Test(.enabled(if: sampleExists("sampleiPhone.dng")))
 func halfSizeMetadataReportsFullSizeiPhoneDNG() throws {
     try checkHalfSizeMetadata("sampleiPhone.dng")

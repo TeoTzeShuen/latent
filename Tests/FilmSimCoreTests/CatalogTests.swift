@@ -164,24 +164,10 @@ private func files(in dir: URL) -> [String] {
     let frame = result.catalog.frames[0]
     #expect(frame.id == id)
     #expect(frame.edit == nil)
+    #expect(frame.history == nil)
     #expect(frame.brackets == nil)
     #expect(frame.file.bookmark == nil)
     #expect(result.catalog.activeFrameID == nil)
-}
-
-@Test func catalogInvalidEditIsResetButFrameKept() throws {
-    let dir = makeTempDir()
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let store = CatalogStore(directory: dir)
-    var catalog = sampleCatalog()
-    catalog.frames[1].edit?.settings.scanContrast = 0
-    try store.save(catalog)
-
-    let result = store.load()
-    #expect(result.catalog.frames.count == 3)
-    #expect(result.catalog.frames[1].id == catalog.frames[1].id)
-    #expect(result.catalog.frames[1].edit == nil)
-    #expect(result.warning != nil)
 }
 
 @Test func catalogFileRefResolvesRenamedDeletedAndPathOnly() throws {
