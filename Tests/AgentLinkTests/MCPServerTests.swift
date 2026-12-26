@@ -248,6 +248,7 @@ private func code(_ answer: JSONValue) -> JSONValue? { answer["error"]?["code"] 
         let byTool = Dictionary(uniqueKeysWithValues: AgentToolList.all.map { ($0.tool, $0) })
         let listPhotos = try #require(byTool[.listPhotos])
         #expect(listPhotos.inputSchema["properties"]?["editable_only"]?["type"] == "boolean")
+        #expect(listPhotos.inputSchema["properties"]?["flag"]?["enum"]?.items.compactMap(\.text) == ["pick", "reject", "none"])
 
         let applyFilm = try #require(byTool[.applyFilm])
         let required = applyFilm.inputSchema["properties"]?["photos"]?["items"]?["required"]?.items.compactMap(\.text) ?? []

@@ -22,12 +22,14 @@ extension AgentAccess {
         let shown = Set(photos.map(\.id))
         let folders = Dictionary(grouping: items, by: \.folder).map { (name: Self.folderName($0.key), count: $0.value.count) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let defaultFilm = model.stocks.first { $0.id == model.defaultStockID }
         return [
             "Session started. Photos: \(photos.count), open to agents: \(photos.count(where: \.agentMayEdit)), unflagged: \(photos.count { $0.flag == nil }), "
                 + "never edited: \(photos.count(where: Self.isUnedited)), missing files: \(photos.count(where: \.isOffline)). Last import: \(last).",
             named("Rolls", model.library.rolls.map { roll in (name: roll.name, count: roll.frameIDs.count(where: shown.contains)) }),
             named("Folders", folders),
-            "1. list_photos, then get_previews to look (inspect_photo for focus).",
+            "1. list_photos, then get_previews to look (inspect_photo for focus). Previews show each photo in its film, or in the default film "
+                + "(\(Self.quoted(defaultFilm?.name ?? model.defaultStockID)), \(Self.typeName(defaultFilm))) if it has none; look: \"plain\" shows the photo itself.",
             "2. set_marks: a pick or reject needs a comment, one short sentence with the reason.",
             "3. Films: list_films, compare_films, apply_film.",
             "4. Only photos open to agents may be changed; the user’s comments are never changed. Call finish_session when done.",
@@ -40,10 +42,12 @@ extension AgentAccess {
     static let pageLimit = 1...200
 
     func listPhotos(_ input: AgentArguments) throws -> AgentAnswer {
-        try input.allow("roll", "folder", "last_import", "unflagged_only", "unedited_only", "editable_only", "search", "offset", "limit")
+        try input.allow("roll", "folder", "last_import", "flag", "unflagged_only", "unedited_only", "editable_only", "search", "offset", "limit")
         let rollName = try input.string("roll")
         let folderName = try input.string("folder")
         let lastImport = try input.bool("last_import") ?? false
+        let flag = try input.string("flag")
+        guard flag == nil || ["pick", "reject", "none"].contains(flag) else { throw AgentProblem("“flag” must be pick, reject or none.") }
         let unflagged = try input.bool("unflagged_only") ?? false
         let unedited = try input.bool("unedited_only") ?? false
         let editable = try input.bool("editable_only") ?? false
@@ -68,6 +72,7 @@ extension AgentAccess {
             let newest = LibraryQuery.lastImportID(frames.values.map(libraryPhoto))
             items = items.filter { newest != nil && $0.importID == newest }
         }
+        if let flag { items = items.filter { ($0.flag?.rawValue ?? "none") == flag } }
         if unedited { items = items.filter { frames[$0.id].map(Self.isUnedited) == true } }
         if editable { items = items.filter { frames[$0.id]?.agentMayEdit == true } }
         var filter = LibraryFilter()
@@ -162,6 +167,14 @@ extension AgentAccess {
 
     static let descriptionLimit = 200
 
+    private static func typeName(_ stock: FilmStockProfile?) -> String {
+        switch stock?.kind {
+        case .bwNegative: "black and white"
+        case .colorReversal: "slide"
+        default: "colour negative"
+        }
+    }
+
     func listFilms(_ input: AgentArguments) throws -> AgentAnswer {
         try input.allow()
         activity = "Reading the list"
@@ -175,11 +188,7 @@ extension AgentAccess {
                 stockID = id
                 let stock = model.stocks.first { $0.id == id }
                 description = stock?.lookDescription
-                type = switch stock?.kind {
-                case .bwNegative: "black and white"
-                case .colorReversal: "slide"
-                default: "colour negative"
-                }
+                type = Self.typeName(stock)
             case let .recipe(found, _):
                 recipe = found
                 stockID = found.stockID

@@ -34,7 +34,7 @@ A pick or reject needs a comment, except on a photo with a user comment: the fla
 
 ## Tools
 
-`start_session`, `finish_session`, `list_photos` (marks allowed photos with `"editable": true` and supports `editable_only`; `unedited_only` means no edits yet), `get_previews` (up to 12 photos on a numbered sheet), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
+`start_session`, `finish_session`, `list_photos` (marks allowed photos with `"editable": true` and supports `editable_only` and `flag`: pick, reject or none; `unedited_only` means no edits yet), `get_previews` (up to 12 photos on a numbered sheet), `inspect_photo` (one photo, or a region from the half-size RAW decode), `list_films`, `compare_films` (up to 8 on one sheet), `set_marks`, `apply_film`. Their descriptions and arguments are in `AgentToolList.swift`.
 
 - Photo IDs are the first 8 characters of the photo's UUID, the same in every session.
 - Pictures are sRGB JPEGs of at most 1568 px, without grain. Lists give folder names, never paths.

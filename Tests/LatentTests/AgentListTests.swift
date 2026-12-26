@@ -107,6 +107,13 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
         #expect(try names(await rig.call("list_photos", ["folder": "TWO"])) == ["c.tif", "d.tif"])
         #expect(try names(await rig.call("list_photos", ["roll": "best"])) == ["c.tif", "a.tif"])
         #expect(try names(await rig.call("list_photos", ["roll": "Best", "unflagged_only": true])) == ["c.tif"])
+        model.frames[try rig.index("d.tif")].flag = .reject
+        #expect(try names(await rig.call("list_photos", ["flag": "pick"])) == ["a.tif"])
+        #expect(try names(await rig.call("list_photos", ["flag": "reject"])) == ["d.tif"])
+        #expect(try names(await rig.call("list_photos", ["flag": "none"])) == ["b.tif", "c.tif"])
+        #expect(try names(await rig.call("list_photos", ["flag": "none", "roll": "Best"])) == ["c.tif"])
+        #expect(await rig.call("list_photos", ["flag": "pick", "unflagged_only": true]).text == "No photos match.")
+        #expect(await rig.call("list_photos", ["flag": "picked"]).isError)
         #expect(try names(await rig.call("list_photos", ["unedited_only": true])) == ["b.tif", "d.tif", "a.tif"])
         #expect(try names(await rig.call("list_photos", ["editable_only": true])) == ["c.tif", "a.tif"])
         #expect(try names(await rig.call("list_photos", ["search": "eyes"])) == ["d.tif"])
@@ -178,7 +185,11 @@ private func names(_ answer: AgentAnswer) throws -> [String] {
             id: "gone", name: "Gone \"film\"", description: String(repeating: "long ", count: 80), stockID: "no_such", exposureEV: 0.5
         )).write(to: file)
         rig.model.importAddons(urls: [file], mayApply: false)
-        try await rig.start()
+        rig.model.makeDefaultStock("trix_400")
+        let welcome = await rig.call("start_session")
+        try #require(!welcome.isError, "\(welcome.text)")
+        let defaultFilm = try #require(rig.model.stocks.first { $0.id == "trix_400" })
+        #expect(welcome.text.contains("default film (\"\(defaultFilm.name)\", black and white) if it has none; look: \"plain\" shows"))
         let films = await rig.call("list_films")
         let byID = Dictionary(try rows(films).map { row in (row["id"].flatMap { if case let .string(id) = $0 { id } else { nil } } ?? "", row) }) { a, _ in a }
         #expect(byID["stock:portra_400"]?["type"] == "colour negative")

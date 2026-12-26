@@ -71,6 +71,7 @@ public enum AgentToolList {
                     "roll": ["type": "string", "description": "Only the photos of the roll with this name."],
                     "folder": ["type": "string", "description": "Only the photos in the folder with this name."],
                     "last_import": ["type": "boolean", "description": "Only the photos added last."],
+                    "flag": ["type": "string", "enum": ["pick", "reject", "none"], "description": "Only photos with this flag; “none”: without one."],
                     "unflagged_only": ["type": "boolean", "description": "Only photos without pick or reject."],
                     "unedited_only": ["type": "boolean", "description": "Only photos without any edits yet."],
                     "editable_only": ["type": "boolean", "description": "Only photos open to agents."],
