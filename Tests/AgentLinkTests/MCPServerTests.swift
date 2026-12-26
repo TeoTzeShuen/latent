@@ -249,6 +249,9 @@ private func code(_ answer: JSONValue) -> JSONValue? { answer["error"]?["code"] 
         let listPhotos = try #require(byTool[.listPhotos])
         #expect(listPhotos.inputSchema["properties"]?["editable_only"]?["type"] == "boolean")
         #expect(listPhotos.inputSchema["properties"]?["flag"]?["enum"]?.items.compactMap(\.text) == ["pick", "reject", "none"])
+        let previews = try #require(byTool[.getPreviews]).inputSchema["properties"]
+        #expect(previews?["output"]?["enum"]?.items.compactMap(\.text) == ["sheet", "files"] && previews?["ids"]?["maxItems"] == 50)
+        #expect(byTool[.inspectPhoto]?.inputSchema["properties"]?["output"]?["enum"]?.items.compactMap(\.text) == ["image", "file"])
 
         let applyFilm = try #require(byTool[.applyFilm])
         let required = applyFilm.inputSchema["properties"]?["photos"]?["items"]?["required"]?.items.compactMap(\.text) ?? []

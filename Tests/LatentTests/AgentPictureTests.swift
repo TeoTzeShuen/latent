@@ -97,6 +97,73 @@ struct ContactSheetTests {
         #expect(await rig.call("get_previews", ["ids": []]).isError)
     }
 
+    /// The files named in an answer of get_previews, by line.
+    private func files(_ answer: AgentAnswer) throws -> [URL] {
+        let lines = answer.text.split(separator: "\n")
+        let place = try #require(lines.last { $0.hasPrefix("Files are in ") })
+        let folder = URL(fileURLWithPath: String(place.dropFirst("Files are in ".count).dropLast(" until the session ends.".count)))
+        return lines.filter { $0.hasSuffix(".jpg") }.map { folder.appendingPathComponent(String($0.split(separator: " ").last!)) }
+    }
+
+    @Test func previewsAsFiles() async throws {
+        let rig = try await AgentRig(["a.tif", "b.tif"], width: 600, height: 400)
+        let a = try rig.id("a.tif"), b = try rig.id("b.tif")
+        rig.model.frames[try rig.index("a.tif")].flag = .pick
+        let ids: JSONValue = .array([.string(b), .string(a), "ffffffff"])
+        let film = await rig.call("get_previews", ["ids": ids, "output": "files"])
+        #expect(!film.isError && film.jpeg == nil, "\(film.text)")
+        let filmFiles = try files(film)
+        #expect(filmFiles.map(\.lastPathComponent) == ["\(b)-film-1.jpg", "\(a)-film-2.jpg"])
+        #expect(film.text.contains("2. \(a) \"a.tif\" pick – \(a)-film-2.jpg\n3. \"ffffffff\": no photo has this id"))
+
+        let plainFiles = try files(await rig.call("get_previews", ["ids": ids, "output": "files", "look": "plain"]))
+        #expect(plainFiles.map(\.lastPathComponent) == ["\(b)-plain-3.jpg", "\(a)-plain-4.jpg"])
+        for (film, plain) in zip(filmFiles, plainFiles) {
+            let filmImage = try decode(Data(contentsOf: film)), plainImage = try decode(Data(contentsOf: plain))
+            for image in [filmImage, plainImage] {
+                #expect(image.width == 600 && image.height == 400)
+                #expect(image.colorSpace?.name as String? == CGColorSpace.sRGB as String)
+            }
+            #expect(difference(try mean(filmImage), try mean(plainImage)) > 3)
+        }
+
+        // More than fit on a sheet, only as files.
+        let many: JSONValue = .array(Array(repeating: .string(a), count: 13))
+        #expect(await rig.call("get_previews", ["ids": many]).isError)
+        #expect(try files(await rig.call("get_previews", ["ids": many, "output": "files"])).count == 13)
+        #expect(await rig.call("get_previews", ["ids": .array(Array(repeating: .string(a), count: 51)), "output": "files"]).isError)
+        #expect(await rig.call("get_previews", ["ids": ids, "output": "file"]).isError)
+    }
+
+    @Test func inspectedPhotoAsAFile() async throws {
+        let rig = try await AgentRig(["a.tif"], width: 600, height: 400)
+        let id = try rig.id("a.tif")
+        let input: [String: JSONValue] = ["id": .string(id), "look": "plain", "region": ["x": 0.5, "y": 0, "width": 0.5, "height": 0.5]]
+        let shown = await rig.call("inspect_photo", input)
+        let saved = await rig.call("inspect_photo", input.merging(["output": "file"]) { $1 })
+        #expect(!saved.isError && saved.jpeg == nil, "\(saved.text)")
+        #expect(saved.text.hasPrefix(shown.text))
+        let path = try #require(saved.text.components(separatedBy: "Saved until the session ends: ").last)
+        #expect(path.hasSuffix("/\(id)-plain-1.jpg"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == shown.jpeg)
+        #expect(await rig.call("inspect_photo", input.merging(["output": "files"]) { $1 }).isError)
+    }
+
+    @Test func filesGoWithTheSession() async throws {
+        let rig = try await AgentRig(["a.tif"], session: false)
+        let input: [String: JSONValue] = ["ids": .array([.string(try rig.id("a.tif"))]), "output": "files"]
+        var folders: Set<URL> = []
+        for end in [AgentAccess.End.finished, .stoppedByUser, .disconnected, .idle, .notAllowed, .quitting] {
+            try await rig.start()
+            let file = try #require(try files(await rig.call("get_previews", input)).first)
+            let folder = file.deletingLastPathComponent()
+            #expect(FileManager.default.fileExists(atPath: file.path))
+            #expect(folders.insert(folder).inserted)
+            rig.agent.end(end)
+            #expect(!FileManager.default.fileExists(atPath: folder.path), "\(end)")
+        }
+    }
+
     @Test func previewsNotReadyAreNamedAndReadyLater() async throws {
         let rig = try await AgentRig(["a.tif", "b.tif"], session: false)
         rig.model.cancelBatchPreviews()
@@ -109,6 +176,8 @@ struct ContactSheetTests {
         let early = try await rig.agent.getPreviews(AgentArguments(["ids": ids]))
         #expect(!early.isError && early.jpeg == nil)
         #expect(early.text.contains("being prepared") && early.text.contains("2 still being prepared"))
+        let earlyFiles = try await rig.agent.getPreviews(AgentArguments(["ids": ids, "output": "files"]))
+        #expect(!earlyFiles.isError && earlyFiles.text.contains("2 still being prepared") && !earlyFiles.text.contains("Files are in"))
         // Previews stay stopped for everything else.
         #expect(rig.model.previewsPaused)
         try await rig.previewsBuilt()

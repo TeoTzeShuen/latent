@@ -57,6 +57,9 @@ public enum AgentToolList {
                                "description": "“film”: with the photo’s film and exposure. “plain”: the photo without a film."]
         let exposure: JSONValue = ["type": "number", "minimum": -4, "maximum": 4,
                                    "description": "Exposure in EV. Leave out to keep the session-start value."]
+        func output(_ picture: String, _ file: String, _ description: String) -> JSONValue {
+            ["type": "string", "enum": [.string(picture), .string(file)], "default": .string(picture), "description": .string(description)]
+        }
 
         switch tool {
         case .startSession:
@@ -80,10 +83,12 @@ public enum AgentToolList {
                     "limit": ["type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Photos per page."]
                 ])
         case .getPreviews:
-            return make("Get previews", "Shows up to 12 photos in one numbered contact sheet (JPEG), with the id for each number. Previews are small and "
+            return make("Get previews", "Shows up to 12 photos in one numbered contact sheet (JPEG), with the id for each number, or saves up to 50 as one JPEG each. Previews are small and "
                 + "have no grain. If some are still being prepared the answer names them: ask again for those.", [
-                    "ids": ["type": "array", "items": id, "minItems": 1, "maxItems": 12, "description": "Photos to show."],
-                    "look": look
+                    "ids": ["type": "array", "items": id, "minItems": 1, "maxItems": 50, "description": "Photos to show: up to 12 on a sheet, up to 50 as files."],
+                    "look": look,
+                    "output": output("sheet", "files", "“files”: saves one JPEG per photo (up to 640 px) and returns the paths instead of a picture, "
+                        + "for use with other tools. They are deleted when the session ends, also after 5 minutes without a call, so work in batches.")
                 ], required: ["ids"])
         case .inspectPhoto:
             let part: JSONValue = ["type": "number", "minimum": 0, "maximum": 1]
@@ -92,6 +97,7 @@ public enum AgentToolList {
                 + "motion blur. No grain.", [
                     "id": id,
                     "look": look,
+                    "output": output("image", "file", "“file”: saves the JPEG and returns its path instead of the picture. Deleted when the session ends."),
                     "region": object(["x": part, "y": part, "width": size, "height": size], required: ["x", "y", "width", "height"],
                                      description: "A part of the photo, as fractions from 0 to 1 measured from its top left corner.")
                 ], required: ["id"])

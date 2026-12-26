@@ -9,6 +9,8 @@ extension AgentAccess {
     var previewLimit: Duration { callLimit * 4 / 5 }
 
     static let previewCount = 1...12
+    /// As files, which need not fit on a sheet.
+    static let previewFileCount = 1...50
     static let filmCount = 1...8
     /// Smallest side of a region, as a part of the photo.
     static let minRegion = 0.02
@@ -19,11 +21,37 @@ extension AgentAccess {
         return look == "plain"
     }
 
+    // MARK: - Files
+
+    /// Whether the agent wants `file` instead of `picture`, the picture in the answer.
+    private func wantsFile(_ input: AgentArguments, _ picture: String, _ file: String) throws -> Bool {
+        let output = try input.string("output") ?? picture
+        guard output == picture || output == file else { throw AgentProblem("“output” must be \(picture) or \(file).") }
+        return output == file
+    }
+
+    /// Saves a picture in the session's folder. The number keeps an earlier picture of the same photo. On the main actor, so that
+    /// nothing is written while the session ends and its folder goes.
+    private func save(_ jpeg: Data?, _ id: String, plain: Bool) throws -> URL {
+        guard let jpeg, let session else { throw AgentProblem("The picture couldn’t be saved.") }
+        do {
+            let folder = try session.pictureFolder ?? ScratchFolder.make("LatentAgent")
+            let number = session.pictureCount + 1
+            note { $0.pictureFolder = folder; $0.pictureCount = number }
+            let url = folder.appendingPathComponent("\(id)-\(plain ? "plain" : "film")-\(number).jpg")
+            try jpeg.write(to: url)
+            return url
+        } catch {
+            throw AgentProblem("The picture couldn’t be saved: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Contact sheet
 
     func getPreviews(_ input: AgentArguments) async throws -> AgentAnswer {
-        try input.allow("ids", "look")
-        let ids = try input.strings("ids", count: Self.previewCount)
+        try input.allow("ids", "look", "output")
+        let asFiles = try wantsFile(input, "sheet", "files")
+        let ids = try input.strings("ids", count: asFiles ? Self.previewFileCount : Self.previewCount)
         let plain = try isPlain(input)
         activity = "Looking at \(ids.count) photo\(ids.count == 1 ? "" : "s")"
         let deadline = ContinuousClock.now + previewLimit
@@ -84,6 +112,21 @@ extension AgentAccess {
         }
 
         let short = shortIDs()
+        var files: [Int: URL] = [:]
+        if asFiles {
+            let ready = cells
+            let jpegs = await Task.detached(priority: .userInitiated) {
+                ready.map { cell -> Data? in
+                    guard case let .picture(image) = cell else { return nil }
+                    return ContactSheet.jpeg(image, size: CGSize(width: image.width, height: image.height))
+                }
+            }.value
+            try Task.checkCancellation()
+            for (i, cell) in cells.enumerated() {
+                guard case .picture = cell, let frame = try? found[i].get() else { continue }
+                files[i] = try save(jpegs[i], short[frame.id] ?? frame.id.uuidString, plain: plain)
+            }
+        }
         var lines: [String] = []
         var pending: [String] = []
         for (i, result) in found.enumerated() {
@@ -95,6 +138,7 @@ extension AgentAccess {
             if let flag = frame.flag { parts.append(flag.rawValue) }
             if frame.rating > 0 { parts.append("\(frame.rating) star\(frame.rating == 1 ? "" : "s")") }
             if let problem = problems[i] { parts.append("– \(problem)") }
+            if let file = files[i] { parts.append("– \(file.lastPathComponent)") }
             if cells[i] == nil {
                 parts.append("– being prepared")
                 pending.append(short[frame.id] ?? ids[i])
@@ -109,9 +153,12 @@ extension AgentAccess {
             lines.append("Never edited photos are shown in the default film.")
         }
 
+        if let folder = files.values.first?.deletingLastPathComponent() { lines.append("Files are in \(folder.path) until the session ends.") }
+
         let sheet = cells.compactMap { $0 }
         let hasPicture = sheet.contains { if case .picture = $0 { true } else { false } }
         guard hasPicture else { return AgentAnswer(lines.joined(separator: "\n"), isError: pending.isEmpty) }
+        if asFiles { return AgentAnswer(lines.joined(separator: "\n")) }
         let jpeg = await Task.detached(priority: .userInitiated) { ContactSheet.jpeg(sheet) }.value
         try Task.checkCancellation()
         return AgentAnswer(lines.joined(separator: "\n"), jpeg: jpeg)
@@ -138,7 +185,8 @@ extension AgentAccess {
     // MARK: - One photo
 
     func inspectPhoto(_ input: AgentArguments) async throws -> AgentAnswer {
-        try input.allow("id", "look", "region")
+        try input.allow("id", "look", "region", "output")
+        let asFile = try wantsFile(input, "image", "file")
         let id = try input.required("id", input.string("id"))
         let plain = try isPlain(input)
         let region = try input.object("region").map(Self.region)
@@ -188,6 +236,11 @@ extension AgentAccess {
             let stockID = model.defaultFrameEdit().settings.stockID
             let name = model.stocks.first { $0.id == stockID }?.name ?? stockID
             lines.append("This photo was never edited, so this is the default film (\(Self.quoted(name))).")
+        }
+        if asFile {
+            let file = try save(jpeg, shortIDs()[frame.id] ?? frame.id.uuidString, plain: plain)
+            lines.append("Saved until the session ends: \(file.path)")
+            return AgentAnswer(lines.joined(separator: "\n"))
         }
         return AgentAnswer(lines.joined(separator: "\n"), jpeg: jpeg)
     }

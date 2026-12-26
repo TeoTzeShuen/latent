@@ -73,6 +73,9 @@ final class AgentAccess {
         var original: [UUID: RollFrame] = [:]
         /// The flags it set itself. A cleared one is gone from here.
         var flags: [UUID: PhotoFlag] = [:]
+        /// Where the pictures it asked for as files are; made for the first one, deleted with the session.
+        var pictureFolder: URL?
+        var pictureCount = 0
     }
 
     private(set) var session: Session?
@@ -147,6 +150,7 @@ final class AgentAccess {
         let allowed = active.allowedIDs
         let changed = changedIDs
         session = nil
+        if let folder = active.pictureFolder { try? FileManager.default.removeItem(at: folder) }
         lastEnd = (client, reason)
         idleTask?.cancel()
         if let wakefulness { ProcessInfo.processInfo.endActivity(wakefulness) }
