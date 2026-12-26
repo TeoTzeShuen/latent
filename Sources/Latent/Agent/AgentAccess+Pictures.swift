@@ -304,7 +304,9 @@ extension AgentAccess {
         let startFrame = session?.original[frame.id] ?? frame
         let base = startFrame.edit ?? model.defaultFrameEdit()
         var cells: [ContactSheet.Cell] = []
-        var lines = ["\(shortIDs()[frame.id] ?? id) \(Self.quoted(frame.name)):"]
+        // Only the films get this exposure; the plain photo keeps its own.
+        let ev = exposure.map { String(format: ", films at %+.2f EV", $0) } ?? ""
+        var lines = ["\(shortIDs()[frame.id] ?? id) \(Self.quoted(frame.name))\(ev):"]
 
         let plain = try? await worker.makeUnprocessedImage(small.image, exposureEV: base.settings.exposureEV, crop: base.crop)
         try Task.checkCancellation()

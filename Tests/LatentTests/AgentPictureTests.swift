@@ -298,6 +298,7 @@ struct ContactSheetTests {
 
         let answer = await rig.call("compare_films", ["id": id, "films": ["stock:trix_400", "stock:nope", "stock:liminal_640t"], "exposure": 1])
         #expect(!answer.isError, "\(answer.text)")
+        #expect(answer.text.contains("\"a.tif\", films at +1.00 EV:\n1. "))
         #expect(answer.text.contains("1. plain photo\n2. ") && answer.text.contains("(stock:trix_400)\n3. ") && answer.text.contains("(stock:liminal_640t)"))
         #expect(answer.text.contains("Not compared: \"stock:nope\""))
         let sheet = try decode(answer.jpeg)
@@ -365,6 +366,7 @@ struct ContactSheetTests {
 
         // compare_films must still render on the session-start base (crop, WB, +1.0 EV), not on the intermediate edit.
         let compared = await rig.call("compare_films", ["id": id, "films": ["stock:liminal_640t"]])
+        #expect(compared.text.contains("\"a.tif\":\n1. "))
         #expect(!compared.isError, "\(compared.text)")
         let comparedSheet = try decode(compared.jpeg)
 
