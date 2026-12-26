@@ -44,5 +44,10 @@
   "kodak_vision3_250d_5207": "Neutral colour, deep blacks and visible grain; reds lean pink. For mixed daylight. Close to Vision3 500T 5219, with finer grain.",
   "kodak_vision3_500t_5219": "Neutral colour, deep blacks and heavy grain. For night streets. Nearly identical to Vision3 500T (Starter).",
   "kodak_vision3_50d_5203": "Deep blacks and muted colour; reds lean pink. For bright daylight. Finer grain than Vision3 250D 5207.",
-  "kodak_vision_320t_5277": "Muted reds, crisp highlights and visible grain. For stark night scenes. Less saturated than Vision3 200T 5213."
+  "kodak_vision_320t_5277": "Muted reds, crisp highlights and visible grain. For stark night scenes. Less saturated than Vision3 200T 5213.",
+  "liminal_64d": "Deep blacks and muted colour, with a calmer glow and finer grain than Liminal 640T. For bright daylight. Nearly identical colour to Vision3 50D.",
+  "liminal_250d": "Deep blacks, cool blue shadows and visible grain, with a calmer glow than Liminal 640T. For dusk and shade. Nearly identical colour to Verita 200D.",
+  "liminal_125t": "Very muted, with lifted shadows, fine grain and a calmer glow than Liminal 640T. For quiet interiors. Nearly identical colour to EXR 100T.",
+  "liminal_160t": "Very vivid, with the strongest glow of the Liminal films, lifted shadows and fine grain. For bold night colour. Nearly identical colour to 5247 II Alt.",
+  "liminal_640v": "Soft highlights, magenta-tinted shadows and fine grain, with a glow like Liminal 640T's. For city nights. Nearly identical colour to Eterna 500 Vivid."
 }

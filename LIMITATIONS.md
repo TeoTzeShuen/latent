@@ -1,6 +1,6 @@
 # Physical & Modeling Limitations
 
-Latent models analog film using 81-band curves (digitized from datasheets, except for Ektachrome E100, whose curves were written for Latent, and Liminal 640T, an invented film derived from Vision3 500T), Beer–Lambert dye spectroscopy, Fresnel/total-internal-reflection halation, and multi-sublayer silver-halide crystal statistics. Compared against shooting the same scene on real film and scanning it, optically printing it onto Kodak 2383 or RA-4 Endura paper, or projecting an E-6 slide, the simulation is physically grounded—but several real-world optical, sensor, and chemical limits remain.
+Latent models analog film using 81-band curves (digitized from datasheets, except for Ektachrome E100, whose curves were written for Latent, and Liminal 640T and the films of the generated Remjet-Removed pack, invented films derived from cinema films), Beer–Lambert dye spectroscopy, Fresnel/total-internal-reflection halation, and multi-sublayer silver-halide crystal statistics. Compared against shooting the same scene on real film and scanning it, optically printing it onto Kodak 2383 or RA-4 Endura paper, or projecting an E-6 slide, the simulation is physically grounded—but several real-world optical, sensor, and chemical limits remain.
 
 ---
 

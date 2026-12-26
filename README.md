@@ -63,12 +63,14 @@ Importing a stock, paper or recipe again replaces the installed one with the sam
 
 **Stock → Manage Stocks…** opens a window where you turn films off that you don't use: they leave the film strip and the film menu, but their files stay, and photos that use them look and export as before. It is also where you choose the default film, the one photos without a film get. A panel beside the list shows the selected film on your photo, its grain, description, data and curves.
 
+A red **RJ** badge with a slash, in the film strip and in this window, marks films whose remjet was removed, such as Liminal 640T: bright lights get a red-orange glow.
+
 ### Generating Additional MIT Packs
 
-[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into drop-in packs (64 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, and `PrintPapersPack`; requires Python 3 + NumPy). It checks every profile against the app's main limits before writing. For 24 of the 35 color negatives upstream has no separate dye curves, so their dyes are estimated from the published neutral and D-min curves, as upstream does; each of those profiles says so in its description. How each film looks is described in [scripts/stock_descriptions.json](scripts/stock_descriptions.json), written from measured renders. Each pack includes the upstream licence text:
+[scripts/generate_packs.py](scripts/generate_packs.py) converts MIT-licensed digitized datasheets from [`JanLohse/spectral_film_lut`](https://github.com/JanLohse/spectral_film_lut) into drop-in packs (69 profiles across `ColorNegativePack`, `CinemaPack`, `MonochromePack`, `PrintPapersPack`, and `RemjetRemovedPack`; requires Python 3 + NumPy). It checks every profile against the app's main limits before writing. For 24 of the 35 color negatives upstream has no separate dye curves, so their dyes are estimated from the published neutral and D-min curves, as upstream does; each of those profiles says so in its description. `RemjetRemovedPack` has five invented films: cinema films from `CinemaPack` without their remjet, like Liminal 640T. Their halation, speed and contrast are Latent's estimates. How each film looks is described in [scripts/stock_descriptions.json](scripts/stock_descriptions.json), written from measured renders. Each pack includes the upstream licence text:
 
 ```bash
-# Generate all 4 MIT packs into Packs/Generated/
+# Generate all 5 MIT packs into Packs/Generated/
 python3 scripts/generate_packs.py --out Packs/Generated
 
 # Or list available upstream stocks & papers without writing files

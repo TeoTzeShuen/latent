@@ -1,6 +1,6 @@
 # Remjet-removed films and their badge: Spec
 
-Status: decisions made 2026-12-25; steps A and B built and tested 2026-12-26, C in progress. Extends `stock-window.md` and `stock-inspector.md`.
+Status: decisions made 2026-12-25; steps A, B and C1 built and tested, C2 decided, C3 written 2026-12-26. Extends `stock-window.md` and `stock-inspector.md`.
 
 ## 1. Goal
 
@@ -9,7 +9,7 @@ nothing in the film strip says what is special about it.
 
 - **A. Marking:** the film file says that the remjet was removed.
 - **B. Badge:** a red "RJ" with a slash, in the film strip and, prominently, in the Stock window.
-- **C. Films:** a pack of eight more, made from the cinema films Latent already has.
+- **C. Films:** a pack of five more, made from the cinema films Latent already has.
 
 Done when you can pick out every remjet-removed film in the strip without reading its name, when the Stock window marks them clearly,
 and when there is a choice of them in daylight and tungsten, muted and vivid.
@@ -21,10 +21,12 @@ A and B work with Liminal 640T alone, so they don't wait for C.
 1. More remjet-removed films.
 2. A badge in the film strip: a red squircle, "RJ" with a slash.
 3. The badge in the Stock window too, prominently.
-4. The eight films in §5, called "Liminal …" like the first one.
+4. Eight films, called "Liminal …" like the first one; five of them stay (decision 8).
 5. They belong to Cinema (CINE). Liminal 640T moves there from Color Negative (CN), so its tag on the Light Table changes too.
 6. Liminal 640T is renamed from "Liminal 640T (Remjet-Free Tungsten)" to "Liminal 640T (Vision3 500T)": like the new films, the brackets say what it is made from. Its ID stays.
 7. No explanation of what a removed remjet does, in the card or the tooltips: whoever uses these films knows (2026-12-26, after seeing it).
+8. After the contact sheets (2026-12-26), five films stay: 64D, 250D, 125T, 160T and 640V. Dropped: 320D and 250T, near-duplicates of 64D and 640T, and 400T, which sits between 125T and the Vision3 films.
+9. The daylight films, 64D and 250D, get a calmer glow than the tungsten films (§5). With the tungsten values, hard backlight at +3 EV turned yellow.
 
 ## 3. A: Marking
 
@@ -71,11 +73,11 @@ One view, `RemjetBadge(height:)`, in all places, so that it is learned once.
 **Stock window**
 
 ```
-| #Cinema                  6 of 24#| Liminal 320D               (on) |
+| #Cinema                  6 of 24#| Liminal 250D               (on) |
 |  Kodak Vision3 250D 5207    (on) | +-----------------------------+ |
 |  Kodak Vision3 50D 5203     (  ) | | [RJ/]  Remjet Removed       | |
-| >Liminal 320D  [RJ/]        (on) | +-----------------------------+ |
-|  Liminal 400T  [RJ/] [Slow] (on) | [ photo in this film          ] |
+| >Liminal 250D  [RJ/]        (on) | +-----------------------------+ |
+|  Liminal 125T  [RJ/] [Slow] (on) | [ photo in this film          ] |
 |  ...                             |                                 |
 ```
 
@@ -92,25 +94,22 @@ A fifth generated pack, `RemjetRemovedPack` ("Remjet-Removed Cinema Pack"), key 
 | New film | ID | Made from | Why this one |
 |---|---|---|---|
 | Liminal 64D (Vision3 50D) | `liminal_64d` | `kodak_vision3_50d_5203` | Finest daylight film |
-| Liminal 320D (Vision3 250D) | `liminal_320d` | `kodak_vision3_250d_5207` | All-round daylight |
 | Liminal 250D (Verita 200D) | `liminal_250d` | `kodak_verita_200d_5206` | Deep blacks, rich colour, cool shadows |
-| Liminal 250T (Vision3 200T) | `liminal_250t` | `kodak_vision3_200t_5213` | Neutral, less grain than 640T |
-| Liminal 400T (Vision 320T) | `liminal_400t` | `kodak_vision_320t_5277` | Muted reds, crisp highlights |
 | Liminal 125T (EXR 100T) | `liminal_125t` | `kodak_exr_100t_5248` | Very muted, lifted shadows |
-| Liminal 160T (5247 II) | `liminal_160t` | `kodak_5247_ii_alt` | Very vivid |
+| Liminal 160T (5247 II Alt) | `liminal_160t` | `kodak_5247_ii_alt` | Very vivid |
 | Liminal 640V (Eterna 500 Vivid) | `liminal_640v` | `fuji_eterna_500_vivid` | Soft highlights, magenta shadows |
 
 - **Left out:** Vision3 500T, because Liminal 640T is made from it. Eterna 500 and EXR 200T 5293 are close to films in the table. Kodak 5247 (1950),
   5247 II, 5248 and 5250 look so faded that the glow would hardly be the point.
 - **Names:** never "CineStill" or "800T". CineStill claims "800T" as a trademark and has acted against other film sellers over it. The name in brackets says what the film is made from.
 
-**What changes against the source film**, the same for all eight, taken from Liminal 640T:
+**What changes against the source film**, the same for all five except the glow. The tungsten values are Liminal 640T's:
 
 | Field | New value |
 |---|---|
 | `remjetRemoved`, `hasRemjet` | true, false |
-| `optics.halationStrength` | [0.36, 0.065, 0.005] instead of [0.02, 0.005, 0] |
-| `optics.halationBounceDecay` | 0.5 instead of 0.4 |
+| `optics.halationStrength` | Tungsten [0.36, 0.065, 0.005], daylight [0.24, 0.035, 0.003], instead of [0.02, 0.005, 0] |
+| `optics.halationBounceDecay` | Tungsten 0.5, daylight 0.45, instead of 0.4 |
 | `hdLogE`, `midGrayLogE` | minus 0.11: a third of a stop faster |
 | `iso` | the next third of a stop, as in the table |
 | `hdDensity` | density above the lowest knot times 1.15 (red) and 1.12 (green, blue): more contrast, standing in for C-41 instead of ECN-2 |
@@ -120,7 +119,7 @@ Everything else stays the source film's: sensitivity, base, dyes, sharpness, cou
 coarser grain than its source; that is its own character and isn't copied. Its look doesn't change.
 
 **These are estimates, and the files say so.** No measured data of a remjet-removed film was found (search of 2026-12-25). The source notes read:
-"An invented film: Kodak Vision3 250D 5207 without its remjet. Halation, speed and contrast are Latent's estimates. Adapted from spectral_film_lut (MIT)." Where the source film's notes say that its dye curves are estimated, the new film's say so too.
+"An invented film: Kodak Vision3 50D 5203 without its remjet. Halation, speed and contrast are Latent's estimates. Adapted from spectral_film_lut (MIT)." Where the source film's notes say that its dye curves are estimated, the new film's say so too.
 
 **What to expect**
 - The glow is the main difference. Even areas don't change with halation, by design (`METHODOLOGY.md`).
@@ -148,7 +147,7 @@ After A, Liminal 640T sits in another group; its ID, and so every photo that use
 
 ## 7. Assumptions
 
-- The same halation for all eight. In reality it depends on the film and on how much light its layers let through, but there is nothing to measure it from.
+- The same halation for all films of one light balance. In reality it depends on the film and on how much light its layers let through, but there is nothing to measure it from.
 - The generated Vision3 films stay marked as having remjet. Kodak now makes them with an undercoat (AHU) instead, which it says holds back halation at least as well.
 - The badge isn't a setting and can't be turned off.
 
@@ -158,3 +157,11 @@ After A, Liminal 640T sits in another group; its ID, and so every photo that use
 - A switch that removes the remjet from any film. It would do away with the pack, but photos, recipes and agents choose a film by its ID, and a film with a switch is a second kind of choice everywhere.
 - Comparing with the source film instead of the default film in the panel. Useful here; it needs a link from film to film.
 - Data measured from real remjet-removed film; the undercoat (AHU) as a third kind of backing.
+
+## 9. Outcome of C (2026-12-26)
+
+- `RemjetRemovedPack` has five films, with texts approved by the user. The script now makes 69 profiles in five packs; the other four packs come out byte-identical.
+- Glow around the clock in the night street photo, as red lift with the scanner readout, against Liminal 640T: 64D 0.64, 125T 0.68, 250D 0.74, 640V 1.04, 160T 1.18. 125T has the tungsten values; its muted colour makes the glow look calmer.
+- Each film's colour differs from its source film's by about 0.1 ΔE00 on a chart: the glow is what sets them apart.
+- 160T is called "(5247 II Alt)", not "(5247 II)", because Kodak 5247 II is a different, muted film in the cinema pack.
+- `METHODOLOGY.md` needed no change: it names Liminal 640T only as the built-in one.

@@ -23,6 +23,7 @@ them all without a warning, and an evenly lit 18% grey image rendered with
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib.util
 import json
 import math
@@ -914,6 +915,8 @@ def profile_problems(profile: dict[str, Any]) -> list[str]:
         return problems
 
     check("midGrayLogE", profile["midGrayLogE"], ())
+    if profile.get("hasRemjet") is True and profile.get("remjetRemoved") is True:
+        problems.append("hasRemjet and remjetRemoved cannot both be true")
     check("iso", profile["iso"], (), 1.0)
     check("balancedKelvin", profile["balancedKelvin"], (), 1000.0, 25000.0)
     optics, dirs, grain = profile["optics"], profile["dirCouplers"], profile["grain"]
@@ -961,18 +964,69 @@ PACK_TITLES = {
     "cinema": ("CinemaPack", "Motion Picture Negative Pack"),
     "monochrome": ("MonochromePack", "Black & White Negative Pack"),
     "print-papers": ("PrintPapersPack", "Optical Print Papers Pack"),
+    "remjet-removed": ("RemjetRemovedPack", "Remjet-Removed Cinema Pack"),
 }
 
+# Remjet-removed cinema stocks (§5 of docs/specs/remjet-removed.md): (id, name, source_id, iso).
+REMJET_REMOVED_STOCKS = [
+    ("liminal_64d", "Liminal 64D (Vision3 50D)", "kodak_vision3_50d_5203", 64),
+    ("liminal_250d", "Liminal 250D (Verita 200D)", "kodak_verita_200d_5206", 250),
+    ("liminal_125t", "Liminal 125T (EXR 100T)", "kodak_exr_100t_5248", 125),
+    ("liminal_160t", "Liminal 160T (5247 II Alt)", "kodak_5247_ii_alt", 160),
+    ("liminal_640v", "Liminal 640V (Eterna 500 Vivid)", "fuji_eterna_500_vivid", 640),
+]
+# (halationStrength, halationBounceDecay); calmer in daylight, where the tungsten values turn hard backlight yellow.
+REMJET_REMOVED_TUNGSTEN_GLOW = ([0.36, 0.065, 0.005], 0.5)
+REMJET_REMOVED_DAYLIGHT_GLOW = ([0.24, 0.035, 0.003], 0.45)
+REMJET_REMOVED_SPEED_SHIFT = 0.11
+REMJET_REMOVED_CONTRAST_SCALE = [1.15, 1.12, 1.12]
+REMJET_REMOVED_NOTE = "These are invented films without their remjet; halation, speed and contrast are Latent's estimates."
 
-def write_pack_docs(pack_dir: pathlib.Path, title: str, items: list[tuple[str, str]], is_paper: bool, upstream_license: str) -> None:
+
+def derive_remjet_removed_profile(source: dict[str, Any], new_id: str, new_name: str, iso: int) -> dict[str, Any]:
+    """Derive a remjet-removed profile from a finished cinema profile without mutating it."""
+    profile = copy.deepcopy(source)
+    profile["id"] = new_id
+    profile["name"] = new_name
+    profile["author"] = "Jan Lohse (spectral_film_lut) / Latent"
+    dyes_note = next((n for n in (SPLIT_DYES_NOTE, GENERIC_DYES_NOTE) if n in source["description"]), "")
+    source_notes = (
+        f"An invented film: {source['name']} without its remjet. Halation, speed and contrast are Latent's estimates. "
+        f"Adapted from spectral_film_lut (MIT).{dyes_note}"
+    )
+    profile["description"] = "\n\n".join(filter(None, [LOOKS.get(new_id), source_notes]))
+    profile["iso"] = iso
+    profile["midGrayLogE"] = round(source["midGrayLogE"] - REMJET_REMOVED_SPEED_SHIFT, 4)
+    profile["hasRemjet"] = False
+    profile["remjetRemoved"] = True
+    profile["hdLogE"] = [[round(x - REMJET_REMOVED_SPEED_SHIFT, 4) for x in xs] for xs in source["hdLogE"]]
+    profile["hdDensity"] = [
+        [round((low := min(ys)) + (y - low) * scale, 4) for y in ys]
+        for ys, scale in zip(source["hdDensity"], REMJET_REMOVED_CONTRAST_SCALE, strict=True)
+    ]
+    strength, decay = REMJET_REMOVED_DAYLIGHT_GLOW if source["balancedKelvin"] > 5000 else REMJET_REMOVED_TUNGSTEN_GLOW
+    profile["optics"]["halationStrength"] = list(strength)
+    profile["optics"]["halationBounceDecay"] = decay
+    return profile
+
+
+def write_pack_docs(
+    pack_dir: pathlib.Path,
+    title: str,
+    items: list[tuple[str, str]],
+    is_paper: bool,
+    upstream_license: str,
+    extra_note: str | None = None,
+) -> None:
     kind_dir = "Papers" if is_paper else "Stocks"
     ext = ".latentpaper" if is_paper else ".latentstock"
     bullet_lines = "\n".join(f"- `{pid}{ext}` — {name}" for pid, name in sorted(items))
+    note_block = f"\n{extra_note}\n" if extra_note else ""
 
     readme = f"""# {title} for Latent
 
 Generated add-on pack containing {len(items)} profile(s) in `{kind_dir}/`:
-
+{note_block}
 {bullet_lines}
 
 ## How to Install
@@ -981,7 +1035,7 @@ Generated add-on pack containing {len(items)} profile(s) in `{kind_dir}/`:
 - Use **Stock → Import Add-on…** (`⇧⌘I`) and select this folder, or
 - Copy `{kind_dir}/*` into `~/Library/Application Support/Latent/Addons/{kind_dir}/`, then choose **Reload Add-ons** from the **…** menu in the Darkroom toolbar.
 """
-    attribution = """# Attribution & License
+    attribution = f"""# Attribution & License
 
 This add-on pack is distributed under the **MIT License**.
 
@@ -993,7 +1047,7 @@ Digitized film and print-paper datasheet curves are adapted from
 [`LICENSE-spectral_film_lut.txt`](LICENSE-spectral_film_lut.txt), keep it with the
 pack when you share it), resampled onto Latent's uniform
 81-band (380–780 nm, 5 nm) grid and paired with Latent's optical/grain parameters.
-
+{note_block}
 ## Trademark Disclaimer
 
 Film, paper, and manufacturer names are trademarks of their respective owners
@@ -1012,8 +1066,8 @@ def main() -> int:
     parser.add_argument(
         "--packs",
         type=str,
-        default="color-negative,cinema,monochrome,print-papers",
-        help="Comma-separated pack keys to build: color-negative,cinema,monochrome,print-papers",
+        default=",".join(PACK_TITLES),
+        help=f"Comma-separated pack keys to build: {','.join(PACK_TITLES)}",
     )
     parser.add_argument("--list", action="store_true", help="List available upstream stocks/papers without writing files.")
     args = parser.parse_args()
@@ -1047,15 +1101,33 @@ def main() -> int:
         grouped: dict[str, list[tuple[str, str, dict[str, Any]]]] = {k: [] for k in PACK_TITLES}
         skipped: list[str] = []
 
+        build_packs = set(selected_packs)
+        if "remjet-removed" in selected_packs:
+            build_packs.add("cinema")
+
         for subdir, _stem, fd in discovered:
             pack_key = classify_pack(subdir, fd)
-            if pack_key is None or pack_key not in selected_packs:
+            if pack_key is None or pack_key not in build_packs:
                 continue
             profile = build_print_paper_profile(fd) if pack_key == "print-papers" else build_stock_profile(fd)
             if profile is None:
-                skipped.append(fd.name)
+                if pack_key in selected_packs:
+                    skipped.append(fd.name)
                 continue
             grouped[pack_key].append((profile["id"], profile["name"], profile))
+
+        if "remjet-removed" in selected_packs:
+            cinema_by_id = {pid: prof for pid, _, prof in grouped["cinema"]}
+            missing = [src_id for _, _, src_id, _ in REMJET_REMOVED_STOCKS if src_id not in cinema_by_id]
+            if missing:
+                print(
+                    f"Missing required cinema source profile(s) for remjet-removed: {', '.join(missing)}",
+                    file=sys.stderr,
+                )
+                return 1
+            for new_id, new_name, src_id, iso in REMJET_REMOVED_STOCKS:
+                derived = derive_remjet_removed_profile(cinema_by_id[src_id], new_id, new_name, iso)
+                grouped["remjet-removed"].append((new_id, new_name, derived))
 
         if args.list:
             for key in sorted(selected_packs):
@@ -1069,7 +1141,12 @@ def main() -> int:
                 print(f"\nSkipped ({len(skipped)}): {', '.join(skipped)}")
             return 0
 
-        failed = {pid: problems for items in grouped.values() for pid, _, p in items if (problems := profile_problems(p))}
+        failed = {
+            pid: problems
+            for key in selected_packs
+            for pid, _, p in grouped[key]
+            if (problems := profile_problems(p))
+        }
         if failed:
             for pid, problems in failed.items():
                 print(f"  [invalid] {pid}: {'; '.join(problems)}", file=sys.stderr)
@@ -1082,7 +1159,7 @@ def main() -> int:
         out_root.mkdir(parents=True, exist_ok=True)
 
         total_written = 0
-        for key in ["color-negative", "cinema", "monochrome", "print-papers"]:
+        for key in PACK_TITLES:
             if key not in selected_packs or not grouped[key]:
                 continue
             folder_name, title = PACK_TITLES[key]
@@ -1099,7 +1176,8 @@ def main() -> int:
                 manifest_items.append((pid, name))
                 total_written += 1
 
-            write_pack_docs(pack_dir, title, manifest_items, is_paper=is_paper, upstream_license=upstream_license)
+            extra_note = REMJET_REMOVED_NOTE if key == "remjet-removed" else None
+            write_pack_docs(pack_dir, title, manifest_items, is_paper=is_paper, upstream_license=upstream_license, extra_note=extra_note)
             print(f"Wrote {pack_dir} ({len(manifest_items)} {'papers' if is_paper else 'stocks'})")
 
         if skipped:
